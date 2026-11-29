@@ -654,8 +654,7 @@ fn file_info(manager: &VaultManager, note: &VaultFile) -> FileInfo {
 /// The property types in the vault's `.obsidian/types.json`, by property
 /// name. A file that can't be read is reported and treated as absent.
 fn property_types(root: &Path, warnings: &mut Vec<String>) -> HashMap<String, String> {
-    let path = root.join(".obsidian/types.json");
-    match crate::periodic::read_json(&path) {
+    match crate::periodic::read_json(root, ".obsidian/types.json") {
         Ok(Some(json)) => json
             .get("types")
             .and_then(Json::as_object)
