@@ -929,6 +929,21 @@ impl ObsidianMcpServer {
         self.core.init_cache().await
     }
 
+    /// The vaults saved in the registry and the vault it remembers as active,
+    /// read through the handle later saves go through. `None` without a
+    /// registry.
+    pub(crate) async fn load_saved_vaults(
+        &self,
+    ) -> Option<Result<(Vec<turbovault_core::VaultConfig>, String)>> {
+        self.core.load_saved_vaults().await
+    }
+
+    /// Record the vaults `--vault` and the config file registered, which are
+    /// never saved to the registry.
+    pub(crate) fn set_configured_vaults(&self, names: impl IntoIterator<Item = String>) {
+        self.core.set_configured_vaults(names);
+    }
+
     /// Restrict which directories `add_vault` accept.
     pub fn set_vault_root_policy(&self, policy: turbovault_tools::VaultRootPolicy) {
         self.core.set_vault_root_policy(policy);

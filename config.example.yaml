@@ -16,12 +16,13 @@
 # so a config written for an older release still loads; an unknown key in
 # `security` is refused.
 #
-# Precedence when registering vaults:
-#   1. Vaults listed here.
-#   2. Vaults restored from the cache that aren't named here.
-#   3. --vault <path>, registered as "default" only if that name is free.
-#   The active vault is the one with `is_default: true`, otherwise the one the
-#   cache last had active.
+# Registering vaults at startup:
+#   1. Vaults listed here, and --vault <path> as "default" (it takes the place
+#      of a vault named "default" here). These are registered with the
+#      settings written here on every start.
+#   2. Vaults added at runtime with add_vault, restored from the registry in
+#      TurboVault's cache directory, unless a vault from step 1 has the name.
+#   The active vault is the one the registry remembers as active last time.
 #
 # ==============================================================================
 

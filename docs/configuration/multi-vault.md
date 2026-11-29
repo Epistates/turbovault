@@ -35,9 +35,9 @@ An explicit `vault` wins; otherwise the active vault is used. Naming a vault nev
 
 ## What's kept between sessions
 
-Claude Desktop starts a new server process per conversation. TurboVault persists the registered vaults and the active vault in its cache directory (`~/.cache/turbovault/projects/<hash of the working directory>/`), so a vault registered in one conversation is there in the next. Processes sharing a project merge their registrations rather than overwriting each other's.
+Claude Desktop starts a new server process per conversation. TurboVault keeps a registry of the vaults added at runtime with `add_vault`, and of which vault was active, in its cache directory (`~/.cache/turbovault/projects/<hash of the working directory>/`), so a vault registered in one conversation is there in the next. Processes sharing a project merge their registrations rather than overwriting each other's.
 
-Vaults in the config file are registered first; cached vaults fill in names the file doesn't use; `--vault` is registered as `default` only if that name is free. The active vault is the config file's `is_default` vault, otherwise the one the cache last had active.
+Vaults from the config file and `--vault` (registered as `default`) are never saved to the registry. They're registered from the configuration on every start, so changing a configured vault's folder or settings takes effect on the next start, even when the registry holds a vault of the same name from an earlier session. `--vault` takes the place of a config file vault named `default`. Registry vaults fill in the names the configuration doesn't use.
 
 ## Isolation
 

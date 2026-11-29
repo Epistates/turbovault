@@ -803,6 +803,11 @@ pub(super) struct CoreToolHandler {
     subscription_sweep: Arc<std::sync::atomic::AtomicBool>,
     /// Ask the user before a destructive call, when the client can ask.
     confirm_destructive: Arc<std::sync::atomic::AtomicBool>,
+    /// The vaults the operator configured with `--vault` or the config
+    /// file. They are registered from the configuration on every start, so
+    /// they are never saved to the registry, which keeps only the vaults
+    /// added at runtime.
+    configured_vaults: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
 }
 
 tokio::task_local! {
@@ -883,6 +888,7 @@ impl CoreToolHandler {
             resource_hub: Arc::default(),
             subscription_sweep: Arc::default(),
             confirm_destructive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            configured_vaults: Arc::default(),
         })
     }
 
@@ -1048,6 +1054,44 @@ impl CoreToolHandler {
         Ok(())
     }
 
+    /// The vaults saved in the registry, and the vault it remembers as
+    /// active (empty if none), read through the same registry handle that
+    /// later saves go through. `None` when there is no registry.
+    pub(crate) async fn load_saved_vaults(&self) -> Option<Result<(Vec<VaultConfig>, String)>> {
+        let cache = self.persistent_cache.read().await;
+        let cache = cache.as_ref()?;
+        tracing::info!(
+            "Vault registry for project {} at {}",
+            cache.project_id(),
+            cache.project_cache_dir().display()
+        );
+        Some(
+            async {
+                let vaults = cache.load_vaults().await?;
+                let active = cache.load_metadata().await?.active_vault;
+                Ok((vaults, active))
+            }
+            .await,
+        )
+    }
+
+    /// Record which vaults came from `--vault` and the config file, so they
+    /// are never saved to the registry.
+    pub(crate) fn set_configured_vaults(&self, names: impl IntoIterator<Item = String>) {
+        *self
+            .configured_vaults
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = names.into_iter().collect();
+    }
+
+    /// Whether `name` is a vault from `--vault` or the config file.
+    fn is_configured_vault(&self, name: &str) -> bool {
+        self.configured_vaults
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(name)
+    }
+
     /// Get the multi-vault manager
     pub(crate) fn multi_vault(&self) -> Arc<MultiVaultManager> {
         self.multi_vault_mgr.clone()
@@ -1078,10 +1122,13 @@ impl CoreToolHandler {
         Ok(())
     }
 
-    /// Helper to save vault state to cache. A fanout's transient vault is
-    /// not saved: it is gone once the fanout ends, and a restored one would
-    /// point at a scratch worktree that no longer exists. While one is
-    /// active, its base vault is saved as the active vault instead.
+    /// Save the vaults added at runtime, and the active vault, to the
+    /// registry. A vault from `--vault` or the config file is not saved:
+    /// the configuration registers it on every start. A fanout's transient
+    /// vault is not saved either: it is gone once the fanout ends, and a
+    /// restored one would point at a scratch worktree that no longer exists.
+    /// While one is active, its base vault is saved as the active vault
+    /// instead.
     async fn persist_vault_state(&self) -> Result<()> {
         if let Some(cache) = self.persistent_cache.read().await.as_ref() {
             let fanouts = self.active_fanouts.read().await;
@@ -1096,7 +1143,9 @@ impl CoreToolHandler {
                 .list_vaults()
                 .await?
                 .into_iter()
-                .filter(|vault| base_of(&vault.name).is_none())
+                .filter(|vault| {
+                    base_of(&vault.name).is_none() && !self.is_configured_vault(&vault.name)
+                })
                 .map(|vault| vault.config)
                 .collect();
             let active_vault = self.multi_vault_mgr.get_active_vault().await;
@@ -2002,6 +2051,11 @@ impl CoreToolHandler {
             .await
             .map_err(to_mcp_error)?;
         self.evict_vault(name).await;
+        // Added again later, under this name, it is a runtime vault.
+        self.configured_vaults
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name);
 
         if let Err(error) = self.forget_vault_state(name).await {
             tracing::warn!("Failed to persist vault state after removal: {error}");
