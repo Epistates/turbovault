@@ -127,11 +127,40 @@ fn rewrite(
 ) -> String {
     let old_parts = parts_of(old_vault_path);
     let new_path = strip_md(new_vault_path);
-    let new_base = basename(&new_path).to_string();
+    let source_dir: Option<Vec<&str>> = source_vault_path.map(|source| {
+        let mut dir: Vec<&str> = source.split('/').filter(|s| !s.is_empty()).collect();
+        dir.pop();
+        dir
+    });
+    repath(content, links, |written| {
+        moved_path(written, source_dir.as_deref(), &old_parts, &new_path)
+    })
+}
 
-    // A reference link, `[x][ref]`, holds no destination of its own; the
-    // definition it goes through, `[ref]: old.md`, does. Rewriting that
-    // definition re-points every link through it at once.
+/// The path of one link, as it is written and as [`repath`] hands it to the
+/// caller's policy: `Folder/Note`, `./note.md`, `/wiki/My Note.md`. Without
+/// any `#fragment`, alias or title, and with a Markdown link's percent
+/// escapes decoded.
+struct Written<'a> {
+    path: &'a str,
+    /// A Markdown link destination, inline or in a reference definition,
+    /// rather than the inside of a wikilink or embed.
+    markdown: bool,
+}
+
+/// Give each of `links`, which must be spans of `content` as the parser
+/// reported them, the path `new_path` returns for the one it has now. `None`
+/// leaves a link as it is.
+///
+/// This is the mechanical half of every rewrite: finding the path inside
+/// the link, keeping what surrounds it (the embed marker, a fragment, an
+/// alias, a title) as written, and writing the new path the way that kind of
+/// link carries one. Which path to write is the policy's.
+///
+/// A reference link, `[x][ref]`, holds no destination of its own; the
+/// definition it goes through, `[ref]: old.md`, does. Rewriting that
+/// definition re-points every link through it at once.
+fn repath(content: &str, links: &[Link], new_path: impl Fn(&Written) -> Option<String>) -> String {
     let mut spans = link_spans(links);
     let referenced: HashSet<&str> = links
         .iter()
@@ -149,59 +178,29 @@ fn rewrite(
 
     splice(content, spans, |span, kind| {
         if kind == Span::Destination {
-            return rewrite_destination(span, source_vault_path, &old_parts, &new_path);
+            return repath_destination(span, &new_path);
         }
         let Some((open, inner)) = open_bracket(span) else {
-            return rewrite_markdown_link(span, source_vault_path, &old_parts, &new_path);
+            let (start, end) = markdown_destination(span)?;
+            let destination = repath_destination(&span[start..end], &new_path)?;
+            return Some(format!("{}{destination}{}", &span[..start], &span[end..]));
         };
         let inner = inner.strip_suffix("]]")?;
         let path_end = path_end(inner);
-        let path = &inner[..path_end];
-        let parts = normalize_link_target(path)?;
-
-        let replacement = if parts.len() == 1 && Some(&parts[0]) == old_parts.last() {
-            new_base.clone()
-        } else if parts.len() > 1 && old_parts.ends_with(&parts) {
-            let root = if path.starts_with('/') { "/" } else { "" };
-            format!("{root}{new_path}")
-        } else {
-            return None;
-        };
-        let extension = if has_md_extension(path.trim_end()) {
-            ".md"
-        } else {
-            ""
-        };
-        Some(format!(
-            "{open}{replacement}{extension}{}]]",
-            &inner[path_end..]
-        ))
+        let path = new_path(&Written {
+            path: &inner[..path_end],
+            markdown: false,
+        })?;
+        Some(format!("{open}{path}{}]]", &inner[path_end..]))
     })
 }
 
-/// Re-point a Markdown link span, `[text](destination "title")`, from the
-/// note `old_parts` names to `new_path` (a vault path without `.md`), keeping
-/// the form it was written in. `None` leaves the span as it is.
-fn rewrite_markdown_link(
-    span: &str,
-    source_vault_path: Option<&str>,
-    old_parts: &[String],
-    new_path: &str,
-) -> Option<String> {
-    let (start, end) = markdown_destination(span)?;
-    let destination =
-        rewrite_destination(&span[start..end], source_vault_path, old_parts, new_path)?;
-    Some(format!("{}{destination}{}", &span[..start], &span[end..]))
-}
-
-/// Re-point a Markdown link destination as written, `old.md`,
-/// `My%20Old.md#Part` or `<My Old.md>`, the way [`rewrite_markdown_link`]
-/// does. `None` leaves it as it is.
-fn rewrite_destination(
+/// [`repath`] for a Markdown link destination as written: `old.md`,
+/// `My%20Old.md#Part` or `<My Old.md>`. The new path is escaped the way the
+/// old one was, and a fragment is kept as written.
+fn repath_destination(
     destination: &str,
-    source_vault_path: Option<&str>,
-    old_parts: &[String],
-    new_path: &str,
+    new_path: &impl Fn(&Written) -> Option<String>,
 ) -> Option<String> {
     let (angled, written) = match destination.strip_prefix('<') {
         Some(inner) => (true, inner.strip_suffix('>')?),
@@ -215,7 +214,29 @@ fn rewrite_destination(
         markdown_link_target(written_path)
     };
 
-    let parts = normalize_link_target(&path)?;
+    let new_destination = new_path(&Written {
+        path: &path,
+        markdown: true,
+    })?;
+    Some(if angled {
+        format!("<{new_destination}{fragment}>")
+    } else {
+        format!("{}{fragment}", markdown_link_path(&new_destination))
+    })
+}
+
+/// The path a link that names the note `old_parts` takes once the note is at
+/// `new_path` (a vault path without `.md`), in the form it was written in.
+/// `None` for a link that names another note, and for a relative Markdown
+/// link when the folder it is relative to (`source_dir`) isn't known.
+fn moved_path(
+    written: &Written,
+    source_dir: Option<&[&str]>,
+    old_parts: &[String],
+    new_path: &str,
+) -> Option<String> {
+    let path = written.path;
+    let parts = normalize_link_target(path)?;
     let names_old = if parts.len() == 1 {
         old_parts.last() == parts.first()
     } else {
@@ -224,26 +245,27 @@ fn rewrite_destination(
     if !names_old {
         return None;
     }
-
     let extension = if has_md_extension(path.trim_end()) {
         ".md"
     } else {
         ""
     };
-    let source_dir: Option<Vec<&str>> = source_vault_path.map(|source| {
-        let mut dir: Vec<&str> = source.split('/').filter(|s| !s.is_empty()).collect();
-        dir.pop();
-        dir
-    });
-    let dotted = path.starts_with("./") || path.starts_with("../");
-    let from_source = source_dir
-        .as_deref()
-        .is_some_and(|dir| resolve_from(dir, &path) == old_parts);
 
-    let new_destination = if path.starts_with('/') {
+    if !written.markdown {
+        return Some(if parts.len() == 1 {
+            format!("{}{extension}", basename(new_path))
+        } else {
+            let root = if path.starts_with('/') { "/" } else { "" };
+            format!("{root}{new_path}{extension}")
+        });
+    }
+
+    let dotted = path.starts_with("./") || path.starts_with("../");
+    let from_source = source_dir.is_some_and(|dir| resolve_from(dir, path) == old_parts);
+    Some(if path.starts_with('/') {
         format!("/{new_path}{extension}")
     } else if dotted || (parts.len() > 1 && from_source) {
-        let relative = relative_path(source_dir.as_deref()?, &format!("{new_path}{extension}"));
+        let relative = relative_path(source_dir?, &format!("{new_path}{extension}"));
         if path.starts_with("./") && !relative.starts_with("../") {
             format!("./{relative}")
         } else {
@@ -253,12 +275,6 @@ fn rewrite_destination(
         format!("{}{extension}", basename(new_path))
     } else {
         format!("{new_path}{extension}")
-    };
-
-    Some(if angled {
-        format!("<{new_destination}{fragment}>")
-    } else {
-        format!("{}{fragment}", markdown_link_path(&new_destination))
     })
 }
 
