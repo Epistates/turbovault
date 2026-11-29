@@ -109,14 +109,11 @@ impl CanvasTools {
             let Ok(canvas) = parse_canvas(&content) else {
                 continue;
             };
-            // A link in a text node is read from the canvas's own folder
-            // first, as a note's is from its own.
-            let canvas_full = self.manager.vault_path().join(&canvas_path);
             let points_here = canvas.references().iter().any(|reference| match reference {
                 CanvasReference::File { path, .. } => same_vault_path(path, note),
-                CanvasReference::Text { link, .. } => graph
-                    .resolve_from(&canvas_full, &link.target)
-                    .is_some_and(|p| p == &target),
+                CanvasReference::Text { link, .. } => {
+                    graph.resolve(&link.target).is_some_and(|p| p == &target)
+                }
             });
             if points_here {
                 found.push(canvas_path);
@@ -135,23 +132,31 @@ impl CanvasTools {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, String, String)>> {
-        self.rewrites_for_move_where(from, to, &|_| true).await
+        let from_full = self.manager.resolve_path(Path::new(from))?;
+        let root = self.manager.vault_path();
+        let graph = self.manager.link_graph_flushed().await;
+        let graph = graph.read().await;
+        let links = MoveLinks {
+            points_here: &|canvas, target| {
+                graph.resolve_from(&root.join(canvas), target) == Some(&from_full)
+            },
+            name_reaches_it: &|_| true,
+        };
+        self.rewrites_for_move_where(from, to, &links).await
     }
 
-    /// [`Self::rewrites_for_move`], asking for each canvas (by its vault
-    /// path) whether the note's new name on its own, written there, reaches
-    /// the moved note (see [`Moved::name_reaches_it`]).
+    /// [`Self::rewrites_for_move`] with the questions about links answered
+    /// by the caller, who holds the link graph the answers come from.
     pub(crate) async fn rewrites_for_move_where(
         &self,
         from: &str,
         to: &str,
-        name_reaches_it: &(dyn Fn(&str) -> bool + Sync),
+        links: &MoveLinks<'_>,
     ) -> Result<Vec<(String, String, String)>> {
-        let from_full = self.manager.resolve_path(Path::new(from))?;
-        let from = self.manager.relative_path(&from_full);
+        let from = self
+            .manager
+            .relative_path(&self.manager.resolve_path(Path::new(from))?);
         let from = from.as_str();
-        let graph = self.manager.link_graph_flushed().await;
-        let graph = graph.read().await;
         let mut rewrites = Vec::new();
         for canvas_path in self.canvas_paths().await? {
             let Ok(content) = self.manager.read_file(Path::new(&canvas_path)).await else {
@@ -160,7 +165,6 @@ impl CanvasTools {
             let Ok(mut canvas) = parse_canvas(&content) else {
                 continue;
             };
-            let canvas_full = self.manager.vault_path().join(&canvas_path);
             let mut changed = false;
             for node in &mut canvas.nodes {
                 match node.kind.as_str() {
@@ -174,23 +178,20 @@ impl CanvasTools {
                     }
                     "text" => {
                         let Some(text) = &mut node.text else { continue };
-                        let links: Vec<_> = links_in(text)
+                        let pointing: Vec<_> = links_in(text)
                             .into_iter()
-                            .filter(|link| {
-                                graph
-                                    .resolve_from(&canvas_full, &link.target)
-                                    .is_some_and(|p| p == &from_full)
-                            })
+                            .filter(|link| (links.points_here)(&canvas_path, &link.target))
                             .collect();
-                        if links.is_empty() {
+                        if pointing.is_empty() {
                             continue;
                         }
                         let moved = Moved {
                             old: from,
                             new: to,
-                            name_reaches_it: name_reaches_it(&canvas_path),
+                            name_reaches_it: (links.name_reaches_it)(&canvas_path),
                         };
-                        let rewritten = rewrite_links_to_moved(&canvas_path, text, &links, &moved);
+                        let rewritten =
+                            rewrite_links_to_moved(&canvas_path, text, &pointing, &moved);
                         if rewritten != *text {
                             *text = rewritten;
                             changed = true;
@@ -206,6 +207,17 @@ impl CanvasTools {
         }
         Ok(rewrites)
     }
+}
+
+/// What a move asks about the links in each file that may point at the moved
+/// one. The answers are a link graph's, and the caller's to give.
+pub(crate) struct MoveLinks<'a> {
+    /// Whether a link target, written in the file at this vault path, names
+    /// the moved file.
+    pub points_here: &'a (dyn Fn(&str, &str) -> bool + Sync),
+    /// Whether the moved file's new name alone, written in the file at this
+    /// vault path, reaches it (see [`Moved::name_reaches_it`]).
+    pub name_reaches_it: &'a (dyn Fn(&str) -> bool + Sync),
 }
 
 fn require_canvas(path: &str) -> Result<()> {

@@ -5704,7 +5704,7 @@
       "readOnlyHint": false,
       "title": "Move File"
     },
-    "description": "Move or rename any file in the vault, such as an image or PDF, byte for byte. Links to it are not updated; to move a note and update the links to it, use move_note. A file already at the destination is replaced.",
+    "description": "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is replaced. To move a note, prefer move_note, which never replaces a note unless asked to.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5738,6 +5738,13 @@
         "to": {
           "description": "Vault-relative path to move it to, including the extension.",
           "type": "string"
+        },
+        "update_backlinks": {
+          "description": "Rewrite the links and embeds that point at the file, in notes and canvases, so they follow it. Default true; false leaves them pointing at the old path.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "vault": {
           "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",

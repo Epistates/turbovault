@@ -798,3 +798,212 @@ async fn a_git_move_carries_the_notes_own_links_in_one_commit() {
     );
     assert!(tree.get_path(Path::new("wiki/old.md")).is_err());
 }
+
+// ==================== Files that aren't notes ====================
+
+/// Renaming an attachment or a canvas used to leave every link and embed to
+/// it as written, and report success. They follow it, as links to a note do.
+#[tokio::test]
+async fn renaming_an_attachment_updates_the_links_to_it() {
+    let (dir, manager) = vault(&[
+        ("assets/diagram.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+        ("Board.canvas", "{\"nodes\":[],\"edges\":[]}"),
+        ("chart.md", "# A note, not the picture\n"),
+        (
+            "index.md",
+            "![[diagram.svg]] ![[assets/diagram.svg|300]] ![d](assets/diagram.svg) [[Board.canvas]] [[chart]]\n",
+        ),
+        ("notes/deep.md", "![d](../assets/diagram.svg) and ![r][pic]\n\n[pic]: ../assets/diagram.svg\n"),
+    ])
+    .await;
+    let tools = BatchTools::new(manager.clone());
+
+    let updated = tools
+        .move_file_with_link_updates("assets/diagram.svg", "assets/flow.svg", None, None, "move")
+        .await
+        .unwrap();
+    assert_eq!(updated, ["index.md", "notes/deep.md"]);
+    tools
+        .move_file_with_link_updates("Board.canvas", "Plan.canvas", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read(&dir, "index.md"),
+        "![[flow.svg]] ![[assets/flow.svg|300]] ![d](assets/flow.svg) [[Plan.canvas]] [[chart]]\n"
+    );
+    assert_eq!(
+        read(&dir, "notes/deep.md"),
+        "![d](../assets/flow.svg) and ![r][pic]\n\n[pic]: ../assets/flow.svg\n"
+    );
+    assert!(dir.path().join("assets/flow.svg").exists());
+    assert!(!dir.path().join("assets/diagram.svg").exists());
+    assert_eq!(read(&dir, "Plan.canvas"), "{\"nodes\":[],\"edges\":[]}");
+}
+
+/// The file is renamed, not copied through the plan: it needn't be text, and
+/// it keeps every byte.
+#[tokio::test]
+async fn an_attachment_that_is_not_text_moves_byte_for_byte() {
+    let (dir, manager) = vault(&[("index.md", "![[photo.jpg]]\n")]).await;
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    std::fs::write(dir.path().join("photo.jpg"), &bytes).unwrap();
+    let tools = BatchTools::new(manager.clone());
+
+    let plan = tools
+        .plan(&[BatchOperation::MoveNote {
+            from: "photo.jpg".into(),
+            to: "img/photo.jpg".into(),
+            expected_hash: None,
+            dest_expected_hash: None,
+            update_backlinks: None,
+        }])
+        .await
+        .unwrap();
+    assert!(
+        plan.changes.contains(&turbovault_core::Change::Rename {
+            from: "photo.jpg".into(),
+            to: "img/photo.jpg".into()
+        }),
+        "{:?}",
+        plan.changes
+    );
+
+    tools
+        .move_file_with_link_updates("photo.jpg", "img/photo.jpg", None, None, "move")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("img/photo.jpg")).unwrap(),
+        bytes
+    );
+    // The name is still the file's alone, so the embed stays a name.
+    assert_eq!(read(&dir, "index.md"), "![[photo.jpg]]\n");
+}
+
+/// A batch move that leaves the links alone renames a file that isn't text
+/// too, instead of failing to read it as a note.
+#[tokio::test]
+async fn a_batch_moves_an_attachment_without_its_links_when_asked() {
+    let (dir, manager) = vault(&[("index.md", "![[photo.jpg]]\n")]).await;
+    let bytes: Vec<u8> = vec![0xff, 0xd8, 0xff, 0x00, 0x80];
+    std::fs::write(dir.path().join("photo.jpg"), &bytes).unwrap();
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![BatchOperation::MoveNote {
+                from: "photo.jpg".into(),
+                to: "img/picture.jpg".into(),
+                expected_hash: None,
+                dest_expected_hash: None,
+                update_backlinks: Some(false),
+            }],
+            "move",
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.errors);
+    assert_eq!(
+        std::fs::read(dir.path().join("img/picture.jpg")).unwrap(),
+        bytes
+    );
+    assert!(!dir.path().join("photo.jpg").exists());
+    assert_eq!(read(&dir, "index.md"), "![[photo.jpg]]\n");
+}
+
+/// Two attachments of one name: a link is rewritten only if it means the one
+/// that moved, and a link by name alone to the other is left alone.
+#[tokio::test]
+async fn a_move_leaves_links_to_a_same_named_attachment_alone() {
+    let (dir, manager) = vault(&[
+        ("a/cover.png", "a"),
+        ("b/cover.png", "b"),
+        (
+            "index.md",
+            "![[b/cover.png]] ![](b/cover.png) ![[a/cover.png]] ![](a/cover.png)\n",
+        ),
+        ("b/note.md", "![](./cover.png)\n"),
+        ("a/note.md", "![](./cover.png)\n"),
+    ])
+    .await;
+
+    let updated = BatchTools::new(manager)
+        .move_file_with_link_updates("b/cover.png", "b/front.png", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(updated, ["b/note.md", "index.md"]);
+    assert_eq!(
+        read(&dir, "index.md"),
+        "![[b/front.png]] ![](b/front.png) ![[a/cover.png]] ![](a/cover.png)\n"
+    );
+    assert_eq!(read(&dir, "b/note.md"), "![](./front.png)\n");
+    assert_eq!(read(&dir, "a/note.md"), "![](./cover.png)\n");
+}
+
+/// A canvas shows a file through a file node, and can link to one from a
+/// text node. Both follow an attachment.
+#[tokio::test]
+async fn a_canvas_follows_a_moved_attachment() {
+    let canvas = serde_json::json!({
+        "nodes": [
+            {"id": "1", "type": "file", "file": "assets/diagram.svg", "x": 0, "y": 0, "width": 10, "height": 10},
+            {"id": "2", "type": "text", "text": "See ![[diagram.svg]].", "x": 0, "y": 20, "width": 10, "height": 10}
+        ],
+        "edges": []
+    })
+    .to_string();
+    let (dir, manager) = vault(&[
+        ("assets/diagram.svg", "<svg/>"),
+        ("Board.canvas", canvas.as_str()),
+    ])
+    .await;
+
+    let updated = BatchTools::new(manager)
+        .move_file_with_link_updates("assets/diagram.svg", "img/flow.svg", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(updated, ["Board.canvas"]);
+    let board: serde_json::Value = serde_json::from_str(&read(&dir, "Board.canvas")).unwrap();
+    assert_eq!(board["nodes"][0]["file"], "img/flow.svg");
+    assert_eq!(board["nodes"][1]["text"], "See ![[flow.svg]].");
+}
+
+/// On a Git vault the attachment and the links to it move in one commit.
+#[tokio::test]
+async fn a_git_attachment_move_is_one_commit() {
+    let (dir, manager) = vault_on(
+        WriteBackend::Git,
+        &[
+            ("assets/diagram.svg", "<svg/>"),
+            ("index.md", "![[diagram.svg]]\n"),
+        ],
+    )
+    .await;
+
+    BatchTools::new(manager)
+        .move_file_with_link_updates(
+            "assets/diagram.svg",
+            "assets/flow.svg",
+            None,
+            None,
+            "rename",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(read(&dir, "index.md"), "![[flow.svg]]\n");
+    let repo = git2::Repository::open(dir.path()).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.message().ok(), Some("rename"));
+    assert_eq!(head.parent_count(), 1);
+    let tree = head.tree().unwrap();
+    assert!(tree.get_path(Path::new("assets/flow.svg")).is_ok());
+    assert!(tree.get_path(Path::new("assets/diagram.svg")).is_err());
+    let index = repo
+        .find_blob(tree.get_path(Path::new("index.md")).unwrap().id())
+        .unwrap();
+    assert_eq!(index.content(), b"![[flow.svg]]\n");
+}

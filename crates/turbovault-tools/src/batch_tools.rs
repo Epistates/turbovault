@@ -259,13 +259,14 @@ impl BatchTools {
 
     // -------- write-substrate-layering M4d: manager-routed link-aware writes --
 
-    /// Atomic move + inbound-wikilink rewrite through the manager (both
-    /// substrates). Flushes the reindex queue first so the backlink resolution
-    /// reads a coherent link graph (replaces the MCP layer's pre-move flush),
-    /// builds the one-plan rename+rewrite via `Self::fold_move_with_links`,
-    /// and applies it via [`VaultManager::apply_changes`]. Returns the
-    /// vault-relative source paths whose wikilinks were rewritten. `message`
-    /// is the git commit subject (ignored on direct).
+    /// Move a file and rewrite every link to it in the same plan, through
+    /// the manager (both substrates). The file may be a note or any other
+    /// file, such as an image, a PDF or a canvas: links and embeds to it, in
+    /// notes and in canvases, follow it either way, and a file that isn't a
+    /// note is renamed byte for byte. Passes the freshness gate first so the
+    /// links are found in the notes as they are now. Returns the
+    /// vault-relative paths of the notes and canvases whose links were
+    /// rewritten. `message` is the Git commit subject (ignored on direct).
     pub async fn move_file_with_link_updates(
         &self,
         from: &str,
@@ -518,7 +519,14 @@ impl BatchTools {
             // at one path or the other whatever happens partway, and it
             // moves as it is rather than as it was when this was planned.
             // It is still held to the content read here, like every other
-            // operation in a batch.
+            // operation in a batch. A file that isn't a note needn't be
+            // text, so it is held to the caller's hash, or to being there.
+            let source = self.manager.resolve_path(Path::new(request.from))?;
+            if !turbovault_core::is_note(&source) {
+                self.manager.ensure_exists(Path::new(request.from)).await?;
+                let ends = self.move_ends(request.from, request.to)?;
+                return Ok(rename_file(plan, &ends, request));
+            }
             let content = self.read_file(request.from).await?;
             let ends = self.move_ends(request.from, request.to)?;
             let read = self.version_read(&ends.from, content.as_bytes(), request.expected_hash)?;
@@ -652,6 +660,13 @@ impl BatchTools {
     ) -> Result<(ChangePlan, Vec<String>)> {
         use crate::wikilink_rewriter::{Moved, links_in, rewrite_links_to_moved};
 
+        // A file that isn't a note is not in the link graph, and may not be
+        // text at all.
+        let source = self.manager.resolve_path(Path::new(request.from))?;
+        if !turbovault_core::is_note(&source) {
+            return self.fold_file_move_with_links(plan, request).await;
+        }
+
         let content = self.read_file(request.from).await?;
         let ends = self.move_ends(request.from, request.to)?;
         let (from, to, from_full) = (ends.from.as_str(), ends.to.as_str(), &ends.from_full);
@@ -706,13 +721,22 @@ impl BatchTools {
         }
         // Canvases are not in the link graph; their file nodes and text
         // links to `from` follow the move the same way, in the same plan.
-        link_updates.extend(
-            crate::canvas_tools::CanvasTools::new(self.manager.clone())
-                .rewrites_for_move_where(from, to, &|canvas| {
-                    after.reaches_moved(&self.manager.vault_path().join(canvas), &new_name)
-                })
-                .await?,
-        );
+        {
+            let root = self.manager.vault_path();
+            let lg = self.manager.link_graph_flushed().await;
+            let graph = lg.read().await;
+            let links = crate::canvas_tools::MoveLinks {
+                points_here: &|canvas, target| {
+                    graph.resolve_from(&root.join(canvas), target) == Some(from_full)
+                },
+                name_reaches_it: &|canvas| after.reaches_moved(&root.join(canvas), &new_name),
+            };
+            link_updates.extend(
+                crate::canvas_tools::CanvasTools::new(self.manager.clone())
+                    .rewrites_for_move_where(from, to, &links)
+                    .await?,
+            );
+        }
 
         // The source is held to the content this move read, unless the caller
         // pinned it already: an edit that lands while the backlinks are being
@@ -897,6 +921,147 @@ impl BatchTools {
         })
     }
 
+    /// Fold the move of a file that isn't a note (an image, a PDF, a canvas)
+    /// onto `plan`, with the rewrite of every link and embed that points at
+    /// it, in notes and in canvases.
+    ///
+    /// The move is one rename, so the bytes never enter the plan: the file
+    /// can be large and needn't be text. The link graph holds notes only,
+    /// so the links to the file are found by reading the notes that mention
+    /// its name. Which of several files of one name a link means is still
+    /// the graph's rule to decide: a graph of the files of that name is
+    /// asked, as it is and as it will be once the file has moved.
+    async fn fold_file_move_with_links(
+        &self,
+        plan: ChangePlan,
+        request: &MoveRequest<'_>,
+    ) -> Result<(ChangePlan, Vec<String>)> {
+        use crate::wikilink_rewriter::{Moved, links_in, rewrite_links_to_moved};
+
+        self.manager.ensure_exists(Path::new(request.from)).await?;
+        let ends = self.move_ends(request.from, request.to)?;
+        let (from, to) = (ends.from.as_str(), ends.to.as_str());
+        let name_of = |path: &Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let (old_name, new_name) = (name_of(&ends.from_full), name_of(&ends.to_full));
+
+        let namesakes = self.files_named(&[&old_name, &new_name]).await?;
+        let named = |name: &str| {
+            let name = name.to_lowercase();
+            namesakes
+                .iter()
+                .filter(move |path| name_of(path).to_lowercase() == name)
+        };
+        let before = graph_of_files(named(&old_name).cloned())?;
+        let after = graph_of_files(
+            named(&new_name)
+                .filter(|path| **path != ends.from_full)
+                .cloned()
+                .chain([ends.to_full.clone()]),
+        )?;
+        let root = self.manager.vault_path();
+        // A link names the file by its name, extension included: `[[chart]]`
+        // is a note, whatever `chart.png` is called.
+        let old_key = old_name.to_lowercase();
+        let points_here = |source: &Path, target: &str| {
+            turbovault_core::okf::normalize_link_target(target)
+                .is_some_and(|parts| parts.last() == Some(&old_key))
+                && before.resolve_from(source, target) == Some(&ends.from_full)
+        };
+        let name_reaches_it =
+            |source: &Path| after.resolve_from(source, &new_name) == Some(&ends.to_full);
+
+        let mut link_updates: Vec<(String, String, String)> = Vec::new();
+        // In path order, so the notes updated come back the same way each time.
+        let mut notes = self.manager.cached_notes().await;
+        notes.sort_by(|a, b| a.path.cmp(&b.path));
+        for note in notes {
+            if !mentions(&note.content, &old_name) {
+                continue;
+            }
+            let rel = self.manager.relative_path(&note.path);
+            let content = self.read_file(&rel).await?;
+            let links: Vec<_> = links_in(&content)
+                .into_iter()
+                .filter(|link| points_here(&note.path, &link.target))
+                .collect();
+            let moved = Moved {
+                old: from,
+                new: to,
+                name_reaches_it: name_reaches_it(&note.path),
+            };
+            let rewritten = rewrite_links_to_moved(&rel, &content, &links, &moved);
+            if rewritten != content {
+                let hash = self.manager.hash_bytes(content.as_bytes())?;
+                link_updates.push((rel, rewritten, hash));
+            }
+        }
+        let links = crate::canvas_tools::MoveLinks {
+            points_here: &|canvas, target| points_here(&root.join(canvas), target),
+            name_reaches_it: &|canvas| name_reaches_it(&root.join(canvas)),
+        };
+        link_updates.extend(
+            crate::canvas_tools::CanvasTools::new(self.manager.clone())
+                .rewrites_for_move_where(from, to, &links)
+                .await?
+                .into_iter()
+                // A canvas that is itself the file being moved moves as it is.
+                .filter(|(canvas, _, _)| canvas != from),
+        );
+
+        let mut plan = rename_file(plan, &ends, request);
+        for (path, rewritten, hash) in &link_updates {
+            plan = plan
+                .upsert(path.clone(), rewritten.clone().into_bytes())
+                .expect_blob(path.clone(), hash.clone());
+        }
+        let updated = link_updates.into_iter().map(|(path, _, _)| path).collect();
+        Ok((plan, updated))
+    }
+
+    /// Every file in the vault whose name is one of `names`, compared
+    /// without regard to case, as absolute paths in order. Protected folders
+    /// are passed over, and a symlinked folder isn't followed, as in a scan.
+    async fn files_named(&self, names: &[&str]) -> Result<Vec<PathBuf>> {
+        let wanted: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+        let manager = Arc::clone(&self.manager);
+        tokio::task::spawn_blocking(move || {
+            let mut found = Vec::new();
+            let mut folders = vec![manager.vault_path().to_path_buf()];
+            while let Some(folder) = folders.pop() {
+                let Ok(entries) = std::fs::read_dir(&folder) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if manager.ensure_path_is_not_protected(&path).is_err() {
+                        continue;
+                    }
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    if kind.is_dir() {
+                        folders.push(path);
+                    } else if kind.is_file()
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| wanted.contains(&name.to_lowercase()))
+                    {
+                        found.push(path);
+                    }
+                }
+            }
+            found.sort();
+            found
+        })
+        .await
+        .map_err(|e| Error::other(format!("vault walk task failed: {e}")))
+    }
+
     /// `content`, the note the move in `ends` carries, with its own links
     /// brought along: links to itself, links written as paths from its old
     /// folder, and links by name that would mean another note from its new
@@ -1004,19 +1169,7 @@ impl BatchTools {
         if !moved {
             // Not a note the cache holds. It still has a name at its new
             // path, and nothing else of it matters here.
-            let metadata = turbovault_core::FileMetadata {
-                path: ends.to_full.clone(),
-                size: 0,
-                created_at: 0.0,
-                modified_at: 0.0,
-                checksum: String::new(),
-                is_attachment: false,
-            };
-            graph.add_file(&turbovault_core::VaultFile::new(
-                ends.to_full.clone(),
-                String::new(),
-                metadata,
-            ))?;
+            graph.add_file(&named_file(ends.to_full.clone()))?;
         }
         Ok(AfterMove {
             graph,
@@ -1167,6 +1320,49 @@ impl AfterMove {
     }
 }
 
+/// A file as a link graph needs it to answer for its name: a path, and
+/// nothing read from it.
+fn named_file(path: PathBuf) -> turbovault_core::VaultFile {
+    let metadata = turbovault_core::FileMetadata {
+        path: path.clone(),
+        size: 0,
+        created_at: 0.0,
+        modified_at: 0.0,
+        checksum: String::new(),
+        is_attachment: false,
+    };
+    turbovault_core::VaultFile::new(path, String::new(), metadata)
+}
+
+/// A link graph of `files` alone, to ask which of them a link target means.
+fn graph_of_files(files: impl Iterator<Item = PathBuf>) -> Result<turbovault_graph::LinkGraph> {
+    let mut graph = turbovault_graph::LinkGraph::new();
+    for file in files {
+        graph.add_file(&named_file(file))?;
+    }
+    Ok(graph)
+}
+
+/// Whether `content` has `name` in it, as written or as a Markdown link
+/// escapes it, without regard to case. A note that doesn't can't link to the
+/// file of that name, and needn't be parsed to find out.
+fn mentions(content: &str, name: &str) -> bool {
+    let escaped = turbovault_parser::parsers::link_utils::markdown_link_path(name);
+    [name, escaped.as_str()].into_iter().any(|needle| {
+        if needle.is_empty() {
+            false
+        } else if needle.is_ascii() {
+            // Most names, and asked of every note in the vault: no copy.
+            content
+                .as_bytes()
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+        } else {
+            content.to_lowercase().contains(&needle.to_lowercase())
+        }
+    })
+}
+
 /// Fold a rename by case onto `plan`: one rename, with no guard on the
 /// destination, which is the source's own file and replaces nothing.
 fn rename_in_place(plan: ChangePlan, ends: &MoveEnds) -> ChangePlan {
@@ -1174,6 +1370,22 @@ fn rename_in_place(plan: ChangePlan, ends: &MoveEnds) -> ChangePlan {
         from: ends.from.clone(),
         to: ends.to.clone(),
     })
+}
+
+/// Fold the rename of a file that isn't a note onto `plan`: one rename, the
+/// source held to the caller's hash or else to being there (it needn't be
+/// text, so there is no content read to hold it to), and the destination to
+/// the caller's guard.
+fn rename_file(plan: ChangePlan, ends: &MoveEnds, request: &MoveRequest<'_>) -> ChangePlan {
+    let plan = rename_in_place(plan, ends).with_precondition(
+        ends.from.clone(),
+        Precondition::for_in_place(request.expected_hash),
+    );
+    if ends.same_file {
+        plan
+    } else {
+        apply_dest_precondition(plan, &ends.to, request.dest_expected_hash)
+    }
 }
 
 /// Fold `remove(path)` plus its precondition into `plan` — the shared tail of

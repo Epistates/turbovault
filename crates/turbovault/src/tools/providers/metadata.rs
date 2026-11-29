@@ -440,7 +440,7 @@ impl MetadataProvider {
 
     /// Move any file within vault (binary-safe, confirmation-protected)
     #[tool(
-        description = "Move or rename any file in the vault, such as an image or PDF, byte for byte. Links to it are not updated; to move a note and update the links to it, use move_note. A file already at the destination is replaced.",
+        description = "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is replaced. To move a note, prefer move_note, which never replaces a note unless asked to.",
         title = "Move File",
         tags = ["write"],
         read_only = false,
@@ -449,6 +449,9 @@ impl MetadataProvider {
         open_world = false,
         output_schema = StandardResponse<MovedPayload>,
     )]
+    // Each argument is one of the tool's MCP parameters; the macro reads the
+    // input schema from this signature.
+    #[allow(clippy::too_many_arguments)]
     async fn move_file(
         &self,
         #[description(
@@ -467,6 +470,10 @@ impl MetadataProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the paths."
         )]
         commit_message: Option<String>,
+        #[description(
+            "Rewrite the links and embeds that point at the file, in notes and canvases, so they follow it. Default true; false leaves them pointing at the old path."
+        )]
+        update_backlinks: Option<bool>,
     ) -> McpResult<serde_json::Value> {
         // Safety: confirmations must match
         if from != confirm_from {
@@ -487,36 +494,64 @@ impl MetadataProvider {
         let message = self
             .resolve_commit_message(commit_message, || format!("move_file {from} -> {to}"))
             .await?;
-        FileTools::new(manager)
-            .move_file(
-                &from,
-                &to,
-                turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
-                turbovault_core::Precondition::Blind,
-                &message,
-            )
-            .await
-            .map_err(to_mcp_error)?;
+        let updated_sources = if update_backlinks.unwrap_or(true) {
+            // `blind`: this tool replaces whatever is at the destination.
+            let updated = BatchTools::new(manager)
+                .move_file_with_link_updates(
+                    &from,
+                    &to,
+                    expected_hash.as_deref(),
+                    Some("blind"),
+                    &message,
+                )
+                .await
+                .map_err(to_mcp_error)?;
+            Some(updated)
+        } else {
+            FileTools::new(manager)
+                .move_file(
+                    &from,
+                    &to,
+                    turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
+                    turbovault_core::Precondition::Blind,
+                    &message,
+                )
+                .await
+                .map_err(to_mcp_error)?;
+            None
+        };
 
-        self.after_write_one(
-            &vault_name,
-            VaultChange::Renamed {
+        let changes =
+            std::iter::once(VaultChange::Renamed {
                 from: from.clone(),
                 to: to.clone(),
-            },
-            WriteAttribution::host("move_file"),
-        )
-        .await;
-        StandardResponse::new(
+            })
+            .chain(updated_sources.iter().flatten().map(|source| {
+                VaultChange::Modified {
+                    path: source.clone(),
+                }
+            }));
+        self.after_write(&vault_name, changes, WriteAttribution::host("move_file"))
+            .await;
+        let links_left = updated_sources.is_none();
+        let response = StandardResponse::new(
             vault_name,
             "move_file",
             MovedPayload {
                 from,
                 to,
                 status: "moved",
-                link_sources_updated: None,
+                link_sources_updated: updated_sources,
             },
-        )
-        .to_json()
+        );
+        if links_left {
+            response
+                .with_warning(
+                    "Links pointing to the old path were not updated and may now be broken.",
+                )
+                .to_json()
+        } else {
+            response.to_json()
+        }
     }
 }

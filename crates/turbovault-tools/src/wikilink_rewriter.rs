@@ -43,9 +43,10 @@ use turbovault_parser::parsers::link_utils::{
     link_destination_end, markdown_link_path, markdown_link_target,
 };
 
-/// Every wikilink, embed and internal Markdown link in `content`, with the
-/// spans the parser reports. Links inside code are not links and are not
-/// returned, and neither are external URLs or same-note anchors.
+/// Every wikilink, embed, internal Markdown link and Markdown image in
+/// `content`, with the spans the parser reports. Links inside code are not
+/// links and are not returned, and neither are external URLs or same-note
+/// anchors.
 pub fn links_in(content: &str) -> Vec<Link> {
     let mut links = turbovault_parser::parse_wikilinks(content);
     links.extend(turbovault_parser::parse_embeds(content));
@@ -1162,6 +1163,28 @@ mod tests {
         let original = "no wikilinks here";
         let out = wrap_wikilinks_as_stale(original, "old.md");
         assert_eq!(out, original);
+    }
+
+    // ==================== Markdown images ====================
+
+    #[test]
+    fn markdown_images_are_rewritten_like_links() {
+        let content = "![d](assets/diagram.svg) ![d](<assets/diagram.svg> \"t\") ![r][i] [![d](diagram.svg)](https://example.com)\n\n[i]: ./assets/diagram.svg\n";
+        assert_eq!(
+            move_from(
+                "index.md",
+                content,
+                "assets/diagram.svg",
+                "assets/flow chart.svg"
+            ),
+            "![d](assets/flow%20chart.svg) ![d](<assets/flow chart.svg> \"t\") ![r][i] [![d](flow%20chart.svg)](https://example.com)\n\n[i]: ./assets/flow%20chart.svg\n"
+        );
+    }
+
+    #[test]
+    fn wrap_stale_markdown_image() {
+        let out = wrap_wikilinks_as_stale("![x](old.md) and `![x](old.md)`", "old.md");
+        assert_eq!(out, "~~![x](old.md)~~ and `![x](old.md)`");
     }
 
     // ==================== A name another note answers to ====================

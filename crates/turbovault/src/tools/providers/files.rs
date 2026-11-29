@@ -95,8 +95,8 @@ pub(super) struct MovedPayload {
     pub(super) to: String,
     /// Always `moved`.
     pub(super) status: &'static str,
-    /// Notes whose links were rewritten to follow it. `move_file` leaves
-    /// links alone and omits this.
+    /// Notes and canvases whose links were rewritten to follow it. Absent
+    /// when the move was asked to leave links alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) link_sources_updated: Option<Vec<String>>,
 }
