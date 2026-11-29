@@ -563,6 +563,16 @@ struct StatusPayload {
     status: &'static str,
 }
 
+/// What `remove_vault` returns.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct RemovedVaultPayload {
+    status: &'static str,
+    /// The active vault after the removal, which changes when the removed
+    /// vault was active. Absent when no vault is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_vault: Option<String>,
+}
+
 /// The outputSchema of a tool that returns one page of a list: the
 /// [`StandardResponse`] envelope with `meta.pagination` spelled out, which
 /// such a tool always sets. Only its schema is used; the field list mirrors
@@ -2093,10 +2103,13 @@ impl CoreToolHandler {
             }
         }
 
+        let was_active = self.multi_vault_mgr.get_active_vault().await == name;
         VaultLifecycleTools::new(self.multi_vault_mgr.clone())
             .remove_vault(name)
             .await
             .map_err(to_mcp_error)?;
+        let active_vault =
+            Some(self.multi_vault_mgr.get_active_vault().await).filter(|active| !active.is_empty());
         self.evict_vault(name).await;
         // Added again later, under this name, it is a runtime vault.
         self.configured_vaults
@@ -2107,9 +2120,28 @@ impl CoreToolHandler {
         if let Err(error) = self.forget_vault_state(name).await {
             tracing::warn!("Failed to persist vault state after removal: {error}");
         }
-        StandardResponse::new(name, "remove_vault", StatusPayload { status: "removed" })
-            .with_next_step("list_vaults")
-            .to_json()
+        let mut response = StandardResponse::new(
+            name,
+            "remove_vault",
+            RemovedVaultPayload {
+                status: "removed",
+                active_vault: active_vault.clone(),
+            },
+        )
+        .with_next_step("list_vaults");
+        if was_active {
+            response = response.with_warning(match &active_vault {
+                Some(active) => format!(
+                    "'{name}' was the active vault, so '{active}' is active now. Call \
+                     set_active_vault to choose another"
+                ),
+                None => format!(
+                    "'{name}' was the active vault and no vault is left, so none is active. Call \
+                     add_vault to register one"
+                ),
+            });
+        }
+        response.to_json()
     }
 
     /// Test-only: expose the lazy `CommitLocks` initializer for tests

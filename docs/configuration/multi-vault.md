@@ -21,7 +21,9 @@ vaults:
 
 **At runtime**, the agent calls `add_vault` (with `create: true` to make the folder first). Runtime registration is checked against the vault root policy: see [Security](index.md#security). On a network transport it's off unless `--allowed-vault-roots` is set.
 
-`list_vaults` lists them, `set_active_vault` changes the active one, and `remove_vault` unregisters one (its files are left alone).
+`add_vault` checks the name, the folder and the backend options before it asks the user to confirm, so the user is only asked about a registration that can go ahead. A folder that doesn't exist is refused; pass `create: true` to make it.
+
+`list_vaults` lists them, `set_active_vault` changes the active one, and `remove_vault` unregisters one (its files are left alone). Removing the active vault makes another registered vault active, and the result names it, or says no vault is left.
 
 ## Naming a vault per call
 

@@ -168,7 +168,7 @@ async fn lifecycle_rejects_invalid_names_templates_paths_and_duplicates() {
         .add_vault_from_path("missing", &missing_path, WriteBackend::Direct, None)
         .await
         .expect_err("registration must not create a missing path");
-    assert!(missing.to_string().contains("Use create_vault"));
+    assert!(missing.to_string().contains("create: true"), "{missing}");
     assert!(!missing_path.exists());
 
     let file_path = root.path().join("file");
