@@ -4,7 +4,7 @@
 //!
 //! Provides:
 //! - Directed graph of vault files and links
-//! - Link resolution (wikilinks, aliases, folder paths)
+//! - Link resolution (the linking note's folder, vault paths, names, aliases)
 //! - Backlink queries
 //! - Related notes discovery (BFS)
 //! - Orphan detection
@@ -18,8 +18,9 @@
 //! ```
 //! use turbovault_graph::LinkGraph;
 //!
-//! // Create a new link graph
-//! let graph = LinkGraph::new();
+//! // A graph for the vault at /vault. Notes are added by full path and
+//! // named by their path inside the vault.
+//! let graph = LinkGraph::with_root("/vault");
 //!
 //! // The graph is built by adding VaultFile objects
 //! // and their links will be indexed automatically
@@ -33,6 +34,18 @@
 //! - **Nodes**: Represent vault files (notes)
 //! - **Edges**: Represent links between files
 //! - **Directed**: Links flow from source to target
+//!
+//! ### Which note a link means
+//!
+//! The [`graph`] module documents the rules. In short: a link is read from
+//! the linking note's own folder first, then as a path from the vault root,
+//! then by name, alias and trailing path, without regard to case or to how
+//! accents are encoded. A link no note answers to may still name a file that
+//! is not a note ([`LinkGraph::set_attachments`]).
+//!
+//! The graph stays equal to one rebuilt from scratch however it is updated:
+//! a note that is added, removed or given another alias re-points the links
+//! in other notes that it affects.
 //!
 //! ### Graph Operations
 //!
@@ -92,7 +105,9 @@
 //!
 //! Built on `petgraph` for optimal performance:
 //! - Graph construction: O(n + m) where n = nodes, m = edges
-//! - Backlink queries: O(degree) with caching
+//! - Updating one note: O(its links), plus the links in other notes that
+//!   ask for a name it gained or lost
+//! - Backlink queries: O(degree)
 //! - Orphan detection: O(n)
 //! - Cycle detection: O(n + m)
 //! - Health analysis: O(n + m)
