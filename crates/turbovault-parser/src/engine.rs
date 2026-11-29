@@ -940,6 +940,11 @@ impl<'a> ParseEngine<'a> {
         depth: usize,
         full: bool,
     ) -> Option<Callout> {
+        // The first line, not the first paragraph: a quote that opens with
+        // an empty `>` line has its text further down.
+        if self.content[quote.start..text_start].contains('\n') {
+            return None;
+        }
         let header_end = line_end_without_line_ending(&self.content, text_start);
         let header = CalloutHeader::of(&self.content[text_start..header_end])?;
 

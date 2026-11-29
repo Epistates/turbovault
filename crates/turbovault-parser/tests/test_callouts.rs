@@ -221,6 +221,7 @@ fn what_is_not_a_callout() {
         "> [! ] nothing\n",
         "[!note] no quote\n",
         "> - [!note] in a list in a quote\n",
+        ">\n> [!note] under an empty first line\n",
     ] {
         let found = parse_callouts(content);
         assert!(found.is_empty(), "{content:?}: {found:?}");
