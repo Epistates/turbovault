@@ -20,7 +20,9 @@ use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 
 use turbovault_audit::{AuditEntry, AuditLog, OperationType, SnapshotStore};
-use turbovault_core::{Change, ChangePlan, Error, Precondition, Result, write_atomic};
+use turbovault_core::{
+    Change, ChangePlan, Error, Precondition, Result, create_dir_all_under, write_atomic_under,
+};
 use turbovault_git::{CommitHook, CommitLocks, VaultRepo};
 
 /// Outcome of applying one [`ChangePlan`] to a substrate (design §6.3) — the
@@ -195,10 +197,20 @@ impl DirectSubstrate {
 
     /// Take the vault's cross-process write lock, an advisory lock on
     /// `.turbovault/write.lock`, waiting for any other holder.
+    ///
+    /// Every write starts here, so this is also where a vault whose folder is
+    /// gone is refused. `.turbovault` is created one level deep, never
+    /// together with the folder above it: a vault on a drive that was
+    /// unplugged must stay missing, not come back as a new, empty folder that
+    /// the next freshness pass would take for the vault.
     async fn lock_vault(&self) -> Result<std::fs::File> {
         let state_dir = self.vault_path.join(".turbovault");
-        tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&state_dir)?;
+        let locked = tokio::task::spawn_blocking(move || {
+            match std::fs::create_dir(&state_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -208,8 +220,20 @@ impl DirectSubstrate {
             Ok(file)
         })
         .await
-        .map_err(|e| Error::other(format!("vault lock task failed: {e}")))?
-        .map_err(Error::io)
+        .map_err(|e| Error::other(format!("vault lock task failed: {e}")))?;
+        locked.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => self.vault_folder_missing(),
+            _ => Error::io(e),
+        })
+    }
+
+    /// The error for a write to a vault whose root folder isn't there.
+    fn vault_folder_missing(&self) -> Error {
+        Error::config_error(format!(
+            "the vault folder is missing: {}. Nothing was written. If the vault is on a \
+             removable or network drive, reconnect it and try again",
+            self.vault_path.display()
+        ))
     }
 
     /// Apply `plan`: its preconditions are all checked before anything is
@@ -336,7 +360,8 @@ impl DirectSubstrate {
 
         let bytes = content.to_vec();
         let target = full.clone();
-        tokio::task::spawn_blocking(move || write_atomic(&target, &bytes))
+        let root = self.vault_path.clone();
+        tokio::task::spawn_blocking(move || write_atomic_under(&root, &target, &bytes))
             .await
             .map_err(|e| Error::other(format!("write task failed: {e}")))?
             .map_err(Error::io)?;
@@ -404,7 +429,11 @@ impl DirectSubstrate {
             .map_err(|e| Error::io_at(from, e))?;
 
         if let Some(parent) = to_full.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(Error::io)?;
+            let (root, parent) = (self.vault_path.clone(), parent.to_path_buf());
+            tokio::task::spawn_blocking(move || create_dir_all_under(&root, &parent))
+                .await
+                .map_err(|e| Error::other(format!("rename task failed: {e}")))?
+                .map_err(Error::io)?;
         }
         match tokio::fs::rename(&from_full, &to_full).await {
             Ok(()) => {}
