@@ -306,15 +306,15 @@ impl PathValidator {
         let root = lexically_normalize(vault_root);
         let addressed = lexically_normalize(&root.join(path));
         if !addressed.starts_with(&root) {
-            return Err(Error::path_traversal(addressed));
+            return Err(Error::path_traversal(path));
         }
 
         // A path the filesystem cannot resolve (a symlink loop, a directory
         // that cannot be read) cannot be shown to stay inside, so it does not.
         let real = soft_canonicalize::soft_canonicalize(&addressed)
-            .map_err(|_| Error::path_traversal(&addressed))?;
+            .map_err(|_| Error::path_traversal(path))?;
         let Ok(real_relative) = real.strip_prefix(real_root) else {
-            return Err(Error::path_traversal(addressed));
+            return Err(Error::path_traversal(path));
         };
 
         Ok(ResolvedPath {

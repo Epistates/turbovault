@@ -1467,6 +1467,21 @@ impl CoreToolHandler {
         self.resource_hub.forget(vault_name);
     }
 
+    /// `error` with every path under a registered vault written relative to
+    /// it, in its message and its `data.path`, as [`Self::polish_error_result`]
+    /// does for a tool result. For errors that leave the server some other
+    /// way, such as `resources/read`.
+    pub(super) async fn relativize_error(&self, mut error: McpError) -> McpError {
+        let roots = self.vault_roots().await;
+        error.message = relativize_paths(&error.message, &roots);
+        if let Some(data) = error.context.as_mut().and_then(|ctx| ctx.data.as_mut())
+            && let Some(path) = data.get("path").and_then(serde_json::Value::as_str)
+        {
+            data["path"] = serde_json::json!(relativize_paths(path, &roots));
+        }
+        error
+    }
+
     /// Finish a failed tool result for the model that reads it. A path under
     /// a registered vault is written relative to it, so no absolute server
     /// path leaves the server, and a note that was not found gets up to

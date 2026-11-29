@@ -424,15 +424,15 @@ impl super::CoreToolHandler {
             return Err(McpError::resource_not_found(uri));
         }
         let manager = self.manager_for_vault(&vault).await?;
-        let content = manager
-            .read_file(std::path::Path::new(&path))
-            .await
-            .map_err(|error| match error.category() {
-                turbovault_core::error::ErrorCategory::NotFound => {
-                    McpError::resource_not_found(uri)
-                }
-                _ => super::to_mcp_error(error),
-            })?;
+        let content = match manager.read_file(std::path::Path::new(&path)).await {
+            Ok(content) => content,
+            Err(error) if error.category() == turbovault_core::error::ErrorCategory::NotFound => {
+                return Err(McpError::resource_not_found(uri));
+            }
+            // Written relative to the vault, as a tool's error is, so the
+            // server's own paths stay on the server.
+            Err(error) => return Err(self.relativize_error(super::to_mcp_error(error)).await),
+        };
         Ok(ResourceResult::text(uri, content).with_mime_type("text/markdown"))
     }
 
