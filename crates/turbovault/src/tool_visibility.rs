@@ -221,10 +221,10 @@ impl ToolVisibilitySettings {
     /// `require_read_only` is annotated read-only and not destructive. A
     /// hidden tool is still callable.
     pub fn permits_call(&self, tool: &turbomcp::Tool) -> bool {
-        if !self.allowed.is_empty() && !self.allowed.iter().any(|name| *name == tool.name) {
+        if !self.allowed.is_empty() && !self.allowed.contains(&tool.name) {
             return false;
         }
-        if self.disabled.iter().any(|name| *name == tool.name) {
+        if self.disabled.contains(&tool.name) {
             return false;
         }
         if self.require_read_only
