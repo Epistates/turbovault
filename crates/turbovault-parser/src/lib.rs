@@ -144,7 +144,7 @@ pub use canvas::{Canvas, CanvasEdge, CanvasNode, CanvasReference, parse_canvas};
 pub use engine::ReferenceDefinition;
 pub use frontmatter::{
     FrontmatterBlock, FrontmatterFormat, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_DEPTH,
-    frontmatter_block, parse_frontmatter_toml, parse_frontmatter_yaml,
+    MAX_FRONTMATTER_VALUES, frontmatter_block, parse_frontmatter_toml, parse_frontmatter_yaml,
 };
 pub use models::TaskStatus;
 pub use parsers::Parser;
