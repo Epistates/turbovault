@@ -327,8 +327,17 @@ impl Snapshot {
         // Missing target (as first written) and the notes that link to it,
         // keyed by the target folded for comparison.
         let mut wanted: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
-        for (source, links) in &self.unresolved {
-            let source = self.relative_of(source);
+        // In path order, so the spelling a page is listed under is the first
+        // note's, the same on every run.
+        let mut by_source: Vec<(String, &Vec<Link>)> = self
+            .unresolved
+            .iter()
+            .map(|(source, links)| (self.relative_of(source), links))
+            .collect();
+        by_source.sort_by(|a, b| a.0.cmp(&b.0));
+        for (source, links) in by_source {
+            let mut links: Vec<&Link> = links.iter().collect();
+            links.sort_by_key(|link| (link.position.line, link.position.column));
             for link in links {
                 let name = link.target.split('#').next().unwrap_or("").trim();
                 if name.is_empty() {

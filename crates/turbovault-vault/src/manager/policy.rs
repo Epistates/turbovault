@@ -26,7 +26,13 @@ const MAX_POLICY_BYTES: u64 = 64 * 1024;
 /// settled on for a project's instructions; `CLAUDE.md` is the older one.
 pub const CONVENTIONS_NOTES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
-/// A vault's own rules. See the [module docs](self).
+/// A vault's own rules, read from [`VAULT_POLICY_FILE`] at its root.
+///
+/// Server configuration says what an operator lets TurboVault do. This says
+/// what the vault is: which folders hold sources that must stay as they were
+/// captured, and which note tells an agent how the vault is organized. It
+/// travels with the vault, so every client that opens it gets the same
+/// rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VaultPolicy {
