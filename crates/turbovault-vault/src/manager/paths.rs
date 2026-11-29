@@ -2,7 +2,53 @@
 
 use super::*;
 
+/// The destination of a move, as [`VaultManager::resolve_move_target`]
+/// resolves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MoveTarget {
+    /// Absolute path the file moves to.
+    pub path: PathBuf,
+    /// Whether that is the source's own file under another spelling of its
+    /// name, `plan.md` to `Plan.md` on a filesystem that folds names. Such a
+    /// move is a rename, with nothing at the destination to replace.
+    pub same_file: bool,
+}
+
 impl VaultManager {
+    /// Resolve the destination `to` of a move whose source resolved to
+    /// `from`.
+    ///
+    /// [`Self::resolve_path`] spells a path the way the filesystem stores it,
+    /// so on a filesystem that folds names a destination that differs from
+    /// the source only in the case of its name resolves to the source. Read
+    /// that way, a rename by case is a move onto itself. Here the name is
+    /// kept as written, so the move can be the rename the caller asked for.
+    /// The folders above the name keep their stored spelling: a move renames
+    /// a file, not the folders it is in.
+    ///
+    /// A destination that is the source, spelling included, is refused:
+    /// there is nothing to move.
+    pub fn resolve_move_target(&self, from: &Path, to: &Path) -> Result<MoveTarget> {
+        let path = self.resolve_path(to)?;
+        if path != from {
+            return Ok(MoveTarget {
+                path,
+                same_file: false,
+            });
+        }
+        match (to.file_name(), from.file_name()) {
+            (Some(written), Some(stored)) if written != stored => Ok(MoveTarget {
+                path: from.with_file_name(written),
+                same_file: true,
+            }),
+            _ => Err(Error::validation_error(format!(
+                "{} is already at that path: a move needs a destination other than its source",
+                self.relative_path(from)
+            ))),
+        }
+    }
+
     /// Resolve a path against the vault, with traversal protection.
     ///
     /// This is the note-API resolver: it enforces BOTH the vault boundary and

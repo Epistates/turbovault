@@ -2765,6 +2765,76 @@ async fn a_note_addressed_in_another_unicode_form_is_one_note() {
     assert_eq!(manager.relative_path(&addressed), stored);
 }
 
+/// `move_file` to the same name in another case renames the file. On a
+/// filesystem that folds names the destination used to resolve to the source,
+/// so the move reported success and changed nothing.
+#[tokio::test]
+async fn move_file_by_case_alone_renames_the_file() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("plan.md"), "# Plan\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        return;
+    }
+
+    // The default destination guard: nothing is replaced, so it has
+    // nothing to refuse.
+    manager
+        .move_file(
+            Path::new("plan.md"),
+            Path::new("Plan.md"),
+            Precondition::ExpectExists,
+            Precondition::ExpectAbsent,
+            "rename",
+        )
+        .await
+        .unwrap();
+
+    let stored: Vec<String> = std::fs::read_dir(temp_dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".md"))
+        .collect();
+    assert_eq!(stored, ["Plan.md"]);
+    assert_eq!(cached_paths(&manager).await, ["Plan.md"]);
+    manager.reconcile_now().await;
+    assert_eq!(cached_paths(&manager).await, ["Plan.md"]);
+}
+
+/// A move onto itself is refused, and a missing source is still not found
+/// first.
+#[tokio::test]
+async fn move_file_onto_itself_is_refused() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("a.md"), "# A\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+
+    let onto_itself = |path: &'static str| {
+        manager.move_file(
+            Path::new(path),
+            Path::new(path),
+            Precondition::ExpectExists,
+            Precondition::Blind,
+            "move",
+        )
+    };
+    assert!(matches!(
+        onto_itself("a.md").await,
+        Err(Error::ValidationError { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("a.md")).unwrap(),
+        "# A\n"
+    );
+    assert!(matches!(
+        onto_itself("ghost.md").await,
+        Err(Error::FileNotFound { .. })
+    ));
+}
+
 /// A note renamed by case alone outside the server (in Finder, in Obsidian)
 /// is one note under its new name. On a filesystem that folds names the old
 /// name still opens the file, which used to keep the old entry in the cache

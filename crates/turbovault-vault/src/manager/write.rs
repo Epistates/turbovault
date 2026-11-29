@@ -255,12 +255,17 @@ impl VaultManager {
             Ok(self.relative_path(&self.resolve_path(Path::new(path))?))
         };
 
-        let touched = plan.touched_paths();
-        let named = touched
-            .iter()
-            .chain(plan.preconditions.iter().map(|(path, _)| path));
         let mut unresolved = false;
-        for path in named {
+        for change in &plan.changes {
+            unresolved |= match change {
+                Change::Upsert { path, .. } | Change::Remove { path } => resolve(path)? != *path,
+                Change::Rename { from, to } => {
+                    let source = self.resolve_path(Path::new(from.as_str()))?;
+                    self.relative_path(&source) != *from || self.rename_target(&source, to)? != *to
+                }
+            };
+        }
+        for (path, _) in &plan.preconditions {
             unresolved |= resolve(path)? != *path;
         }
         if !unresolved {
@@ -272,8 +277,9 @@ impl VaultManager {
             match change {
                 Change::Upsert { path, .. } | Change::Remove { path } => *path = resolve(path)?,
                 Change::Rename { from, to } => {
-                    *from = resolve(from)?;
-                    *to = resolve(to)?;
+                    let source = self.resolve_path(Path::new(from.as_str()))?;
+                    *to = self.rename_target(&source, to)?;
+                    *from = self.relative_path(&source);
                 }
             }
         }
@@ -281,6 +287,13 @@ impl VaultManager {
             *path = resolve(path)?;
         }
         Ok(Some(resolved))
+    }
+
+    /// The destination of a rename from `source`, vault-relative, keeping
+    /// the new spelling of a rename by case ([`Self::resolve_move_target`]).
+    fn rename_target(&self, source: &Path, to: &str) -> Result<String> {
+        let target = self.resolve_move_target(source, Path::new(to))?;
+        Ok(self.relative_path(&target.path))
     }
 
     /// Edit file using SEARCH/REPLACE blocks (LLM-optimized)
@@ -449,20 +462,25 @@ impl VaultManager {
         message: &str,
     ) -> Result<()> {
         let from_path = self.resolve_path(from)?;
-        let to_path = self.resolve_path(to)?;
         let rel_from = self.relative_path(&from_path);
-        let rel_to = self.relative_path(&to_path);
 
         // A move has nothing to do without its source.
         self.ensure_exists(from).await?;
 
-        let plan = ChangePlan::new(message)
+        let target = self.resolve_move_target(&from_path, to)?;
+        let rel_to = self.relative_path(&target.path);
+
+        let mut plan = ChangePlan::new(message)
             .with_change(Change::Rename {
                 from: rel_from.clone(),
                 to: rel_to.clone(),
             })
-            .with_precondition(rel_from, src_precondition)
-            .with_precondition(rel_to, dest_precondition);
+            .with_precondition(rel_from, src_precondition);
+        // A rename by case lands on the source's own file, so there is
+        // nothing else at the destination for a guard to protect.
+        if !target.same_file {
+            plan = plan.with_precondition(rel_to, dest_precondition);
+        }
 
         self.apply_one(&plan).await
     }

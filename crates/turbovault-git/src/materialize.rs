@@ -175,6 +175,12 @@ impl VaultRepo {
             };
             let target = workdir.join(rel);
             let actual = match std::fs::symlink_metadata(&target) {
+                // A path the commit doesn't have, opening a file stored under
+                // another spelling of its name: on a filesystem that folds
+                // names, `Plan.md` opens `plan.md`. That file is `plan.md`'s,
+                // and this path is as absent here as it is in the commit,
+                // which is what lets a note be renamed by case.
+                Ok(_) if expected.is_none() && !stored_under_this_name(&target) => None,
                 Ok(metadata) if metadata.file_type().is_file() => Some(std::fs::read(&target)?),
                 Ok(_) => {
                     return Err(Error::other(format!(
@@ -242,6 +248,21 @@ impl VaultRepo {
             Some(head) => self.materialize(head, paths),
             None => Ok(()),
         }
+    }
+}
+
+/// Whether `target`'s folder lists it under exactly this name, rather than
+/// under another spelling the filesystem treats as the same.
+fn stored_under_this_name(target: &Path) -> bool {
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return true;
+    };
+    match std::fs::read_dir(parent) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name() == name),
+        // Unreadable, so there is nothing to tell the two apart by.
+        Err(_) => true,
     }
 }
 

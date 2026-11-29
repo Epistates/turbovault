@@ -469,6 +469,11 @@ impl BatchTools {
             // destination precondition decodes from `dest_expected_hash`
             // (omitted → expect_absent, the clobber guard).
             let content = self.read_file(from).await?;
+            let ends = self.move_ends(from, to)?;
+            if ends.same_file {
+                let guard = in_place_guard(expected_hash);
+                return Ok(rename_in_place(plan, &ends).with_precondition(ends.from, guard));
+            }
             let mut p = plan.remove(from).upsert(to, content.into_bytes());
             if let Some(token) = expected_hash {
                 p = p.expect_blob(from, token.to_string());
@@ -607,13 +612,14 @@ impl BatchTools {
         use crate::wikilink_rewriter::rewrite_links_from;
 
         let content = self.read_file(from).await?;
-        let from_full = self.manager.vault_path().join(from);
+        let ends = self.move_ends(from, to)?;
+        let (from, to, from_full) = (ends.from.as_str(), ends.to.as_str(), &ends.from_full);
 
         let backlink_paths = {
             let lg = self.manager.link_graph_flushed().await;
             let graph = lg.read().await;
             graph
-                .backlinks(&from_full)
+                .backlinks(from_full)
                 .map_err(|e| Error::other(format!("backlink lookup: {}", e)))?
                 .into_iter()
                 .map(|(p, _links)| p)
@@ -629,7 +635,7 @@ impl BatchTools {
             let rel_str = self.rel_backlink_path(full_src)?;
             let src_content = self.read_file(&rel_str).await?;
             let links = self
-                .links_resolving_to(full_src, &src_content, &from_full)
+                .links_resolving_to(full_src, &src_content, from_full)
                 .await;
             let rewritten = rewrite_links_from(&rel_str, &src_content, &links, from, to);
             if rewritten == src_content {
@@ -653,10 +659,16 @@ impl BatchTools {
             Some(token) => token.to_string(),
             None => self.manager.hash_bytes(content.as_bytes())?,
         };
-        let mut plan = plan
-            .upsert(to, content.into_bytes())
-            .expect_blob(from, from_token);
-        plan = apply_dest_precondition(plan, to, dest_expected_hash);
+        // A rename by case is one file under a new name. Written as a copy
+        // and a remove, it would write the note and then delete it.
+        let mut plan = if ends.same_file {
+            rename_in_place(plan, &ends).expect_blob(from, from_token)
+        } else {
+            let plan = plan
+                .upsert(to, content.into_bytes())
+                .expect_blob(from, from_token);
+            apply_dest_precondition(plan, to, dest_expected_hash)
+        };
         for (rel_path, rewritten, hash) in &link_updates {
             plan = plan
                 .upsert(rel_path.clone(), rewritten.clone().into_bytes())
@@ -665,7 +677,11 @@ impl BatchTools {
         // The source goes last. A direct apply is sequential with no
         // rollback, so a failure partway leaves a copy behind rather than no
         // copy at all.
-        let plan = plan.remove(from);
+        let plan = if ends.same_file {
+            plan
+        } else {
+            plan.remove(from)
+        };
 
         let updated = link_updates.into_iter().map(|(p, _, _)| p).collect();
         Ok((plan, updated))
@@ -731,6 +747,23 @@ impl BatchTools {
 
         let updated = link_updates.into_iter().map(|(p, _, _)| p).collect();
         Ok((plan, updated))
+    }
+
+    /// Resolve the two ends of a move. Both come back as the vault stores
+    /// them, so the plan, the link graph lookup and the link rewriter all
+    /// name the note the same way. A destination that is the source itself
+    /// is refused.
+    fn move_ends(&self, from: &str, to: &str) -> Result<MoveEnds> {
+        let from_full = self.manager.resolve_path(std::path::Path::new(from))?;
+        let target = self
+            .manager
+            .resolve_move_target(&from_full, std::path::Path::new(to))?;
+        Ok(MoveEnds {
+            from: self.manager.relative_path(&from_full),
+            to: self.manager.relative_path(&target.path),
+            from_full,
+            same_file: target.same_file,
+        })
     }
 
     /// The links in `content`, the note at `source` (wikilinks, embeds and
@@ -809,6 +842,28 @@ impl BatchTools {
             .ok_or_else(|| Error::invalid_path(format!("non-utf8 source path: {:?}", rel)))?;
         Ok(turbovault_core::path_to_slash(rel))
     }
+}
+
+/// The two ends of a move, resolved by [`BatchTools::move_ends`].
+struct MoveEnds {
+    /// Vault-relative path of the source, as stored.
+    from: String,
+    /// Vault-relative path of the destination.
+    to: String,
+    /// Absolute path of the source, the key the link graph holds it under.
+    from_full: PathBuf,
+    /// The destination is the source's own file under a new spelling of its
+    /// name: a rename by case on a filesystem that folds names.
+    same_file: bool,
+}
+
+/// Fold a rename by case onto `plan`: one rename, with no guard on the
+/// destination, which is the source's own file and replaces nothing.
+fn rename_in_place(plan: ChangePlan, ends: &MoveEnds) -> ChangePlan {
+    plan.with_change(Change::Rename {
+        from: ends.from.clone(),
+        to: ends.to.clone(),
+    })
 }
 
 /// Fold `upsert(path, bytes)` plus an optional `expect_blob` CAS

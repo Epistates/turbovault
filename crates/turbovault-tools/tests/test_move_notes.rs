@@ -1,0 +1,256 @@
+//! Moving and renaming notes through `BatchTools`: what happens to the note,
+//! to the links that point at it and to its own links, on both backends.
+
+use std::path::Path;
+use std::sync::Arc;
+use tempfile::TempDir;
+use turbovault_core::config::WriteBackend;
+use turbovault_core::{ConfigProfile, VaultConfig};
+use turbovault_tools::{BatchOperation, BatchTools};
+use turbovault_vault::VaultManager;
+
+/// A vault holding `files`, on `backend`. A Git vault starts with one commit
+/// of them.
+async fn vault_on(backend: WriteBackend, files: &[(&str, &str)]) -> (TempDir, Arc<VaultManager>) {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    for (path, content) in files {
+        let full = root.join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, content).unwrap();
+    }
+    if backend == WriteBackend::Git {
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head("main");
+        let repo = git2::Repository::init_opts(root, &options).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "seed", &tree, &[])
+            .unwrap();
+    }
+
+    let mut config = ConfigProfile::Development.create_config();
+    config.vaults.push(
+        VaultConfig::builder("test", root)
+            .write_backend(backend)
+            .build()
+            .unwrap(),
+    );
+    let manager = VaultManager::new(config).unwrap();
+    manager.initialize().await.unwrap();
+    (temp_dir, Arc::new(manager))
+}
+
+async fn vault(files: &[(&str, &str)]) -> (TempDir, Arc<VaultManager>) {
+    vault_on(WriteBackend::Direct, files).await
+}
+
+fn read(dir: &TempDir, path: &str) -> String {
+    std::fs::read_to_string(dir.path().join(path)).unwrap()
+}
+
+/// The names in the vault's root folder that end in `.md`, as stored, sorted.
+fn notes_in_root(dir: &TempDir) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.to_lowercase().ends_with(".md"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The vault-relative paths of the notes in the cache, sorted.
+async fn cached_notes(manager: &VaultManager) -> Vec<String> {
+    let mut paths: Vec<String> = manager
+        .cached_notes()
+        .await
+        .iter()
+        .map(|note| manager.relative_path(&note.path))
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Whether the filesystem under `dir` finds a name whatever its case, as the
+/// default macOS and Windows ones do.
+fn folds_case(dir: &TempDir) -> bool {
+    std::fs::write(dir.path().join("CaseProbe.tmp"), b"x").unwrap();
+    let folds = dir.path().join("caseprobe.tmp").exists();
+    std::fs::remove_file(dir.path().join("CaseProbe.tmp")).unwrap();
+    folds
+}
+
+/// The names in the tree of a Git vault's HEAD commit.
+fn names_in_head(dir: &TempDir) -> Vec<String> {
+    let repo = git2::Repository::open(dir.path()).unwrap();
+    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+    tree.iter()
+        .filter_map(|entry| entry.name().ok().map(str::to_string))
+        .collect()
+}
+
+const PLAN: &str = "# Plan\n\nThe only copy of this note.\n";
+
+// ==================== A move onto itself, and a rename by case ====================
+
+/// A move whose destination is its source used to be planned as "write the
+/// destination, then remove the source", which deleted the note. It is
+/// refused, whatever the destination guard, and the note stays.
+#[tokio::test]
+async fn a_move_onto_itself_is_refused_and_keeps_the_note() {
+    for backend in [WriteBackend::Direct, WriteBackend::Git] {
+        let (dir, manager) = vault_on(backend, &[("a.md", PLAN)]).await;
+        let tools = BatchTools::new(manager);
+
+        for dest_guard in [None, Some("blind")] {
+            let error = tools
+                .move_file_with_link_updates("a.md", "a.md", None, dest_guard, "move")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, turbovault_core::Error::ValidationError { .. }),
+                "{backend:?}: {error}"
+            );
+            assert!(error.to_string().contains("a.md"), "{error}");
+        }
+        assert_eq!(read(&dir, "a.md"), PLAN, "{backend:?}");
+        if backend == WriteBackend::Git {
+            assert_eq!(names_in_head(&dir), ["a.md"]);
+        }
+    }
+}
+
+/// On a filesystem that folds names, `plan.md` to `Plan.md` is a rename of
+/// one file. It needs no destination guard lifted (nothing is replaced), the
+/// note keeps its content, and the links to it take the new spelling.
+#[tokio::test]
+async fn a_case_only_rename_renames_the_note() {
+    let (dir, manager) = vault(&[("plan.md", PLAN), ("index.md", "See [[plan]].\n")]).await;
+    if !folds_case(&dir) {
+        return;
+    }
+
+    let updated = BatchTools::new(manager.clone())
+        .move_file_with_link_updates("plan.md", "Plan.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(notes_in_root(&dir), ["Plan.md", "index.md"]);
+    assert_eq!(read(&dir, "Plan.md"), PLAN);
+    assert_eq!(updated, ["index.md"]);
+    assert_eq!(read(&dir, "index.md"), "See [[Plan]].\n");
+    assert_eq!(cached_notes(&manager).await, ["Plan.md", "index.md"]);
+    assert_eq!(
+        manager.get_backlinks(Path::new("Plan.md")).await.unwrap(),
+        [dir.path().join("index.md")]
+    );
+}
+
+/// The same rename with the destination guard lifted, which is what a caller
+/// refused by the old default reached for, and which then deleted the note.
+#[tokio::test]
+async fn a_case_only_rename_with_a_blind_destination_keeps_the_note() {
+    let (dir, manager) = vault(&[("plan.md", PLAN)]).await;
+    if !folds_case(&dir) {
+        return;
+    }
+
+    BatchTools::new(manager)
+        .move_file_with_link_updates("plan.md", "Plan.md", None, Some("blind"), "move")
+        .await
+        .unwrap();
+
+    assert_eq!(notes_in_root(&dir), ["Plan.md"]);
+    assert_eq!(read(&dir, "Plan.md"), PLAN);
+}
+
+/// A batch `MoveNote` by case alone, link-aware and rename-only.
+#[tokio::test]
+async fn a_batch_case_only_rename_renames_the_note() {
+    for update_backlinks in [None, Some(false)] {
+        let (dir, manager) = vault(&[("plan.md", PLAN)]).await;
+        if !folds_case(&dir) {
+            return;
+        }
+
+        let result = BatchTools::new(manager)
+            .batch_execute(
+                vec![BatchOperation::MoveNote {
+                    from: "plan.md".into(),
+                    to: "Plan.md".into(),
+                    expected_hash: None,
+                    dest_expected_hash: None,
+                    update_backlinks,
+                }],
+                "batch",
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.errors);
+        assert_eq!(notes_in_root(&dir), ["Plan.md"]);
+        assert_eq!(read(&dir, "Plan.md"), PLAN);
+    }
+}
+
+/// On a Git vault the rename is one commit that drops the old name and adds
+/// the new one, and the working tree is left clean under the new name. It
+/// used to be refused as two changes to one path.
+#[tokio::test]
+async fn a_case_only_rename_on_a_git_vault_is_one_commit() {
+    let (dir, manager) = vault_on(
+        WriteBackend::Git,
+        &[("plan.md", PLAN), ("index.md", "See [[plan]].\n")],
+    )
+    .await;
+    if !folds_case(&dir) {
+        return;
+    }
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("plan.md", "Plan.md", None, None, "rename plan")
+        .await
+        .unwrap();
+
+    assert_eq!(notes_in_root(&dir), ["Plan.md", "index.md"]);
+    assert_eq!(read(&dir, "Plan.md"), PLAN);
+    assert_eq!(read(&dir, "index.md"), "See [[Plan]].\n");
+    let mut committed = names_in_head(&dir);
+    committed.sort();
+    assert_eq!(committed, ["Plan.md", "index.md"]);
+
+    let repo = git2::Repository::open(dir.path()).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.message().ok(), Some("rename plan"));
+    assert_eq!(head.parent_count(), 1, "the rename is one commit");
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true);
+    let dirty: Vec<String> = repo
+        .statuses(Some(&mut options))
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.path().ok().map(str::to_string))
+        .collect();
+    assert!(dirty.is_empty(), "the working tree is not clean: {dirty:?}");
+
+    // The renamed note takes a write like any other.
+    manager
+        .write_file(
+            Path::new("Plan.md"),
+            "# Plan\n\nRevised.\n",
+            turbovault_core::Precondition::ExpectExists,
+            "revise",
+        )
+        .await
+        .unwrap();
+    assert_eq!(read(&dir, "Plan.md"), "# Plan\n\nRevised.\n");
+}
