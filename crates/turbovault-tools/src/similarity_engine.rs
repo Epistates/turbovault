@@ -31,6 +31,7 @@ use turbovault_vault::VaultManager;
 
 use crate::plain_text::note_text;
 use crate::search_engine::is_stopword;
+use crate::tokenizer;
 
 /// Similarity search result
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,25 +674,30 @@ impl SimilarityEngine {
     }
 }
 
-/// The words a text is indexed by: split on whitespace and ASCII
-/// punctuation, at least three bytes long, lowercased, stopwords dropped.
+/// The words a text is indexed by: split the way search splits them (runs
+/// of letters and digits, and each character of Chinese, Japanese and
+/// Korean text on its own), lower-cased, stopwords dropped.
+///
+/// A word is kept whatever its length. Dropping words under three bytes cost
+/// `Go`, `AI` and `UX`, and what counts is how rare a word is, which the
+/// weights already measure.
 fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
-        .filter(|w| w.len() >= 3)
-        .map(|w| w.to_lowercase())
-        .filter(|w| !is_stopword(w))
+    tokenizer::terms(&mut tokenizer::words(), text)
+        .into_iter()
+        .filter(|word| !is_stopword(word))
         .collect()
 }
 
-/// Tokenize text into lowercase terms, filtering stopwords and short words.
-/// Generates both unigrams and bigrams for better semantic capture. The
+/// Tokenize text into lowercase terms, filtering stopwords. Generates both
+/// unigrams and bigrams, so notes that share a pair of words in a row score
+/// higher than notes that share the two words apart. The
 /// engine builds the same terms as keys; this spells them out for tests.
 #[cfg(test)]
 pub(crate) fn tokenize(text: &str) -> Vec<String> {
     let words = words(text);
     let mut tokens = words.clone();
 
-    // Add bigrams for better semantic matching
+    // Add bigrams
     for pair in words.windows(2) {
         tokens.push(format!("{}_{}", pair[0], pair[1]));
     }
@@ -725,13 +731,24 @@ mod tests {
         assert!(tokens.contains(&"learning_algorithms".to_string()));
     }
 
+    /// A word is kept whatever its length: only stopwords go.
     #[test]
-    fn test_tokenize_filters_short_words() {
-        let tokens = tokenize("I am a ok fine yes no do go");
-        // Most of these are <3 chars or stopwords
-        assert!(!tokens.contains(&"am".to_string()));
-        assert!(!tokens.contains(&"ok".to_string()));
-        assert!(tokens.contains(&"fine".to_string()));
+    fn test_tokenize_keeps_short_words() {
+        let tokens = tokenize("Go and AI are fine, as is UX on k8s");
+        for kept in ["go", "ai", "fine", "ux", "k8s"] {
+            assert!(tokens.contains(&kept.to_string()), "{kept}: {tokens:?}");
+        }
+        for dropped in ["and", "are", "is", "on"] {
+            assert!(!tokens.contains(&dropped.to_string()), "{dropped}");
+        }
+    }
+
+    /// Text written without spaces is compared character by character, and
+    /// by pairs of characters in a row.
+    #[test]
+    fn test_tokenize_unspaced_scripts() {
+        let tokens = tokenize("図書館");
+        assert_eq!(tokens, ["図", "書", "館", "図_書", "書_館"]);
     }
 
     #[test]
