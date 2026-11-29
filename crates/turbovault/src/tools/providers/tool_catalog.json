@@ -831,7 +831,7 @@
       "readOnlyHint": false,
       "title": "Edit Note"
     },
-    "description": "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`.",
+    "description": "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -844,7 +844,7 @@
           ]
         },
         "dry_run": {
-          "description": "Report what the edit would change without writing it. Default false.",
+          "description": "Report what the edit would change, as a unified diff in `diff_preview`, without writing it. Default false.",
           "type": [
             "boolean",
             "null"

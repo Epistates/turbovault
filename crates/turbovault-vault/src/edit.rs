@@ -70,7 +70,9 @@ pub struct EditResult {
     pub blocks_applied: usize,
     /// Total blocks attempted
     pub total_blocks: usize,
-    /// Preview of changes (if dry_run)
+    /// Unified diff of the change, with a few lines of context around each
+    /// changed passage: what was written, or on a dry run what would be.
+    /// Absent when the blocks leave the note as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_preview: Option<String>,
     /// Warning messages, such as a block that matched only once differences
@@ -285,23 +287,23 @@ impl EditEngine {
     ///
     /// Returns `(EditResult, new_content)`. The caller can use `new_content`
     /// for writing without re-running `apply_blocks`.
+    ///
+    /// The result carries a unified diff of the change whether or not this
+    /// is a dry run, so the `dry_run` argument no longer changes what is
+    /// returned; it is kept for existing callers. Nothing is written here
+    /// either way: that is the caller's to do, or not.
     pub fn apply_edits(
         &self,
         content: &str,
         blocks: &[SearchReplaceBlock],
-        dry_run: bool,
+        _dry_run: bool,
     ) -> Result<(EditResult, String)> {
         let old_hash = compute_hash(content);
 
         // Apply blocks exactly once
         let (new_content, warnings) = self.apply_blocks(content, blocks)?;
 
-        let diff_preview = if dry_run {
-            Some(Self::generate_diff(content, &new_content))
-        } else {
-            None
-        };
-
+        let diff = Self::generate_diff(content, &new_content);
         let new_hash = compute_hash(&new_content);
 
         Ok((
@@ -311,7 +313,7 @@ impl EditEngine {
                 new_hash,
                 blocks_applied: blocks.len(),
                 total_blocks: blocks.len(),
-                diff_preview,
+                diff_preview: (!diff.is_empty()).then_some(diff),
                 warnings,
             },
             new_content,
@@ -657,25 +659,28 @@ impl EditEngine {
         }
     }
 
-    /// Generate a unified-style diff preview from old and new content.
+    /// A unified diff from `old_content` to `new_content`: each changed
+    /// passage as a hunk with [`DIFF_CONTEXT_LINES`] unchanged lines either
+    /// side. Empty when the two are the same.
+    ///
+    /// This used to list every line of the note with a marker in front, so
+    /// the "diff" of a one-line edit to a long note was the whole note.
     fn generate_diff(old_content: &str, new_content: &str) -> String {
-        use similar::{ChangeTag, TextDiff};
-
-        let diff = TextDiff::from_lines(old_content, new_content);
-        let mut preview = String::new();
-
-        for change in diff.iter_all_changes() {
-            let sign = match change.tag() {
-                ChangeTag::Delete => "-",
-                ChangeTag::Insert => "+",
-                ChangeTag::Equal => " ",
-            };
-            preview.push_str(&format!("{} {}", sign, change));
-        }
-
-        preview
+        similar::TextDiff::configure()
+            .timeout(DIFF_TIME_LIMIT)
+            .diff_lines(old_content, new_content)
+            .unified_diff()
+            .context_radius(DIFF_CONTEXT_LINES)
+            .to_string()
     }
 }
+
+/// How many unchanged lines a diff shows either side of a change.
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// How long the diff may look for the smallest set of changes before it
+/// settles for a correct but coarser one.
+const DIFF_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Default for EditEngine {
     fn default() -> Self {
@@ -1555,8 +1560,12 @@ second new
         // We verify it by reading original again — it should be unchanged.
         // Also check that the result metadata is consistent.
         assert!(edit_result.success);
-        assert!(
-            edit_result.diff_preview.is_some(),
+        assert_eq!(
+            edit_result.diff_preview.as_deref(),
+            Some(
+                "@@ -1 +1 @@\n-original content\n\\ No newline at end of file\n\
+                 +new content\n\\ No newline at end of file\n"
+            ),
             "dry_run should populate diff_preview"
         );
 
@@ -1569,6 +1578,79 @@ second new
             edit_result.old_hash, edit_result.new_hash,
             "dry_run new_hash should reflect what the edit would produce"
         );
+    }
+
+    /// A one-line edit to a long note used to return every line of the note
+    /// as its "diff": 150 KB for a 150 KB note.
+    #[test]
+    fn the_diff_of_a_small_edit_to_a_long_note_is_small() {
+        let engine = EditEngine::new();
+        let mut lines: Vec<String> = (1..=5_000)
+            .map(|n| format!("- item {n} of the long list"))
+            .collect();
+        lines[2_499] = "- [ ] the one task".to_string();
+        let content = lines.join("\n") + "\n";
+        assert!(content.len() > 100_000);
+
+        for dry_run in [true, false] {
+            let (result, _) = engine
+                .apply_edits(
+                    &content,
+                    &one_block("- [ ] the one task", "- [x] the one task"),
+                    dry_run,
+                )
+                .unwrap();
+            assert_eq!(
+                result.diff_preview.as_deref(),
+                Some(
+                    "@@ -2497,7 +2497,7 @@\n \
+                     - item 2497 of the long list\n \
+                     - item 2498 of the long list\n \
+                     - item 2499 of the long list\n\
+                     -- [ ] the one task\n\
+                     +- [x] the one task\n \
+                     - item 2501 of the long list\n \
+                     - item 2502 of the long list\n \
+                     - item 2503 of the long list\n"
+                ),
+                "dry_run: {dry_run}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_diff_has_one_hunk_for_each_changed_passage() {
+        let engine = EditEngine::new();
+        let content: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let blocks = vec![
+            SearchReplaceBlock {
+                search: "line 5\n".into(),
+                replace: "line five\nand a half\n".into(),
+            },
+            SearchReplaceBlock {
+                search: "line 30\n".into(),
+                replace: String::new(),
+            },
+        ];
+        let (result, _) = engine.apply_edits(&content, &blocks, false).unwrap();
+        let diff = result.diff_preview.unwrap();
+        assert_eq!(diff.matches("@@ -").count(), 2, "{diff}");
+        assert!(diff.contains("@@ -2,7 +2,8 @@"), "{diff}");
+        assert!(
+            diff.contains("-line 5\n+line five\n+and a half\n"),
+            "{diff}"
+        );
+        assert!(diff.contains("-line 30\n"), "{diff}");
+        assert!(!diff.contains("line 15"), "{diff}");
+    }
+
+    #[test]
+    fn blocks_that_change_nothing_have_no_diff() {
+        let (result, new_content) = EditEngine::new()
+            .apply_edits("same\n", &one_block("same", "same"), true)
+            .unwrap();
+        assert_eq!(new_content, "same\n");
+        assert_eq!(result.diff_preview, None);
     }
 
     /// Non-matching SEARCH blocks must return an error promptly, not hang.

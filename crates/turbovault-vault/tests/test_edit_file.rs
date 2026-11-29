@@ -149,3 +149,34 @@ async fn retrying_with_the_text_from_the_refusal_applies() {
     assert!(result.warnings.is_empty());
     assert_eq!(note(&dir), "---\nstatus: active\nstate: done\n---\nBody\n");
 }
+
+/// A dry run used to return the whole note with a marker on each line as its
+/// diff, and a real edit returned no diff at all. Both return the same small
+/// unified diff now, and only the real edit changes the note.
+#[tokio::test]
+async fn a_dry_run_and_the_edit_itself_report_the_same_unified_diff() {
+    let original: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+    let (dir, manager) = vault_with_note(&original).await;
+    let edits = block("line 100", "line one hundred");
+    let expected = "@@ -97,7 +97,7 @@\n line 97\n line 98\n line 99\n-line 100\n+line one hundred\n line 101\n line 102\n line 103\n";
+
+    let preview = manager
+        .edit_file(
+            Path::new("n.md"),
+            &edits,
+            Precondition::ExpectExists,
+            true,
+            "edit_note n.md",
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.diff_preview.as_deref(), Some(expected));
+    assert_eq!(note(&dir), original);
+
+    let edited = edit(&manager, &edits).await.unwrap();
+    assert_eq!(edited.diff_preview.as_deref(), Some(expected));
+    assert_eq!(
+        note(&dir),
+        original.replace("line 100\n", "line one hundred\n")
+    );
+}

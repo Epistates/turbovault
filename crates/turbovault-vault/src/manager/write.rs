@@ -301,7 +301,8 @@ impl VaultManager {
     /// * `message` - Commit/audit message for the write this edit produces
     ///
     /// # Returns
-    /// EditResult with new hash, applied blocks count, and optional diff preview
+    /// EditResult with the old and new hash, the applied blocks count and a
+    /// unified diff of the change, on a dry run and on a real edit alike
     #[instrument(skip(self, edits), fields(file = ?path, dry_run), name = "vault_edit_file")]
     pub async fn edit_file(
         &self,

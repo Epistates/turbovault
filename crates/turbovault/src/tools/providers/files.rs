@@ -282,7 +282,7 @@ impl FileProvider {
 
     /// Edit note using SEARCH/REPLACE blocks
     #[tool(
-        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`.",
+        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed.",
         title = "Edit Note",
         tags = ["write"],
         read_only = false,
@@ -305,7 +305,9 @@ impl FileProvider {
             "The note's `hash` from your last read_note; the edit is refused if the note changed since. Omit to edit whatever is there now."
         )]
         expected_hash: Option<String>,
-        #[description("Report what the edit would change without writing it. Default false.")]
+        #[description(
+            "Report what the edit would change, as a unified diff in `diff_preview`, without writing it. Default false."
+        )]
         dry_run: Option<bool>,
         #[description(
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."

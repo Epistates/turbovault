@@ -274,6 +274,44 @@ async fn edit_note_accepts_a_difference_in_whitespace_and_reports_it() {
     );
 }
 
+/// A dry run of a one-line edit to a long note used to return the whole
+/// note as its diff (150 KB for a 150 KB note), and the edit itself returned
+/// none.
+#[tokio::test]
+async fn edit_note_returns_a_small_unified_diff_on_a_dry_run_and_on_the_edit() {
+    let long: String = (1..=5_000)
+        .map(|n| format!("- item {n} of a long list\n"))
+        .collect();
+    assert!(long.len() > 100_000);
+    let (temp, server) = vault_with_notes(&[("long.md", &long)]).await;
+    let arguments = json!({
+        "path": "long.md",
+        "edits": block("- item 2500 of a long list", "- item 2500, done"),
+    });
+    let expected = "@@ -2497,7 +2497,7 @@\n \
+                    - item 2497 of a long list\n \
+                    - item 2498 of a long list\n \
+                    - item 2499 of a long list\n\
+                    -- item 2500 of a long list\n\
+                    +- item 2500, done\n \
+                    - item 2501 of a long list\n \
+                    - item 2502 of a long list\n \
+                    - item 2503 of a long list\n";
+
+    let mut dry_run = arguments.clone();
+    dry_run["dry_run"] = json!(true);
+    let preview = call(&server, "edit_note", dry_run).await;
+    assert_eq!(preview["data"]["diff_preview"], expected);
+    assert_eq!(read(&temp, "long.md"), long);
+
+    let edited = call(&server, "edit_note", arguments).await;
+    assert_eq!(edited["data"]["diff_preview"], expected);
+    assert_eq!(
+        read(&temp, "long.md"),
+        long.replace("- item 2500 of a long list\n", "- item 2500, done\n")
+    );
+}
+
 // ==================== Commit messages ====================
 
 /// A Git-backed vault that requires a commit message, holding `PLAN` in
