@@ -2352,3 +2352,86 @@ async fn validate_vault_lists_what_is_broken_and_what_needs_upkeep() {
     assert!(error.contains("unknown check `typos`"), "{error}");
     assert!(error.contains("mentions"), "{error}");
 }
+
+/// A vault tells a newly connected agent how it is organized and what it
+/// keeps immutable, in the first call an agent makes.
+#[tokio::test]
+async fn get_vault_context_reports_the_vaults_conventions_and_immutable_folders() {
+    let temp = TempDir::new().expect("temporary vault");
+    std::fs::create_dir_all(temp.path().join("raw")).expect("folder");
+    std::fs::write(temp.path().join("raw/source.md"), "A source.\n").expect("source");
+    std::fs::write(temp.path().join("Note.md"), "A note.\n").expect("note");
+    let server = ObsidianMcpServer::new().expect("provider composition");
+    call(
+        &server,
+        "add_vault",
+        json!({"name": "kb", "path": temp.path().to_string_lossy()}),
+    )
+    .await;
+
+    // A vault with neither says nothing about them.
+    let plain = call(&server, "get_vault_context", json!({})).await;
+    assert!(plain["data"].get("conventions").is_none(), "{plain}");
+    assert!(plain["data"].get("immutable").is_none(), "{plain}");
+
+    std::fs::write(
+        temp.path().join("AGENTS.md"),
+        "# How this wiki works\n\nSources live in `raw/`. Every page has a `type`.\n",
+    )
+    .expect("conventions");
+    std::fs::write(temp.path().join(".turbovault.yaml"), "immutable: raw\n").expect("policy");
+
+    let context = call(&server, "get_vault_context", json!({})).await;
+    assert_eq!(context["data"]["immutable"], json!(["raw"]));
+    assert_eq!(context["data"]["conventions"]["path"], "AGENTS.md");
+    assert_eq!(context["data"]["conventions"]["truncated"], false);
+    assert!(
+        context["data"]["conventions"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("Every page has a `type`")
+    );
+
+    // Concise names the note and leaves its text to read_note.
+    let concise = call(
+        &server,
+        "get_vault_context",
+        json!({"response_format": "concise"}),
+    )
+    .await;
+    assert_eq!(concise["data"]["conventions"]["path"], "AGENTS.md");
+    assert!(concise["data"]["conventions"].get("content").is_none());
+    assert_eq!(concise["data"]["conventions"]["truncated"], true);
+
+    // The vault's rules can name another note, and a long one is cut at a
+    // line with the rest left to read_note.
+    let long: String = (0..600)
+        .map(|line| format!("Rule {line}: be kind.\n"))
+        .collect();
+    std::fs::write(temp.path().join("Guide.md"), &long).expect("guide");
+    std::fs::write(
+        temp.path().join(".turbovault.yaml"),
+        "immutable: raw\nconventions: Guide.md\n",
+    )
+    .expect("policy");
+    let named = call(&server, "get_vault_context", json!({})).await;
+    let conventions = &named["data"]["conventions"];
+    assert_eq!(conventions["path"], "Guide.md");
+    assert_eq!(conventions["truncated"], true);
+    let content = conventions["content"].as_str().expect("content");
+    assert!(
+        content.len() <= 8_000 && content.ends_with('\n'),
+        "{}",
+        content.len()
+    );
+    assert!(long.starts_with(content));
+
+    // And the rule is enforced, not only reported.
+    let refused = call_error(
+        &server,
+        "write_note",
+        json!({"path": "raw/source.md", "content": "rewritten", "expected_hash": "blind"}),
+    )
+    .await;
+    assert!(refused.contains("immutable"), "{refused}");
+}

@@ -21,6 +21,11 @@ pub const VAULT_POLICY_FILE: &str = ".turbovault.yaml";
 /// The largest policy file that is read. A real one is a few lines.
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 
+/// The notes looked for at the vault root, in this order, when the vault's
+/// rules name no conventions note. `AGENTS.md` is the name agent tools have
+/// settled on for a project's instructions; `CLAUDE.md` is the older one.
+pub const CONVENTIONS_NOTES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
 /// A vault's own rules. See the [module docs](self).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -190,6 +195,41 @@ impl VaultManager {
                 "the vault's {VAULT_POLICY_FILE} can't be used: {reason}. Writes are refused until the vault's owner fixes the file"
             ))
         })
+    }
+
+    /// The vault's conventions note, as its vault-relative path and its
+    /// text: the note the vault's rules name, or else the first of
+    /// [`CONVENTIONS_NOTES`] at the vault root. `None` when the vault has
+    /// none.
+    ///
+    /// This is the vault owner telling whoever works here how the vault is
+    /// organized and written. It is a note like any other, so an agent can
+    /// read and improve it.
+    pub async fn conventions_note(&self) -> Option<(String, String)> {
+        let named = self
+            .policy()
+            .ok()
+            .and_then(|policy| policy.conventions.clone());
+        let candidates: Vec<String> = match named {
+            Some(path) => vec![path],
+            None => CONVENTIONS_NOTES
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+        };
+        for candidate in candidates {
+            let path = Path::new(&candidate);
+            if let Ok(text) = self.read_file(path).await {
+                // The name as the vault spells it, whatever case it was
+                // asked for in.
+                let relative = self
+                    .resolve_path(path)
+                    .map(|resolved| self.relative_path(&resolved))
+                    .unwrap_or(candidate);
+                return Some((relative, text));
+            }
+        }
+        None
     }
 
     /// `plan` held to the vault's own rules, before any of it lands.

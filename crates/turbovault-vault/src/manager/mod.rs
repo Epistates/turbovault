@@ -140,7 +140,7 @@ mod state;
 mod write;
 
 pub use paths::MoveTarget;
-pub use policy::{VAULT_POLICY_FILE, VaultPolicy};
+pub use policy::{CONVENTIONS_NOTES, VAULT_POLICY_FILE, VaultPolicy};
 use scan::*;
 use state::*;
 

@@ -1091,6 +1091,33 @@ impl Default for ObsidianMcpServer {
     }
 }
 
+/// See [`McpHandler::instructions`] on [`ObsidianMcpServer`].
+const SERVER_INSTRUCTIONS: &str = "\
+TurboVault gives you an Obsidian vault: Markdown notes that link to each other with [[wikilinks]]. \
+Use it to read, search, write and maintain notes and knowledge bases.
+
+Start with get_vault_context. It names the vault, its size and health, the folders it keeps \
+immutable and, when the vault has a conventions note (AGENTS.md), how its owner wants it \
+organized and written. Follow those conventions when you write there.
+
+Reading: search finds notes by keyword, tag, folder or frontmatter. read_note returns a note, \
+whole or by section, with its hash. get_links and get_related_notes follow the links between \
+notes.
+
+Writing: pass the hash from read_note as expected_hash, so an edit someone made since you read \
+is never overwritten. edit_note changes part of a note and is the safest way to change one. \
+write_note creates, replaces or appends. batch_execute makes several changes as one step. \
+move_note and delete_note keep the links between notes intact. Link notes with [[wikilinks]] \
+rather than file paths, and give a note frontmatter when the vault's other notes have it.
+
+In an immutable folder you can read, link to and add files, but not change, move or delete them. \
+Put what you write about a source in a note outside the folder, and link to the source.
+
+validate_vault lists what is broken or needs upkeep, most serious first: run it after a batch of \
+changes, and when asked to tidy or lint a vault.
+
+Every tool takes an optional `vault` naming a registered vault. Without it the active vault is used.";
+
 #[allow(clippy::manual_async_fn)]
 impl McpHandler for ObsidianMcpServer {
     fn server_info(&self) -> ServerInfo {
@@ -1110,6 +1137,17 @@ impl McpHandler for ObsidianMcpServer {
             ));
         }
         info
+    }
+
+    /// What an agent needs to know before its first call, sent once at
+    /// `initialize`. Clients put it in front of the model, and a client that
+    /// loads tool definitions on demand may show the model nothing else
+    /// about this server until it asks, so it says what the server is for
+    /// and how its tools fit together. It names only tools that are always
+    /// listed, and never anything from a vault: a vault's own guidance comes
+    /// back from `get_vault_context`, as data.
+    fn instructions(&self) -> Option<String> {
+        Some(SERVER_INSTRUCTIONS.to_string())
     }
 
     /// Advertise only what TurboVault actually implements.
@@ -1978,6 +2016,47 @@ mod tests {
         #[cfg(feature = "plugin-api")]
         for tool in server.list_tools() {
             validate_mcp_tool_name(&tool.name).expect("core tool name must conform to MCP SEP-986");
+        }
+    }
+
+    /// The instructions go in front of a model before it has seen any tool,
+    /// and on a client that loads tools on demand they may be all it sees.
+    /// So they must be there, short enough that no client cuts them, and
+    /// name only tools every client is shown.
+    #[test]
+    fn instructions_are_short_and_name_only_listed_tools() {
+        let server = ObsidianMcpServer::new().expect("provider composition");
+        let instructions = server
+            .instructions()
+            .expect("the server sends instructions");
+        assert!(
+            instructions.len() < 2_500,
+            "instructions are {} bytes; clients cut long ones",
+            instructions.len()
+        );
+        assert!(!instructions.contains('\u{2014}'));
+
+        let listed: Vec<&str> = server
+            .tool_routes
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !crate::tool_visibility::ADVANCED_TOOLS.contains(name))
+            .collect();
+        let named: Vec<&str> = instructions
+            .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+            .filter(|word| word.contains('_'))
+            .collect();
+        assert!(named.contains(&"get_vault_context"), "{named:?}");
+        for name in named {
+            // `expected_hash` is a parameter, the one word with an
+            // underscore that isn't a tool.
+            if name == "expected_hash" {
+                continue;
+            }
+            assert!(
+                listed.contains(&name),
+                "instructions name `{name}`, which the default tool list doesn't show"
+            );
         }
     }
 
