@@ -28,13 +28,18 @@
 //! >>>>>>>> REPLACE
 //! ```
 //!
-//! ## Fuzzy Matching Strategy (aider-inspired):
-//! 1. Exact match (fastest)
-//! 2. Whitespace-insensitive match
-//! 3. Indentation-preserving match
-//! 4. Fuzzy match with Levenshtein distance
+//! ## How SEARCH text is matched
+//! 1. Exactly (fastest)
+//! 2. Line by line, ignoring differences in whitespace
+//! 3. Line by line, ignoring indentation
 //!
-//! This tolerates minor LLM errors while remaining safe.
+//! Each of these changes only how whitespace is compared, so the passage it
+//! finds has the words the caller gave. Text that is merely similar is never
+//! edited: SEARCH text is the caller's evidence of what it read, and a date,
+//! a number or a key name that differs means it read something else. When
+//! nothing matches, the edit fails and the error shows the closest passage
+//! (found by edit distance, within a work budget), its line and how similar
+//! it is, so the caller can send the edit again with the text as it stands.
 
 use std::borrow::Cow;
 
@@ -44,7 +49,8 @@ use turbovault_core::{Error, Result};
 /// A single SEARCH/REPLACE block
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchReplaceBlock {
-    /// Text to search for (will be fuzzy-matched)
+    /// Text to find. It has to be in the note, give or take whitespace and
+    /// indentation.
     pub search: String,
     /// Replacement text
     pub replace: String,
@@ -67,7 +73,8 @@ pub struct EditResult {
     /// Preview of changes (if dry_run)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_preview: Option<String>,
-    /// Warning messages (e.g., fuzzy match used)
+    /// Warning messages, such as a block that matched only once differences
+    /// in whitespace were ignored
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -75,8 +82,10 @@ pub struct EditResult {
 /// Configuration for edit engine behavior
 #[derive(Debug, Clone)]
 pub struct EditConfig {
-    /// Maximum allowed Levenshtein distance ratio (0.0-1.0)
-    /// 0.8 means search can differ by up to 20%
+    /// How similar a passage has to be to the SEARCH text, from 0.0 to 1.0,
+    /// to be shown as the closest candidate when the text isn't in the note.
+    /// 0.6 shows a passage that differs in up to 40% of its characters. No
+    /// passage is ever edited for being similar.
     pub max_fuzzy_distance: f32,
 
     /// Enable whitespace-insensitive matching
@@ -85,21 +94,23 @@ pub struct EditConfig {
     /// Enable indentation-preserving matching
     pub allow_indent_flex: bool,
 
-    /// Enable fuzzy Levenshtein matching
+    /// Look for the closest passage, by Levenshtein distance, to show in the
+    /// error when the SEARCH text isn't in the note
     pub allow_fuzzy_match: bool,
 
-    /// Maximum character-comparison budget for fuzzy matching (n × m).
-    /// Inputs exceeding this skip the Levenshtein strategy entirely.
+    /// Maximum character-comparison budget for the closest-passage search
+    /// (n × m). Inputs exceeding this skip it entirely.
     pub max_fuzzy_budget: usize,
 
-    /// Maximum search string length (in characters) for fuzzy matching.
+    /// Maximum search string length (in characters) for the closest-passage
+    /// search.
     pub max_search_len: usize,
 }
 
 impl Default for EditConfig {
     fn default() -> Self {
         Self {
-            max_fuzzy_distance: 0.85, // 85% similarity required
+            max_fuzzy_distance: 0.6,
             allow_whitespace_flex: true,
             allow_indent_flex: true,
             allow_fuzzy_match: true,
@@ -109,7 +120,7 @@ impl Default for EditConfig {
     }
 }
 
-/// Edit engine with cascading fuzzy matching
+/// Edit engine: applies SEARCH/REPLACE blocks to a note's text
 pub struct EditEngine {
     config: EditConfig,
 }
@@ -307,7 +318,8 @@ impl EditEngine {
         ))
     }
 
-    /// Find and replace using cascading fuzzy matching strategies.
+    /// Find the search text with the first strategy that matches it, and
+    /// replace it.
     ///
     /// The error is the reason the block can't be applied, worded for the
     /// caller that wrote it.
@@ -381,23 +393,50 @@ impl EditEngine {
             return Ok((new_content, MatchType::IndentationPreserving));
         }
 
-        // Strategy 4: Fuzzy Levenshtein
-        if self.config.allow_fuzzy_match
-            && let Some(found) = self.fuzzy_find_levenshtein(content, search)
-        {
-            let (pos, len) = found.unique(MatchType::FuzzyLevenshtein)?;
-            let new_content = Self::replace_at(content, pos, len, replace);
-            return Ok((new_content, MatchType::FuzzyLevenshtein));
-        }
+        // Nothing matched. The passage most like the search text is found
+        // for the error and never edited: text that differs in a digit, a
+        // date or a key name is other text, however alike it looks.
+        Err(self.not_in_the_note(content, search))
+    }
 
-        // Quote a prefix by characters. A byte cut lands inside a character
-        // whenever byte 100 is not a boundary, which is ordinary in any text
-        // that is not ASCII, and panicked while reporting a plain miss.
-        let quoted: String = search.chars().take(100).collect();
-        Err(format!(
-            "Could not find search text (tried {} strategies). Search: {quoted:?}",
-            4
-        ))
+    /// The reason for a SEARCH that matched nothing, with the closest passage
+    /// when there is one to show.
+    fn not_in_the_note(&self, content: &str, search: &str) -> String {
+        let mut reason = "the SEARCH text is not in the note, so nothing was changed.".to_string();
+        match self.closest_passage(content, search) {
+            Closest::Passage {
+                span: (pos, len),
+                similarity,
+                tied_elsewhere,
+            } => {
+                let (first_line, last_line, text) = whole_lines(content, pos, len);
+                let place = if first_line == last_line {
+                    format!("line {first_line}")
+                } else {
+                    format!("lines {first_line} to {last_line}")
+                };
+                reason.push_str(&format!(
+                    " The closest text is at {place} ({similarity}% similar):\n{text}\n"
+                ));
+                if tied_elsewhere {
+                    reason.push_str(
+                        "Another passage is just as close, so include more of the \
+                         surrounding lines. ",
+                    );
+                }
+                reason.push_str(
+                    "If that is the passage you meant, send the edit again with SEARCH copied \
+                     from it exactly. If it isn't, read the note again",
+                );
+            }
+            Closest::Nothing => reason.push_str(
+                " Nothing in the note is close to it. Read the note again and copy the text to \
+                 change into SEARCH exactly",
+            ),
+            Closest::NotLookedFor => reason
+                .push_str(" Read the note again and copy the text to change into SEARCH exactly"),
+        }
+        reason
     }
 
     /// Replace `len` bytes of `content` at `pos` with `replacement`, written
@@ -497,7 +536,9 @@ impl EditEngine {
         found
     }
 
-    /// Find using semi-global alignment DP (with size guards to prevent DoS).
+    /// The passage of `content` most like `search`, for the error that says
+    /// the search text isn't there. Semi-global alignment DP, with size
+    /// guards to prevent DoS.
     ///
     /// Uses a two-phase approach:
     /// 1. Forward pass: find the best end position where the search text aligns
@@ -505,7 +546,10 @@ impl EditEngine {
     ///
     /// Complexity: O(n * m) vs the previous sliding window O(n * m³)
     #[allow(clippy::needless_range_loop)] // DP loops index multiple arrays by j
-    fn fuzzy_find_levenshtein(&self, content: &str, search: &str) -> Option<Found> {
+    fn closest_passage(&self, content: &str, search: &str) -> Closest {
+        if !self.config.allow_fuzzy_match {
+            return Closest::NotLookedFor;
+        }
         let content_chars: Vec<char> = content.chars().collect();
         let search_chars: Vec<char> = search.chars().collect();
         let n = content_chars.len();
@@ -516,7 +560,7 @@ impl EditEngine {
             || m > self.config.max_search_len
             || n * m > self.config.max_fuzzy_budget
         {
-            return None;
+            return Closest::NotLookedFor;
         }
 
         let threshold = (m as f32 * (1.0 - self.config.max_fuzzy_distance)) as usize;
@@ -558,7 +602,9 @@ impl EditEngine {
             }
         }
 
-        let (end_char_idx, _) = best_end?;
+        let Some((end_char_idx, distance)) = best_end else {
+            return Closest::Nothing;
+        };
 
         // --- Phase 2: Backward DP to find optimal start position ---
         // Align reverse(search) against reverse(content[..end]) to find match length.
@@ -588,7 +634,9 @@ impl EditEngine {
             }
         }
 
-        let (match_char_len, _) = best_len?;
+        let Some((match_char_len, _)) = best_len else {
+            return Closest::Nothing;
+        };
         let start_char_idx = end_char_idx - match_char_len;
 
         // Convert character indices to byte positions
@@ -601,10 +649,12 @@ impl EditEngine {
             .map(|c| c.len_utf8())
             .sum();
 
-        Some(Found {
+        Closest::Passage {
             span: (start_byte, match_byte_len),
-            count: if tied_elsewhere { 2 } else { 1 },
-        })
+            // Rounded down, so only identical text would read as 100%.
+            similarity: (m - distance.min(m)) * 100 / m,
+            tied_elsewhere,
+        }
     }
 
     /// Generate a unified-style diff preview from old and new content.
@@ -639,7 +689,6 @@ enum MatchType {
     Exact,
     WhitespaceInsensitive,
     IndentationPreserving,
-    FuzzyLevenshtein,
 }
 
 impl MatchType {
@@ -648,9 +697,57 @@ impl MatchType {
             Self::Exact => "exact",
             Self::WhitespaceInsensitive => "whitespace-insensitive",
             Self::IndentationPreserving => "indentation-preserving",
-            Self::FuzzyLevenshtein => "fuzzy (Levenshtein)",
         }
     }
+}
+
+/// What [`EditEngine::closest_passage`] found for a search that matched
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Closest {
+    /// The passage most like the search text.
+    Passage {
+        /// Its `(start, len)` in bytes.
+        span: (usize, usize),
+        /// How much of the search text it shares, in percent.
+        similarity: usize,
+        /// Whether a second passage, clear of this one, is as close.
+        tied_elsewhere: bool,
+    },
+    /// No passage is similar enough to be worth showing.
+    Nothing,
+    /// The search was turned off, or the note and search text together are
+    /// past the work budget.
+    NotLookedFor,
+}
+
+/// The most of a closest passage that an error quotes, in characters.
+const MAX_QUOTED_CHARS: usize = 2_000;
+
+/// The whole lines of `content` that the `len` bytes at `pos` lie on: the
+/// 1-indexed numbers of the first and last, and their text with `\n` between
+/// lines. Text past [`MAX_QUOTED_CHARS`] is left out and said to be.
+fn whole_lines(content: &str, pos: usize, len: usize) -> (usize, usize, String) {
+    let start = content[..pos].rfind('\n').map_or(0, |at| at + 1);
+    let span_end = pos + len;
+    // A passage that ends with its line's `\n` ends on that line. Any other
+    // runs to the end of the line it stops in.
+    let end = match content[pos..span_end].strip_suffix('\n') {
+        Some(_) => span_end - 1,
+        None => content[span_end..]
+            .find('\n')
+            .map_or(content.len(), |at| span_end + at),
+    };
+    let passage = &content[start..end];
+
+    let first_line = content[..start].matches('\n').count() + 1;
+    let last_line = first_line + passage.matches('\n').count();
+    let mut shown = passage.chars().filter(|&c| c != '\r');
+    let mut text: String = shown.by_ref().take(MAX_QUOTED_CHARS).collect();
+    if shown.next().is_some() {
+        text.push_str("\n[the rest of the passage is left out]");
+    }
+    (first_line, last_line, text)
 }
 
 /// Where a strategy matched, and in how many places. A count above one is
@@ -982,17 +1079,137 @@ second new
         );
     }
 
+    /// The error for `search` against `content`, which must not be edited.
+    fn refusal(content: &str, search: &str) -> String {
+        let error = EditEngine::new()
+            .apply_edits(content, &one_block(search, "REPLACED"), false)
+            .expect_err("text that is not in the note must not be edited");
+        assert!(matches!(error, Error::ValidationError { .. }), "{error:?}");
+        error.to_string()
+    }
+
+    /// A log with entries for the 27th and the 29th, and a block for the
+    /// 28th. Edit distance took the digit for a typo and rewrote the entry
+    /// for the 27th, reporting only "used fuzzy matching".
     #[test]
-    fn a_fuzzy_match_tied_in_two_places_is_refused() {
-        let engine = EditEngine::new();
+    fn an_edit_for_a_date_that_is_not_there_is_refused_and_shows_the_closest_entry() {
+        let note = "## 2026-11-27\nShipped the importer.\n\n## 2026-11-29\nFixed the build.\n";
+        let error = refusal(note, "## 2026-11-28\nShipped the importer.");
+        assert!(error.contains("not in the note"), "{error}");
+        assert!(error.contains("lines 1 to 2 (97% similar)"), "{error}");
+        assert!(
+            error.contains("\n## 2026-11-27\nShipped the importer.\n"),
+            "{error}"
+        );
+    }
+
+    /// Frontmatter with `status` and `state`, and a block for a `status`
+    /// value the note doesn't have. The `state` line used to be replaced.
+    #[test]
+    fn an_edit_for_a_value_that_is_not_there_is_refused_and_shows_the_closest_line() {
+        let note = "---\nstatus: active\nstate: archived\n---\nBody\n";
+        let error = refusal(note, "status: archived");
+        assert!(error.contains("line 3 (87% similar)"), "{error}");
+        assert!(error.contains("\nstate: archived\n"), "{error}");
+    }
+
+    /// A block meant for the body used to land on the frontmatter line that
+    /// looked most like it.
+    #[test]
+    fn an_edit_meant_for_the_body_does_not_land_on_the_frontmatter() {
+        let note = "---\ntitle: Quarterly plan\n---\n# Notes\n\nNothing about titles here.\n";
+        let error = refusal(note, "title: Quarterly plans");
+        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains("title: Quarterly plan"), "{error}");
+    }
+
+    /// A person changed 25 to 40 after the agent read the note. The agent's
+    /// block still says 25, and used to overwrite the 40.
+    #[test]
+    fn an_edit_does_not_overwrite_a_number_someone_changed() {
+        let note = "# Budget\n\nThe ceiling for travel is 40 thousand this year.\n";
+        let error = refusal(note, "The ceiling for travel is 25 thousand this year.");
+        assert!(error.contains("line 3 (95% similar)"), "{error}");
+        assert!(
+            error.contains("The ceiling for travel is 40 thousand this year."),
+            "{error}"
+        );
+    }
+
+    /// The text to retry with is the whole line the closest passage is on,
+    /// so a SEARCH that named part of a line is shown where that part sits.
+    #[test]
+    fn the_closest_passage_is_shown_as_whole_lines() {
+        let note = "intro\nsay hello brave new world, today\noutro\n";
+        let error = refusal(note, "hello brave new wurld");
+        assert!(error.contains("line 2 (95% similar)"), "{error}");
+        assert!(
+            error.contains("\nsay hello brave new world, today\n"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_search_as_close_to_two_passages_says_so() {
         let line = "The quick brown fox jumps over the lazy dog";
         let content = format!("{line}!\nsomething else entirely here\n{line}?\n");
-        let search = format!("{line}.");
+        let error = refusal(&content, &format!("{line}."));
+        assert!(error.contains("line 1 (97% similar)"), "{error}");
         assert!(
-            engine
-                .apply_blocks(&content, &one_block(&search, "x"))
-                .is_err()
+            error.contains("Another passage is just as close"),
+            "{error}"
         );
+    }
+
+    #[test]
+    fn a_search_unlike_anything_in_the_note_shows_no_passage() {
+        let error = refusal(
+            "# Groceries\n\n- oat milk\n- rye bread\n",
+            "fn main() { println!(\"hello\"); }",
+        );
+        assert!(
+            error.contains("Nothing in the note is close to it"),
+            "{error}"
+        );
+        assert!(!error.contains("similar"), "{error}");
+    }
+
+    /// The closest passage in a note with Windows line endings is shown
+    /// without its carriage returns, and a long one is cut short.
+    #[test]
+    fn the_closest_passage_is_shown_clean_and_bounded() {
+        let error = refusal("one\r\ntwo plus two\r\nthree\r\n", "two plus too\nthree");
+        assert!(error.contains("lines 2 to 3"), "{error}");
+        assert!(error.contains("\ntwo plus two\nthree\n"), "{error}");
+        assert!(!error.contains('\r'), "{error:?}");
+
+        let long_line = "é".repeat(3_000);
+        let search = format!("{}e", "é".repeat(2_999));
+        let error = refusal(&format!("{long_line}\n"), &search);
+        assert!(
+            error.contains("[the rest of the passage is left out]"),
+            "{error}"
+        );
+        assert!(error.chars().count() < 3_000, "{}", error.chars().count());
+    }
+
+    /// With the closest-passage search turned off, a miss is still a
+    /// refusal. It just names no passage.
+    #[test]
+    fn a_miss_without_the_closest_passage_search_is_still_refused() {
+        let engine = EditEngine::with_config(EditConfig {
+            allow_fuzzy_match: false,
+            ..EditConfig::default()
+        });
+        let error = engine
+            .apply_blocks(
+                "the quikc brown foxes",
+                &one_block("the quick brown foxes", "x"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not in the note"), "{error}");
+        assert!(!error.contains("similar"), "{error}");
     }
 
     #[test]
@@ -1185,7 +1402,7 @@ second new
     // New comprehensive tests
     // -------------------------------------------------------------------------
 
-    /// Levenshtein path must be skipped (not hang) when
+    /// The closest-passage search must be skipped (not hang) when
     /// content.len() * search.len() > 10_000_000 budget.
     ///
     /// With content of 100_000 chars and search of 200 chars the product is
@@ -1201,52 +1418,30 @@ second new
         let search = "z".repeat(200); // product = 100_000 * 200 = 20_000_000 > 10_000_000
         let replace = "REPLACED";
 
-        // No strategy should find a match (none of the 'z' patterns exist in
-        // the all-'a' content), and crucially the Levenshtein path must be
-        // skipped rather than running — so this must return quickly (no hang).
-        let result = engine.find_and_replace(&content, &search, replace);
-        assert!(
-            result.is_err(),
-            "Expected an error when no match is found after strategies are exhausted"
-        );
+        // No strategy finds a match (none of the 'z' patterns exist in the
+        // all-'a' content), and crucially the closest-passage search must be
+        // skipped rather than running, so this must return quickly (no hang)
+        // and claim nothing about what the note holds.
+        let error = engine
+            .find_and_replace(&content, &search, replace)
+            .expect_err("no match is found after the strategies are exhausted");
+        assert!(error.contains("not in the note"), "{error}");
+        assert!(!error.contains("Nothing in the note is close"), "{error}");
     }
 
-    /// A slight character transposition must be caught by the Levenshtein
-    /// fuzzy strategy.
-    ///
-    /// We use a 20-char string where a single-character transposition yields a
-    /// Levenshtein distance of 2, which is within the 15% budget for strings
-    /// of that length (2/20 = 10% < 15%).
+    /// A slight character transposition is within reach of edit distance,
+    /// and used to be edited on the strength of it. It is refused now, and
+    /// the passage that was nearly named is shown.
     #[test]
-    fn test_levenshtein_fuzzy_match() {
-        let engine = EditEngine::with_config(EditConfig {
-            // Disable the earlier strategies so we exercise only the Levenshtein path.
-            allow_whitespace_flex: false,
-            allow_indent_flex: false,
-            allow_fuzzy_match: true,
-            max_fuzzy_distance: 0.85, // threshold = floor(20 * 0.15) = 3
-            ..EditConfig::default()
-        });
-
-        // "the quikc brown foxes" — "quick" is misspelled as "quikc"
-        // Distance from "the quick brown foxes" is 2 (swap i↔k), which is ≤ 3.
+    fn a_near_match_is_shown_and_never_edited() {
+        // "the quikc brown foxes": "quick" is misspelled as "quikc", which
+        // is two edits from "the quick brown foxes".
         let content = "the quikc brown foxes";
-        let search = "the quick brown foxes";
-        let replace = "the quick brown foxes";
-
-        let result = engine.find_and_replace(content, search, replace);
-        assert!(
-            result.is_ok(),
-            "Levenshtein strategy should find the near-match: {:?}",
-            result.err()
-        );
-
-        let (_, match_type) = result.unwrap();
-        assert_eq!(
-            match_type,
-            MatchType::FuzzyLevenshtein,
-            "Expected FuzzyLevenshtein match type"
-        );
+        let error = EditEngine::new()
+            .find_and_replace(content, "the quick brown foxes", "the quick brown foxes")
+            .expect_err("a near match is not a match");
+        assert!(error.contains("line 1 (90% similar)"), "{error}");
+        assert!(error.contains("the quikc brown foxes"), "{error}");
     }
 
     /// Tab-delimited content should be matched by the whitespace-insensitive

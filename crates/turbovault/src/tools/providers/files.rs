@@ -282,7 +282,7 @@ impl FileProvider {
 
     /// Edit note using SEARCH/REPLACE blocks
     #[tool(
-        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must match once in the note; close matches (whitespace, indentation) are accepted and reported as warnings.",
+        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`.",
         title = "Edit Note",
         tags = ["write"],
         read_only = false,
@@ -298,7 +298,7 @@ impl FileProvider {
         )]
         path: String,
         #[description(
-            "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. To edit text containing a `=======` line, make all three markers 8 or more characters long."
+            "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. Copy the SEARCH text from the note as it is now, with enough lines that it matches one place. To insert text, put the line it should follow in SEARCH, and that line followed by the new text in REPLACE. To edit text containing a `=======` line, make all three markers 8 or more characters long."
         )]
         edits: String,
         #[description(

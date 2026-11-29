@@ -286,7 +286,9 @@ impl VaultManager {
     /// Edit file using SEARCH/REPLACE blocks (LLM-optimized)
     ///
     /// This method applies edits using the aider-inspired format that reduces
-    /// LLM laziness by 3X. Uses cascading fuzzy matching to tolerate minor errors.
+    /// LLM laziness by 3X. SEARCH text has to be in the note, give or take
+    /// whitespace and indentation. Text that is only similar is never edited:
+    /// the edit fails and the error shows the closest passage.
     ///
     /// # Arguments
     /// * `path` - Relative path to file in vault
@@ -315,8 +317,8 @@ impl VaultManager {
 
         // Read current content. No lock is held from here to the write: the
         // write is held to this exact pre-image (below), so an edit landing
-        // in between is refused rather than overwritten, and the fuzzy match
-        // doesn't stall every other reader and writer of the cache.
+        // in between is refused rather than overwritten, and matching the
+        // blocks doesn't stall every other reader and writer of the cache.
         let current_content = tokio::fs::read_to_string(&vault_path)
             .await
             .map_err(|e| Error::io_at(self.relative_path(&vault_path), e))?;
@@ -341,8 +343,9 @@ impl VaultManager {
             });
         }
 
-        // Parse and apply edits. Fuzzy matching is CPU work bounded per block
-        // but not in the number of blocks, so it runs on the blocking pool.
+        // Parse and apply edits. Matching, and looking for the closest
+        // passage when a block misses, is CPU work bounded per block but not
+        // in the number of blocks, so it runs on the blocking pool.
         let edits = edits.to_string();
         let (mut edit_result, new_content) = tokio::task::spawn_blocking(move || {
             let engine = EditEngine::new();

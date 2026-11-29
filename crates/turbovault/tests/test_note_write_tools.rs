@@ -193,6 +193,87 @@ async fn manage_tags_refuses_to_add_text_that_cannot_be_a_tag() {
     assert_eq!(read(&temp, "plan.md"), PLAN);
 }
 
+// ==================== edit_note ====================
+
+const LOG: &str = "## 2026-11-27\nShipped the importer.\n\n## 2026-11-29\nFixed the build.\n";
+
+fn block(search: &str, replace: &str) -> String {
+    format!("<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE")
+}
+
+/// A block for an entry the note doesn't have. The entry most like it used
+/// to be rewritten, with a success and a warning that named no text.
+#[tokio::test]
+async fn edit_note_refuses_text_that_is_only_similar_and_shows_the_closest_passage() {
+    let (temp, server) = vault_with_notes(&[("log.md", LOG)]).await;
+
+    let (text, category) = call_failure(
+        &server,
+        "edit_note",
+        json!({
+            "path": "log.md",
+            "edits": block(
+                "## 2026-11-28\nShipped the importer.",
+                "## 2026-11-28\nShipped the exporter."
+            ),
+        }),
+    )
+    .await;
+
+    assert_eq!(category, "invalid_input", "{text}");
+    assert!(text.contains("not in the note"), "{text}");
+    assert!(text.contains("lines 1 to 2 (97% similar)"), "{text}");
+    assert!(
+        text.contains("## 2026-11-27\nShipped the importer."),
+        "{text}"
+    );
+    assert_eq!(read(&temp, "log.md"), LOG);
+}
+
+/// An empty SEARCH used to put the new text in front of the frontmatter.
+#[tokio::test]
+async fn edit_note_refuses_an_empty_search_and_says_how_to_add_text() {
+    let (temp, server) = vault_with_notes(&[("plan.md", PLAN)]).await;
+
+    let (text, category) = call_failure(
+        &server,
+        "edit_note",
+        json!({
+            "path": "plan.md",
+            "edits": "<<<<<<< SEARCH\n=======\n## Next steps\n>>>>>>> REPLACE",
+        }),
+    )
+    .await;
+
+    assert_eq!(category, "invalid_input", "{text}");
+    assert!(text.contains("SEARCH text is empty"), "{text}");
+    assert!(text.contains("`append` or `prepend`"), "{text}");
+    assert_eq!(read(&temp, "plan.md"), PLAN);
+}
+
+/// Whitespace and indentation may differ, and the edit says when they did.
+#[tokio::test]
+async fn edit_note_accepts_a_difference_in_whitespace_and_reports_it() {
+    let (temp, server) =
+        vault_with_notes(&[("list.md", "- one\n    - nested   item\n- two\n")]).await;
+
+    let edited = call(
+        &server,
+        "edit_note",
+        json!({"path": "list.md", "edits": block("- nested item", "- nested item, done")}),
+    )
+    .await;
+
+    assert_eq!(
+        read(&temp, "list.md"),
+        "- one\n- nested item, done\n- two\n"
+    );
+    assert_eq!(
+        edited["data"]["warnings"],
+        json!(["Block 1 used whitespace-insensitive matching"])
+    );
+}
+
 // ==================== Commit messages ====================
 
 /// A Git-backed vault that requires a commit message, holding `PLAN` in

@@ -464,7 +464,8 @@ impl FileTools {
     /// Edit file using SEARCH/REPLACE blocks (LLM-optimized)
     ///
     /// Uses aider-inspired git merge conflict syntax that reduces LLM laziness by 3X.
-    /// Provides fuzzy matching to tolerate minor formatting errors from LLMs.
+    /// SEARCH text may differ from the note in whitespace and indentation. Text that
+    /// is only similar is never edited: the edit fails and names the closest passage.
     pub async fn edit_file(
         &self,
         path: &str,

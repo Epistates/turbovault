@@ -85,3 +85,67 @@ async fn a_multi_line_edit_keeps_crlf_line_endings() {
     );
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }
+
+/// A block for an entry the note doesn't have used to rewrite the entry
+/// most like it and report success. It is refused now, the note is left
+/// alone, and the error shows the text the block was closest to.
+#[tokio::test]
+async fn a_search_that_is_not_in_the_note_changes_nothing_and_shows_the_closest_text() {
+    let original = "## 2026-11-27\nShipped the importer.\n\n## 2026-11-29\nFixed the build.\n";
+    let (dir, manager) = vault_with_note(original).await;
+
+    let error = edit(
+        &manager,
+        &block(
+            "## 2026-11-28\nShipped the importer.",
+            "## 2026-11-28\nShipped the exporter.",
+        ),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, Error::ValidationError { .. }), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("not in the note"), "{text}");
+    assert!(text.contains("lines 1 to 2 (97% similar)"), "{text}");
+    assert!(
+        text.contains("## 2026-11-27\nShipped the importer."),
+        "{text}"
+    );
+    assert_eq!(note(&dir), original);
+
+    // The same refusal on a dry run, which must not report a diff for an
+    // edit that would not be made.
+    let dry_run = manager
+        .edit_file(
+            Path::new("n.md"),
+            &block("## 2026-11-28\nShipped the importer.", "x"),
+            Precondition::ExpectExists,
+            true,
+            "edit_note n.md",
+        )
+        .await;
+    assert!(dry_run.is_err());
+}
+
+/// The text shown in the refusal is the text to retry with: the same edit
+/// with SEARCH copied from the error applies exactly.
+#[tokio::test]
+async fn retrying_with_the_text_from_the_refusal_applies() {
+    let (dir, manager) = vault_with_note("---\nstatus: active\nstate: archived\n---\nBody\n").await;
+
+    let error = edit(&manager, &block("status: archived", "status: done"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("line 3 (87% similar):\nstate: archived\n"),
+        "{error}"
+    );
+
+    let result = edit(&manager, &block("state: archived", "state: done"))
+        .await
+        .unwrap();
+    assert!(result.warnings.is_empty());
+    assert_eq!(note(&dir), "---\nstatus: active\nstate: done\n---\nBody\n");
+}
