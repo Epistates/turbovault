@@ -7,8 +7,8 @@
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 use turbovault_parser::{
-    Parser, frontmatter_block, parse_blocks, parse_reference_definitions, parse_wikilinks,
-    to_plain_text,
+    Parser, frontmatter_block, parse_blocks, parse_embeds, parse_reference_definitions,
+    parse_wikilinks, to_plain_text,
 };
 
 /// Text made of the pieces Markdown and Obsidian syntax are built from, so
@@ -32,6 +32,8 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just("<".to_string()),
         Just(">".to_string()),
         Just("![".to_string()),
+        Just("![a](b.md)".to_string()),
+        Just("![](".to_string()),
         Just("]: ".to_string()),
         Just("[^1]".to_string()),
         Just("\n[^1]: ".to_string()),
@@ -103,6 +105,19 @@ fn check_note(text: &str) {
             "wikilink span {span:?} in {text:?}"
         );
     }
+    // An embed is `![[...]]` or a Markdown image, `![alt]...`, and embeds
+    // of both kinds come in the order they are written.
+    let embeds = parse_embeds(text);
+    for embed in &embeds {
+        let span = &text[embed.position.offset..embed.position.offset + embed.position.length];
+        assert!(span.starts_with("!["), "embed span {span:?} in {text:?}");
+    }
+    assert!(
+        embeds
+            .windows(2)
+            .all(|pair| pair[0].position.offset <= pair[1].position.offset),
+        "embeds out of order in {text:?}"
+    );
     for heading in &file.headings {
         assert_span(
             text,

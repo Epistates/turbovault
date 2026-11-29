@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 use turbovault_core::{Link, LinkType};
-use turbovault_parser::{Parser, parse_markdown_links, parse_wikilinks};
+use turbovault_parser::{
+    ParsedContent, Parser, parse_embeds, parse_markdown_links, parse_wikilinks,
+};
 
 /// Every link in `content`, as the vault parses a note.
 fn links(content: &str) -> Vec<Link> {
@@ -165,4 +167,100 @@ fn a_links_text_keeps_its_code_and_its_line_breaks() {
         shown("See [a long\nlabel](label.md).\n"),
         [link("label.md", "a long label")]
     );
+}
+
+/// A Markdown-style embed of a file in the vault is an embed, as
+/// `![[Other]]` is: `CachedMetadata.embeds` in Obsidian's API lists
+/// `![alias](markdown-link)` beside `![[wikilink]]`. It used to be no link
+/// at all, so the embedded note had no backlink and a move left it behind.
+#[test]
+fn a_markdown_style_embed_is_an_embed() {
+    let note = "![Other](Other%20Note.md) then ![[Wiki]] and ![](images/chart.png)\n";
+    let embeds = parse_embeds(note);
+    let found: Vec<_> = embeds
+        .iter()
+        .map(|embed| {
+            (
+                embed.type_,
+                embed.target.as_str(),
+                embed.display_text.as_deref(),
+                &note[embed.position.offset..][..embed.position.length],
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                LinkType::Embed,
+                "Other Note.md",
+                Some("Other"),
+                "![Other](Other%20Note.md)"
+            ),
+            (LinkType::Embed, "Wiki", None, "![[Wiki]]"),
+            (
+                LinkType::Embed,
+                "images/chart.png",
+                None,
+                "![](images/chart.png)"
+            ),
+        ]
+    );
+    // It is an embed, not also a Markdown link.
+    assert_eq!(targets(&parse_markdown_links(note)), Vec::<&str>::new());
+    assert_eq!(ParsedContent::parse(note).embeds.len(), 3);
+}
+
+/// An image at a URL is not a link to a file in the vault.
+#[test]
+fn an_image_at_a_url_is_not_an_embed() {
+    let note = "![logo](https://example.com/logo.png) ![x](//cdn.example.com/x.png) ![y](data:image/png;base64,AAAA)\n";
+    assert_eq!(links(note).len(), 0);
+}
+
+/// The other ways to write an image: a reference, a title, angle brackets,
+/// and inside a link, a table cell or a heading.
+#[test]
+fn a_markdown_style_embed_is_found_in_every_form() {
+    let note = "![a][ref] ![ref][] ![ref]\n\n[ref]: assets/Ref.png\n";
+    let embeds = parse_embeds(note);
+    assert_eq!(
+        targets(&embeds),
+        ["assets/Ref.png", "assets/Ref.png", "assets/Ref.png"]
+    );
+    let spans: Vec<&str> = embeds
+        .iter()
+        .map(|embed| &note[embed.position.offset..][..embed.position.length])
+        .collect();
+    assert_eq!(spans, ["![a][ref]", "![ref][]", "![ref]"]);
+
+    assert_eq!(
+        targets(&parse_embeds("![a](<My Note.md> \"title\")\n")),
+        ["My Note.md"]
+    );
+
+    let note =
+        "# Title ![h](h.png)\n\n[![badge](badge.svg)](Other.md)\n\n| a |\n|---|\n| ![c](c.png) |\n";
+    let found = links(note);
+    assert_eq!(targets(&found), ["h.png", "badge.svg", "c.png", "Other.md"]);
+}
+
+/// `![[photo.png]](caption)` is an embed and then a parenthesis.
+#[test]
+fn an_embed_followed_by_a_parenthesis_is_an_embed() {
+    let found = links("See ![[photo.png]](taken in May).\n");
+    assert_eq!(targets(&found), ["photo.png"]);
+}
+
+/// An image in code is code, and its alt text and destination hold no tags.
+#[test]
+fn an_image_in_code_is_not_an_embed() {
+    let file = Parser::new(PathBuf::from("/vault"))
+        .parse_file(
+            Path::new("/vault/note.md"),
+            "`![a](a.md)` and\n\n```\n![b](b.md)\n```\n\n![alt #nope](c.md#Part)\n",
+        )
+        .unwrap();
+    assert_eq!(targets(&file.links), ["c.md#Part"]);
+    assert!(file.tags.is_empty(), "{:?}", file.tags);
 }

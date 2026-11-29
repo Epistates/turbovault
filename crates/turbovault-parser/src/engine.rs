@@ -514,6 +514,9 @@ impl<'a> ParseEngine<'a> {
         if options.parse_wikilinks {
             self.parse_wikilinks(body, body_start, &excluded, &mut result);
             self.parse_embeds(body, body_start, &excluded, &mut result);
+            // Markdown-style embeds were found by the pass above, the
+            // `![[...]]` ones just now. They are reported as written.
+            result.embeds.sort_by_key(|embed| embed.position.offset);
         }
 
         if options.parse_tags {
@@ -580,7 +583,10 @@ impl<'a> ParseEngine<'a> {
         let mut link_text = String::new();
         let mut link_start: usize = 0;
         let mut markdown_link_range_start: Option<usize> = None;
-        let mut markdown_image_range_start: Option<usize> = None;
+        // The Markdown images being read, innermost last: an image's alt
+        // text can hold another image. `None` stands for one that is not
+        // read as an image, so every end still closes its own start.
+        let mut open_images: Vec<Option<OpenImage>> = Vec::new();
 
         for (event, range) in parser {
             // A task's text is its item's first block. What the item holds
@@ -626,6 +632,9 @@ impl<'a> ParseEngine<'a> {
                     }
                     if current_link.is_some() {
                         link_text.push_str(&text);
+                    }
+                    for image in open_images.iter_mut().flatten() {
+                        image.alt.push_str(&text);
                     }
                     excluded.add(range.clone());
                 }
@@ -690,7 +699,7 @@ impl<'a> ParseEngine<'a> {
                     // `Title a` with an anchor of `title-a` (#78, which 2.2.0
                     // fixed in the block parser only).
                     if let Some((_, _, text_end)) = current_heading
-                        && markdown_image_range_start.is_none()
+                        && open_images.is_empty()
                     {
                         if range.end <= text_end {
                             heading_text.push_str(&text);
@@ -710,10 +719,13 @@ impl<'a> ParseEngine<'a> {
                     if current_link.is_some() {
                         link_text.push_str(&text);
                     }
+                    for image in open_images.iter_mut().flatten() {
+                        image.alt.push_str(&text);
+                    }
                 }
-                // A line break inside a heading, a task or a link's label
-                // separates two words. A setext heading can span lines, and
-                // so can a wrapped task.
+                // A line break inside a heading, a task or a label separates
+                // two words. A setext heading can span lines, and so can a
+                // wrapped task.
                 Event::SoftBreak | Event::HardBreak => {
                     if in_heading_text(&current_heading, &range) {
                         heading_text.push(' ');
@@ -723,6 +735,9 @@ impl<'a> ParseEngine<'a> {
                     }
                     if current_link.is_some() {
                         link_text.push(' ');
+                    }
+                    for image in open_images.iter_mut().flatten() {
+                        image.alt.push(' ');
                     }
                 }
 
@@ -777,15 +792,9 @@ impl<'a> ParseEngine<'a> {
                     }
                 }
                 Event::End(TagEnd::Link) => {
-                    // A collapsed reference, `[Note][]`, is reported without
-                    // its empty label; the link is all of it.
                     let end = match current_link {
-                        Some((_, CmLinkType::Collapsed))
-                            if self.content[range.end..].starts_with("[]") =>
-                        {
-                            range.end + 2
-                        }
-                        _ => range.end,
+                        Some((_, written_as)) => self.link_end(written_as, range.end),
+                        None => range.end,
                     };
                     if let Some(start) = markdown_link_range_start.take() {
                         excluded.add(start..end);
@@ -819,13 +828,59 @@ impl<'a> ParseEngine<'a> {
                     }
                     link_text.clear();
                 }
-                // Markdown image alt text and destinations should not leak OFM tags.
-                Event::Start(Tag::Image { .. }) if !in_code_block => {
-                    markdown_image_range_start = Some(range.start);
+
+                // === Markdown images ===
+                // `![[photo.png]](caption)` is an embed and then a
+                // parenthesis, as a wikilink before one is a wikilink.
+                Event::Start(Tag::Image { .. })
+                    if OPENS_WITH_WIKILINK.is_match(&self.content[range.clone()]) =>
+                {
+                    open_images.push(None);
+                }
+                Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                }) => {
+                    open_images.push(Some(OpenImage {
+                        start: range.start,
+                        written_as: link_type,
+                        destination: dest_url.to_string(),
+                        alt: String::new(),
+                    }));
                 }
                 Event::End(TagEnd::Image) => {
-                    if let Some(start) = markdown_image_range_start.take() {
-                        excluded.add(start..range.end);
+                    if let Some(Some(image)) = open_images.pop() {
+                        let end = self.link_end(image.written_as, range.end);
+                        // Alt text and destinations should not leak OFM tags.
+                        excluded.add(image.start..end);
+
+                        // `![Other](Other.md)` embeds a file of the vault, as
+                        // `![[Other]]` does, so it is a link to that file: a
+                        // backlink for it, and a span a move rewrites. An
+                        // image at a URL is not a link to anything here.
+                        if options.parse_wikilinks
+                            && !image.destination.is_empty()
+                            && classify_url(&image.destination) != LinkType::ExternalLink
+                        {
+                            let alt = image.alt.trim();
+                            result.embeds.push(Link {
+                                type_: LinkType::Embed,
+                                source_file: self
+                                    .source_file
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_default(),
+                                target: markdown_link_target(&image.destination),
+                                display_text: (!alt.is_empty()).then(|| alt.to_string()),
+                                position: SourcePosition::from_offset_indexed(
+                                    &self.index,
+                                    image.start,
+                                    end - image.start,
+                                ),
+                                resolved_target: None,
+                                is_valid: true,
+                            });
+                        }
                     }
                 }
 
@@ -840,6 +895,17 @@ impl<'a> ParseEngine<'a> {
 
         excluded.optimize();
         excluded
+    }
+
+    /// Where a link or image that pulldown-cmark ends at `end` ends in the
+    /// source. A collapsed reference, `[Note][]`, is reported without its
+    /// empty label; the link is all of it.
+    fn link_end(&self, written_as: CmLinkType, end: usize) -> usize {
+        if written_as == CmLinkType::Collapsed && self.content[end..].starts_with("[]") {
+            end + 2
+        } else {
+            end
+        }
     }
 
     /// The task the list item at `item_start` is, when it opens with a
@@ -1335,6 +1401,18 @@ fn add_wikilink_exclusions(body: &str, body_offset: usize, excluded: &mut Exclud
     for mat in EMBED.find_iter(body) {
         excluded.add(body_offset + mat.start()..body_offset + mat.end());
     }
+}
+
+/// A Markdown image being read: `![alt](destination)`.
+struct OpenImage {
+    /// Where the image starts, at its `!`.
+    start: usize,
+    /// The form it is written in: inline, or one of the reference forms.
+    written_as: CmLinkType,
+    /// Its destination, as written.
+    destination: String,
+    /// Its alt text so far.
+    alt: String,
 }
 
 /// A task whose list item is still open.
