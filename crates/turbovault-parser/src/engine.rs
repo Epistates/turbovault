@@ -67,13 +67,6 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Callout start: > [!TYPE] with optional fold marker and title
-static CALLOUT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*>\s*\[!(\w+)\]([+-]?)\s*(.*?)$").unwrap());
-
-/// Callout continuation: > content
-static CALLOUT_CONT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*>\s*(.*)$").unwrap());
-
 // ============================================================================
 // Fast pre-filters (skip regex if pattern not present)
 // ============================================================================
@@ -523,11 +516,6 @@ impl<'a> ParseEngine<'a> {
             self.parse_tags(body, body_start, &excluded, &mut result);
         }
 
-        // Callouts are line-based and need special handling
-        if options.parse_callouts {
-            self.parse_callouts(body, body_start, &excluded, options, &mut result);
-        }
-
         result
     }
 
@@ -588,6 +576,13 @@ impl<'a> ParseEngine<'a> {
         // read as an image, so every end still closes its own start.
         let mut open_images: Vec<Option<OpenImage>> = Vec::new();
 
+        let find_callouts = options.parse_callouts && has_callout(&self.content[body_start..]);
+        // How many quotes are open, and the one that opened with the last
+        // event. A callout is a quote whose first line is `[!type]`, so it
+        // shows in the event after the quote opens: its first paragraph.
+        let mut quote_depth = 0usize;
+        let mut opened_quote: Option<Range<usize>> = None;
+
         for (event, range) in parser {
             // A task's text is its item's first block. What the item holds
             // after that, a sub-list or a second paragraph, is not part of
@@ -609,7 +604,28 @@ impl<'a> ParseEngine<'a> {
                 task.reading = false;
             }
 
+            let quote_just_opened = opened_quote.take();
+
             match event {
+                // === Callouts ===
+                Event::Start(Tag::BlockQuote(_)) => {
+                    quote_depth += 1;
+                    if find_callouts {
+                        opened_quote = Some(range.clone());
+                    }
+                }
+                Event::End(TagEnd::BlockQuote(_)) => {
+                    quote_depth = quote_depth.saturating_sub(1);
+                }
+                Event::Start(Tag::Paragraph) => {
+                    if let Some(quote) = quote_just_opened
+                        && let Some(callout) =
+                            self.callout_at(&quote, range.start, quote_depth, options.full_callouts)
+                    {
+                        result.callouts.push(callout);
+                    }
+                }
+
                 // === Code blocks (fenced and indented) ===
                 Event::Start(Tag::CodeBlock(_)) => {
                     in_code_block = true;
@@ -906,6 +922,60 @@ impl<'a> ParseEngine<'a> {
         } else {
             end
         }
+    }
+
+    /// The callout the quote at `quote` is, when the paragraph it opens
+    /// with, at `text_start`, starts with `[!type]`. `depth` is how many
+    /// quotes the callout sits in, itself included.
+    ///
+    /// This is Obsidian's rule: "add `[!info]` to the first line of a
+    /// blockquote". Reading it off the quote, rather than off any line that
+    /// looks like one, is what makes a marker on a later line the quote's
+    /// text, a marker in a code block code, and a callout inside a callout
+    /// a callout.
+    fn callout_at(
+        &self,
+        quote: &Range<usize>,
+        text_start: usize,
+        depth: usize,
+        full: bool,
+    ) -> Option<Callout> {
+        let header_end = line_end_without_line_ending(&self.content, text_start);
+        let header = CalloutHeader::of(&self.content[text_start..header_end])?;
+
+        // The callout's first line, from the start of the line when the
+        // quote opens it, which it does unless the callout is inside another
+        // quote or a list item.
+        let (line, _) = self.index.line_col(quote.start);
+        let line_start = self.index.line_start(line).unwrap_or(quote.start);
+        let start = if self.content[line_start..quote.start].trim().is_empty() {
+            line_start
+        } else {
+            quote.start
+        };
+
+        let content = if full {
+            // The quote's lines after the first, without their markers.
+            let mut lines: Vec<&str> = self.content[header_end..quote.end]
+                .lines()
+                .skip(1)
+                .map(|line| without_quote_markers(line, depth))
+                .collect();
+            while lines.last().is_some_and(|line| line.trim().is_empty()) {
+                lines.pop();
+            }
+            lines.join("\n")
+        } else {
+            String::new()
+        };
+
+        Some(Callout {
+            type_: parse_callout_type(header.type_),
+            title: (!header.title.is_empty()).then(|| header.title.to_string()),
+            content,
+            position: SourcePosition::from_offset_indexed(&self.index, start, header_end - start),
+            is_foldable: header.foldable,
+        })
     }
 
     /// The task the list item at `item_start` is, when it opens with a
@@ -1232,153 +1302,6 @@ impl<'a> ParseEngine<'a> {
             });
         }
     }
-
-    /// Parse callouts (line-based, with excluded range awareness).
-    fn parse_callouts(
-        &self,
-        body: &str,
-        body_offset: usize,
-        excluded: &ExcludedRanges,
-        options: &ParseOptions,
-        result: &mut ParseResult,
-    ) {
-        if !has_callout(body) {
-            return;
-        }
-
-        let lines: Vec<&str> = body.lines().collect();
-        let mut offset = 0;
-        let mut i = 0;
-
-        while i < lines.len() {
-            let line = lines[i];
-            let line_start = offset;
-            let global_line_start = body_offset + line_start;
-            let line_end_size = line_ending_size_at(body, offset + line.len());
-            offset += line.len() + line_end_size;
-
-            // Skip if this line is in an excluded range
-            if excluded.contains(global_line_start) {
-                i += 1;
-                continue;
-            }
-
-            if let Some(caps) = CALLOUT.captures(line) {
-                let callout = if options.full_callouts {
-                    self.parse_callout_full(
-                        &lines,
-                        body,
-                        &mut i,
-                        global_line_start,
-                        &caps,
-                        excluded,
-                        body_offset,
-                        &mut offset,
-                    )
-                } else {
-                    i += 1;
-                    self.parse_callout_simple(line, global_line_start, &caps)
-                };
-                result.callouts.push(callout);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    /// Parse simple callout (header only).
-    fn parse_callout_simple(
-        &self,
-        line: &str,
-        global_offset: usize,
-        caps: &regex::Captures,
-    ) -> Callout {
-        let type_str = caps.get(1).unwrap().as_str();
-        let fold_marker = caps.get(2).unwrap().as_str();
-        let title_text = caps.get(3).unwrap().as_str();
-
-        Callout {
-            type_: parse_callout_type(type_str),
-            title: if title_text.is_empty() {
-                None
-            } else {
-                Some(title_text.to_string())
-            },
-            content: String::new(),
-            position: SourcePosition::from_offset_indexed(&self.index, global_offset, line.len()),
-            is_foldable: !fold_marker.is_empty(),
-        }
-    }
-
-    /// Parse callout with full multi-line content.
-    #[allow(clippy::too_many_arguments)]
-    fn parse_callout_full(
-        &self,
-        lines: &[&str],
-        body: &str,
-        i: &mut usize,
-        global_line_start: usize,
-        caps: &regex::Captures,
-        excluded: &ExcludedRanges,
-        body_offset: usize,
-        offset: &mut usize,
-    ) -> Callout {
-        let start_line_idx = *i;
-        let first_line = lines[start_line_idx];
-        let type_str = caps.get(1).unwrap().as_str();
-        let fold_marker = caps.get(2).unwrap().as_str();
-        let title_text = caps.get(3).unwrap().as_str();
-
-        // Collect continuation lines
-        let mut callout_content = String::new();
-        *i += 1;
-
-        while *i < lines.len() {
-            let line = lines[*i];
-            let line_global_start = body_offset + *offset;
-
-            // Skip excluded ranges
-            if excluded.contains(line_global_start) {
-                *offset += line.len() + line_ending_size_at(body, *offset + line.len());
-                *i += 1;
-                continue;
-            }
-
-            // Check if this is a new callout (stop)
-            if CALLOUT.is_match(line) {
-                break;
-            }
-
-            // Check if continuation line
-            if let Some(cont_caps) = CALLOUT_CONT.captures(line) {
-                let content_part = cont_caps.get(1).unwrap().as_str();
-                if !callout_content.is_empty() {
-                    callout_content.push('\n');
-                }
-                callout_content.push_str(content_part);
-                *offset += line.len() + line_ending_size_at(body, *offset + line.len());
-                *i += 1;
-            } else {
-                break;
-            }
-        }
-
-        Callout {
-            type_: parse_callout_type(type_str),
-            title: if title_text.is_empty() {
-                None
-            } else {
-                Some(title_text.to_string())
-            },
-            content: callout_content,
-            position: SourcePosition::from_offset_indexed(
-                &self.index,
-                global_line_start,
-                first_line.len(),
-            ),
-            is_foldable: !fold_marker.is_empty(),
-        }
-    }
 }
 
 // ============================================================================
@@ -1401,6 +1324,58 @@ fn add_wikilink_exclusions(body: &str, body_offset: usize, excluded: &mut Exclud
     for mat in EMBED.find_iter(body) {
         excluded.add(body_offset + mat.start()..body_offset + mat.end());
     }
+}
+
+/// The first line of a callout: `[!type]`, a fold marker, a title.
+struct CalloutHeader<'a> {
+    /// The type identifier, as written.
+    type_: &'a str,
+    /// Whether a `+` or `-` follows the type.
+    foldable: bool,
+    /// The text after that, without the space around it. Empty when the
+    /// callout has no title.
+    title: &'a str,
+}
+
+impl<'a> CalloutHeader<'a> {
+    /// The header `line` is, if it opens with `[!type]`.
+    ///
+    /// A type identifier is whatever the brackets hold, so a custom type
+    /// such as `[!custom-question-type]` is one. What follows a `|` in it is
+    /// metadata for a theme (`[!note|right]`), not part of the type. A
+    /// bracket is not: `[![badge](b.svg)](x)` is a linked image.
+    fn of(line: &'a str) -> Option<Self> {
+        let inside = line.strip_prefix("[!")?;
+        let close = inside.find(']')?;
+        let (identifier, rest) = (&inside[..close], &inside[close + 1..]);
+        let type_ = identifier.split('|').next().unwrap_or_default().trim();
+        if type_.is_empty() || identifier.contains('[') {
+            return None;
+        }
+        let (foldable, rest) = match rest.strip_prefix(['+', '-']) {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        Some(Self {
+            type_,
+            foldable,
+            title: rest.trim(),
+        })
+    }
+}
+
+/// `line` without the `>` markers of the `depth` quotes it sits in, and the
+/// one space after each. A line that continues a quote without a marker
+/// (CommonMark's lazy continuation) is returned as it is.
+fn without_quote_markers(line: &str, depth: usize) -> &str {
+    let mut rest = line;
+    for _ in 0..depth {
+        let Some(quoted) = rest.trim_start_matches([' ', '\t']).strip_prefix('>') else {
+            break;
+        };
+        rest = quoted.strip_prefix(' ').unwrap_or(quoted);
+    }
+    rest
 }
 
 /// A Markdown image being read: `![alt](destination)`.
@@ -1504,20 +1479,6 @@ fn in_heading_text(
         .is_some_and(|(_, _, text_end)| range.start < *text_end)
 }
 
-fn line_ending_size_at(content: &str, offset: usize) -> usize {
-    let Some(remaining) = content.get(offset..) else {
-        return 0;
-    };
-
-    if remaining.starts_with("\r\n") {
-        2
-    } else if remaining.starts_with('\n') {
-        1
-    } else {
-        0
-    }
-}
-
 fn task_line_start_for_marker(content: &str, index: &LineIndex, marker_offset: usize) -> usize {
     let (line, _) = index.line_col(marker_offset);
     let line_start = index.line_start(line).unwrap_or(marker_offset);
@@ -1552,17 +1513,24 @@ fn leading_ascii_whitespace_len(s: &str) -> usize {
         .count()
 }
 
-/// Parse callout type string into enum.
+/// The callout type a type identifier names, by Obsidian's list of
+/// supported types and their aliases (its help, Callouts). The identifier
+/// is case-insensitive, and "any unsupported type defaults to the `note`
+/// type", which is where a custom type lands.
+///
+/// Obsidian lists `important` as an alias of `tip`. It keeps its own
+/// variant here, as GitHub's `[!IMPORTANT]` alert is a type of its own.
 fn parse_callout_type(type_str: &str) -> CalloutType {
     match type_str.to_lowercase().as_str() {
         "note" => CalloutType::Note,
-        "tip" => CalloutType::Tip,
+        "abstract" | "summary" | "tldr" => CalloutType::Abstract,
+        "tip" | "hint" => CalloutType::Tip,
         "info" => CalloutType::Info,
         "todo" => CalloutType::Todo,
         "important" => CalloutType::Important,
-        "success" => CalloutType::Success,
-        "question" => CalloutType::Question,
-        "warning" => CalloutType::Warning,
+        "success" | "check" | "done" => CalloutType::Success,
+        "question" | "help" | "faq" => CalloutType::Question,
+        "warning" | "caution" | "attention" => CalloutType::Warning,
         "failure" | "fail" | "missing" => CalloutType::Failure,
         "danger" | "error" => CalloutType::Danger,
         "bug" => CalloutType::Bug,
@@ -1902,7 +1870,7 @@ mod tests {
 
     #[test]
     fn test_full_callout_crlf_offsets_next_callout() {
-        let content = "> [!NOTE] First\r\n> Line 1\r\n> [!WARNING] Second\r\n> Line 2";
+        let content = "> [!NOTE] First\r\n> Line 1\r\n\r\n> [!WARNING] Second\r\n> Line 2";
         let engine = ParseEngine::new(content);
         let result = engine.parse(&ParseOptions::all().with_full_callouts());
 
@@ -1910,7 +1878,7 @@ mod tests {
         assert_eq!(result.callouts[0].content, "Line 1");
         assert_eq!(result.callouts[1].title, Some("Second".to_string()));
         assert_eq!(result.callouts[1].content, "Line 2");
-        assert_eq!(result.callouts[1].position.line, 3);
+        assert_eq!(result.callouts[1].position.line, 4);
         assert_eq!(result.callouts[1].position.column, 1);
     }
 

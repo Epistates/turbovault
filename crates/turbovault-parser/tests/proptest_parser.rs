@@ -7,8 +7,8 @@
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 use turbovault_parser::{
-    Parser, frontmatter_block, parse_blocks, parse_embeds, parse_reference_definitions,
-    parse_wikilinks, to_plain_text,
+    Parser, frontmatter_block, parse_blocks, parse_callouts_full, parse_embeds,
+    parse_reference_definitions, parse_wikilinks, to_plain_text,
 };
 
 /// Text made of the pieces Markdown and Obsidian syntax are built from, so
@@ -60,6 +60,8 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just("\n\n".to_string()),
         Just("> ".to_string()),
         Just("> [!note] ".to_string()),
+        Just("> > [!faq]- ".to_string()),
+        Just("> [!custom-type|meta]+ ".to_string()),
         Just("- ".to_string()),
         Just("- [ ] ".to_string()),
         Just("- [/] ".to_string()),
@@ -105,6 +107,31 @@ fn check_note(text: &str) {
             "wikilink span {span:?} in {text:?}"
         );
     }
+    // A callout's position is its first line, which holds its `[!type]`,
+    // and a callout's content never holds more than the note does.
+    let callouts = parse_callouts_full(text);
+    assert_eq!(callouts.len(), file.callouts.len(), "in {text:?}");
+    for callout in &callouts {
+        assert_span(
+            text,
+            callout.position.offset,
+            callout.position.length,
+            "callout",
+        );
+        let line =
+            &text[callout.position.offset..callout.position.offset + callout.position.length];
+        assert!(
+            line.contains("[!") && !line.contains('\n'),
+            "callout line {line:?} in {text:?}"
+        );
+        assert!(callout.content.len() <= text.len(), "in {text:?}");
+    }
+    assert!(
+        callouts
+            .windows(2)
+            .all(|pair| pair[0].position.offset <= pair[1].position.offset),
+        "callouts out of order in {text:?}"
+    );
     // An embed is `![[...]]` or a Markdown image, `![alt]...`, and embeds
     // of both kinds come in the order they are written.
     let embeds = parse_embeds(text);

@@ -446,19 +446,21 @@ fn parse_date_opt(value: Option<&str>) -> Option<NaiveDate> {
 pub enum CalloutType {
     /// `[!note]`, and any type TurboVault doesn't know.
     Note,
-    /// `[!tip]`
+    /// `[!abstract]`, also `summary` and `tldr`.
+    Abstract,
+    /// `[!tip]`, also `hint`.
     Tip,
     /// `[!info]`
     Info,
     /// `[!todo]`
     Todo,
-    /// `[!important]`
+    /// `[!important]`. Obsidian styles it as a `tip`.
     Important,
-    /// `[!success]`
+    /// `[!success]`, also `check` and `done`.
     Success,
-    /// `[!question]`
+    /// `[!question]`, also `help` and `faq`.
     Question,
-    /// `[!warning]`
+    /// `[!warning]`, also `caution` and `attention`.
     Warning,
     /// `[!failure]`, also `fail` and `missing`.
     Failure,
