@@ -66,7 +66,7 @@ fn a_tag_of_digits_only_is_not_a_tag() {
 #[test]
 fn punctuation_ends_a_tag() {
     assert_eq!(
-        tags("#done. #wait, #really? #café! (#note) #a.b #quote” #dash—on #c++"),
+        tags("#done. #wait, #really? #café! (#note) #a.b #quote\u{201d} #dash\u{2014}on #c++"),
         [
             "done", "wait", "really", "café", "note", "a", "quote", "dash", "c"
         ]
