@@ -134,6 +134,43 @@ async fn update_frontmatter_that_changes_nothing_writes_nothing() {
     assert_eq!(modified(&temp, "plan.md"), before);
 }
 
+/// A note saved on Windows, with a byte order mark, Windows line endings
+/// and values a YAML serializer would rewrite. Only the changed keys' lines
+/// change, and they take the note's line ending.
+#[tokio::test]
+async fn frontmatter_changes_keep_a_windows_note_as_it_was_written() {
+    const WINDOWS: &str = "\u{feff}---\r\n\
+        weight: 007\r\n\
+        ratio: 1e3\r\n\
+        summary: >\r\n  folded\r\n  text\r\n\
+        tags:\r\n  - work\r\n\
+        status: draft\r\n\
+        ---\r\n# Body\r\n";
+    let (temp, server) = vault_with_notes(&[("win.md", WINDOWS)]).await;
+
+    let updated = call(
+        &server,
+        "update_frontmatter",
+        json!({"path": "win.md", "frontmatter": {"status": "done", "owner": "Dana"}}),
+    )
+    .await;
+    assert_eq!(updated["data"]["keys_set"], json!(["status", "owner"]));
+    let tagged = call(
+        &server,
+        "manage_tags",
+        json!({"path": "win.md", "operation": "add", "tags": ["urgent"]}),
+    )
+    .await;
+    assert_eq!(tagged["data"]["tags"], json!(["work", "urgent"]));
+
+    assert_eq!(
+        read(&temp, "win.md"),
+        WINDOWS
+            .replace("status: draft\r\n", "status: done\r\nowner: Dana\r\n")
+            .replace("  - work\r\n", "  - work\r\n  - urgent\r\n")
+    );
+}
+
 // ==================== manage_tags ====================
 
 #[tokio::test]
