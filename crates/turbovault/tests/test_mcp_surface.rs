@@ -262,6 +262,10 @@ async fn workflow_prompts_list_and_build() {
         "review_period",
         "summarize_note",
         "ground_draft",
+        "ingest_source",
+        "ask_vault",
+        "lint_vault",
+        "start_knowledge_base",
     ] {
         assert!(names.contains(&name.to_string()), "{name}: {names:?}");
     }

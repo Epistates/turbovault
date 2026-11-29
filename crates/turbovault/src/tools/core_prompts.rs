@@ -74,7 +74,55 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     ground.title = Some("Ground a draft".to_string());
 
-    vec![triage, repair, review, summarize, ground]
+    let mut ingest = Prompt::new(
+        "ingest_source",
+        "Work a source into the vault's knowledge base: summarize it, update every page it \
+         touches, add the pages it calls for, and record it in the index and the log.",
+    )
+    .with_required_arg(
+        "source",
+        "Vault-relative path of the source to ingest, such as `raw/Field report.md`.",
+    )
+    .with_optional_arg(
+        "focus",
+        "What to emphasize, in your own words, such as `the cost figures`.",
+    );
+    ingest.title = Some("Ingest a source".to_string());
+
+    let mut ask = Prompt::new(
+        "ask_vault",
+        "Answer a question from the vault's pages, citing each one, and file the answer back \
+         as a page when it is worth keeping.",
+    )
+    .with_required_arg("question", "The question to answer.")
+    .with_optional_arg(
+        "file_as",
+        "Vault-relative path to file the answer under, such as `analyses/Cost comparison.md`. \
+         Omit to answer without filing.",
+    );
+    ask.title = Some("Answer from the vault".to_string());
+
+    let mut lint = Prompt::new(
+        "lint_vault",
+        "Health-check the vault's knowledge base: fix what is mechanical, and report \
+         contradictions, stale claims, missing pages and what to look into next.",
+    );
+    lint.title = Some("Lint the vault".to_string());
+
+    let mut start = Prompt::new(
+        "start_knowledge_base",
+        "Set a vault up as a knowledge base an agent maintains: a folder of sources kept as \
+         they were captured, pages written from them, an index, a log and a conventions note.",
+    )
+    .with_optional_arg(
+        "topic",
+        "What the knowledge base is about, such as `battery storage research`.",
+    );
+    start.title = Some("Start a knowledge base".to_string());
+
+    vec![
+        triage, repair, review, summarize, ground, ingest, ask, lint, start,
+    ]
 }
 
 /// Whether `name` is one of the vault's workflow prompts.
@@ -86,6 +134,10 @@ pub(crate) fn is_core_prompt(name: &str) -> bool {
             | "review_period"
             | "summarize_note"
             | "ground_draft"
+            | "ingest_source"
+            | "ask_vault"
+            | "lint_vault"
+            | "start_knowledge_base"
     )
 }
 
@@ -130,8 +182,8 @@ pub(crate) fn get(name: &str, arguments: Option<&Value>) -> McpResult<PromptResu
                 }
                 "orphans" => {
                     "1. Call vault_health for the overall picture.\n\
-                              2. Call graph_report with kind `isolated_clusters`, then with kind `dead_ends`.\n\
-                              3. For the most important orphans, call suggest_links to find where they belong."
+                              2. Call validate_vault with checks `orphans` and `mentions`: the notes nothing links to, and the notes that name another note without linking to it.\n\
+                              3. For the most important orphans, call search with `related_to` set to the orphan to find the notes it belongs with."
                 }
                 "structure" => {
                     "1. Call explain_vault for the folder structure and hub notes.\n\
@@ -236,6 +288,129 @@ pub(crate) fn get(name: &str, arguments: Option<&Value>) -> McpResult<PromptResu
                 ),
             )
         }
+        "ingest_source" => {
+            let source = required("source")?;
+            let focus = argument("focus")
+                .map(|focus| format!(" Emphasize {focus}."))
+                .unwrap_or_default();
+            (
+                "Work a source into the knowledge base",
+                format!(
+                    "Ingest the source `{source}` into this vault's knowledge base.{focus}\n\n\
+                     1. Call get_vault_context if you haven't in this conversation, and follow \
+                     the vault's conventions note for page types, folders, frontmatter and \
+                     names. Where it says nothing, do as the existing pages do.\n\
+                     2. Read the source with read_note. Tell me its key points in a few lines, \
+                     then carry on unless I have asked to review first.\n\
+                     3. Find the pages it touches. Call search for each person, organization, \
+                     concept and claim the source covers, and read the pages that exist with \
+                     read_note, keeping each hash.\n\
+                     4. Make the changes together, with batch_execute, so the vault never \
+                     holds half an ingest:\n\
+                     - a summary page for the source;\n\
+                     - each existing page the source adds to, updated. Where the source \
+                     contradicts a page, keep both claims and say which source says which;\n\
+                     - a new page for each important entity or concept that has none.\n\
+                     Cite the source on every page you touch, with a link to it, and in the \
+                     page's `sources` frontmatter when the vault's pages have one. Give each \
+                     new page a one-sentence `description`. Link pages to each other with \
+                     [[wikilinks]]. Never change the source itself.\n\
+                     5. Add the new pages to the index that lists their folder, each with its \
+                     one-line description, and add an entry to the log saying what was \
+                     ingested and which pages changed, in the form the log already uses.\n\
+                     6. Call validate_vault for each page you created or changed, and fix what \
+                     it reports.\n\n\
+                     Finish with the pages you created, the pages you changed, and every \
+                     contradiction you found."
+                ),
+            )
+        }
+        "ask_vault" => {
+            let question = required("question")?;
+            let filing = match argument("file_as") {
+                Some(path) => format!(
+                    "4. File the answer: write it to `{path}` with write_note, with a \
+                     one-sentence `description` and links to the pages it draws on, add it to \
+                     the index that lists its folder, and add an entry to the log."
+                ),
+                None => "4. If the answer is worth keeping (a comparison, an analysis, a \
+                         connection between pages that no page states), say so and offer to \
+                         file it as a page."
+                    .to_string(),
+            };
+            (
+                "Answer a question from the vault",
+                format!(
+                    "Answer this question from the vault's pages:\n\n{question}\n\n\
+                     1. If the vault has an index.md, read it first to find the pages that \
+                     bear on the question. Then call search for what the index doesn't cover.\n\
+                     2. Read those pages with read_note, and follow their links (get_links) \
+                     where the answer leads.\n\
+                     3. Answer with a [[wikilink]] after each claim to the page it comes from. \
+                     Say plainly what the vault doesn't cover and where its pages disagree; \
+                     don't fill a gap from memory without marking it as yours.\n\
+                     {filing}"
+                ),
+            )
+        }
+        "lint_vault" => (
+            "Health-check the knowledge base",
+            "Health-check this vault's knowledge base.\n\n\
+             1. Call validate_vault and work through every page of results \
+             (meta.pagination.next_offset). It lists, most serious first, frontmatter that \
+             can't be read, links to pages, headings and blocks that don't exist, pages that \
+             are stale or older than a source they cite, sources that are missing or that no \
+             page cites yet, deprecated pages still linked to, notes missing from their \
+             folder's index, notes nothing links to, and notes named in plain text without a \
+             link.\n\
+             2. Fix what is mechanical yourself, with edit_note and each note's hash from \
+             read_note: repoint a broken link at the page that was clearly meant, make an \
+             unlinked mention a link, add a missing page to its index, link an orphan from \
+             the page that should mention it.\n\
+             3. Then look for what no tool can see. Read the pages that share a subject \
+             (search, and search with `related_to`) and note where two pages contradict each \
+             other and where a newer source supersedes an older claim. The missing pages \
+             validate_vault lists with the most links are the concepts most worth a page.\n\
+             4. Don't delete a page or rewrite its claims on your own judgment.\n\n\
+             Report what you fixed; each contradiction and stale claim, with both pages \
+             cited; the pages worth creating; and the questions or sources worth looking \
+             into next. Then add an entry to the log."
+                .to_string(),
+        ),
+        "start_knowledge_base" => {
+            let topic = argument("topic")
+                .map(|topic| format!(" about {topic}"))
+                .unwrap_or_default();
+            (
+                "Set up a knowledge base an agent maintains",
+                format!(
+                    "Set this vault up as a knowledge base{topic} that you maintain for me.\n\n\
+                     1. Call get_vault_context and explain_vault to see what is here. Leave \
+                     the notes that exist where they are.\n\
+                     2. Propose the layout, and create it when I agree:\n\
+                     - `raw/` for sources, kept exactly as they were captured. I add to it; \
+                     you read from it and never change it;\n\
+                     - folders for the pages you write, such as `sources/` for a summary of \
+                     each source, `entities/` and `concepts/`;\n\
+                     - `index.md` at the root, a catalog of every page as a link with a \
+                     one-line description, by category;\n\
+                     - `log.md`, newest first, a `## YYYY-MM-DD` heading per day and one \
+                     bullet for each ingest, question answered and lint pass;\n\
+                     - `AGENTS.md`, the conventions note: what each folder holds, the \
+                     frontmatter every page carries (`type`, `description`, `sources`), how \
+                     pages are named and linked, and the routines for ingesting a source, \
+                     answering a question and linting. get_vault_context returns it to \
+                     every agent that connects, so write it for a reader who knows nothing \
+                     else about this vault.\n\
+                     3. Tell me how to make `raw/` immutable: I create a file named \
+                     `.turbovault.yaml` in the vault's folder containing the line \
+                     `immutable: raw`. You can't create it yourself, by design: the vault's \
+                     owner sets its rules.\n\n\
+                     Then tell me how to use it: I put a source in `raw/` and ask you to \
+                     ingest it."
+                ),
+            )
+        }
         _ => return Err(McpError::prompt_not_found(name)),
     };
     Ok(PromptResult::user(text).with_description(description))
@@ -319,7 +494,7 @@ impl super::CoreToolHandler {
         match name {
             "period" => complete_from(PERIODS, value),
             "focus" => complete_from(FOCUSES, value),
-            "path" | "note" | "folder" => {
+            "path" | "note" | "source" | "file_as" | "folder" => {
                 let Ok(vault) = self.get_active_vault_name().await else {
                     return (Vec::new(), 0);
                 };
@@ -413,5 +588,62 @@ mod tests {
         assert!(get("review_period", Some(&json!({"period": "hourly"}))).is_err());
         assert!(get("triage_vault", None).is_ok());
         assert!(get("nope", None).is_err());
+        assert!(get("ingest_source", None).is_err());
+        assert!(get("ask_vault", None).is_err());
+        assert!(get("lint_vault", None).is_ok());
+        assert!(get("start_knowledge_base", None).is_ok());
+    }
+
+    fn text_of(name: &str, arguments: Value) -> String {
+        get(name, Some(&arguments)).unwrap().messages[0]
+            .content
+            .as_text()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn the_knowledge_base_prompts_carry_their_arguments() {
+        let ingest = text_of(
+            "ingest_source",
+            json!({"source": "raw/Report.md", "focus": "the cost figures"}),
+        );
+        assert!(ingest.contains("`raw/Report.md`") && ingest.contains("the cost figures"));
+        assert!(ingest.contains("Never change the source itself"));
+
+        let filed = text_of(
+            "ask_vault",
+            json!({"question": "Who built it?", "file_as": "analyses/Builders.md"}),
+        );
+        assert!(filed.contains("Who built it?") && filed.contains("`analyses/Builders.md`"));
+        let unfiled = text_of("ask_vault", json!({"question": "Who built it?"}));
+        assert!(unfiled.contains("offer to"), "{unfiled}");
+
+        let start = text_of("start_knowledge_base", json!({"topic": "battery storage"}));
+        assert!(start.contains("about battery storage") && start.contains("immutable: raw"));
+    }
+
+    /// A prompt is followed by a model that can call only the tools its
+    /// client was shown, so a prompt must not send it to one that the
+    /// default list leaves out.
+    #[test]
+    fn the_knowledge_base_prompts_name_only_listed_tools() {
+        for name in [
+            "ingest_source",
+            "ask_vault",
+            "lint_vault",
+            "start_knowledge_base",
+        ] {
+            let text = text_of(
+                name,
+                json!({"source": "raw/a.md", "question": "q", "file_as": "x.md"}),
+            );
+            for tool in crate::tool_visibility::ADVANCED_TOOLS {
+                assert!(
+                    !text.contains(tool),
+                    "{name} names the unlisted tool {tool}"
+                );
+            }
+        }
     }
 }
