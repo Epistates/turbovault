@@ -173,6 +173,7 @@ mod frontmatter_edit;
 pub mod git_history_tools;
 pub mod graph_tools;
 pub mod grounding;
+pub mod lint;
 pub mod metadata_tools;
 pub mod moment_format;
 pub mod okf_tools;
@@ -214,6 +215,7 @@ pub use git_history_tools::{
 };
 pub use graph_tools::{BrokenLinkInfo, GraphTools, HealthInfo};
 pub use grounding::{GroundingAnalysis, GroundingTools, UngroundedNote, UngroundedReport};
+pub use lint::{LintCheck, LintIssue, LintTools};
 pub use metadata_tools::MetadataTools;
 pub use okf_tools::{
     GenerateIndexReport, GeneratedIndex, OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
