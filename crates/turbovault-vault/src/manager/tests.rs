@@ -2765,6 +2765,71 @@ async fn a_note_addressed_in_another_unicode_form_is_one_note() {
     assert_eq!(manager.relative_path(&addressed), stored);
 }
 
+/// A note renamed by case alone outside the server (in Finder, in Obsidian)
+/// is one note under its new name. On a filesystem that folds names the old
+/// name still opens the file, which used to keep the old entry in the cache
+/// and the graph beside the new one for good.
+#[tokio::test]
+async fn a_case_only_rename_outside_the_server_leaves_one_note() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("plan.md"), "# Plan\n\nold text\n").unwrap();
+    std::fs::write(temp_dir.path().join("index.md"), "See [[plan]].\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        // Here the rename is an ordinary delete and create.
+        return;
+    }
+
+    std::fs::rename(
+        temp_dir.path().join("plan.md"),
+        temp_dir.path().join("Plan.md"),
+    )
+    .unwrap();
+    std::fs::write(temp_dir.path().join("Plan.md"), "# Plan\n\nnew text\n").unwrap();
+
+    // The first pass settles it, and later ones have nothing left to report.
+    for _ in 0..3 {
+        manager.reconcile_now().await;
+        assert_eq!(cached_paths(&manager).await, ["Plan.md", "index.md"]);
+    }
+    assert_eq!(manager.get_stats().await.unwrap().total_files, 2);
+    assert_eq!(backlinks_of(&manager, "Plan.md").await, ["index.md"]);
+    let renamed = manager
+        .cached_note(&temp_dir.path().join("Plan.md"))
+        .await
+        .unwrap();
+    assert!(renamed.content.contains("new text"));
+}
+
+/// The same for a folder renamed by case: each note under it is one note.
+#[tokio::test]
+async fn a_folder_renamed_by_case_outside_the_server_does_not_double_its_notes() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::create_dir(temp_dir.path().join("projects")).unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        std::fs::write(temp_dir.path().join("projects").join(name), "text\n").unwrap();
+    }
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        return;
+    }
+
+    std::fs::rename(
+        temp_dir.path().join("projects"),
+        temp_dir.path().join("Projects"),
+    )
+    .unwrap();
+    manager.reconcile_now().await;
+    manager.reconcile_now().await;
+
+    assert_eq!(
+        cached_paths(&manager).await,
+        ["Projects/a.md", "Projects/b.md", "Projects/c.md"]
+    );
+}
+
 /// Three linked notes, one of which the parser panics on.
 fn vault_with_a_note_the_parser_panics_on(dir: &Path) {
     std::fs::write(dir.join("a.md"), "# A\n\nsee [[b]] and [[bad]]\n").unwrap();

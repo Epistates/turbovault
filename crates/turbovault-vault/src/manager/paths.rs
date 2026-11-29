@@ -54,10 +54,7 @@ impl VaultManager {
     /// note. A filesystem that tells names apart by case is left alone: there
     /// the two spellings are two files.
     pub(super) fn on_disk_spelling(&self, path: PathBuf) -> PathBuf {
-        if !*self
-            .folds_names
-            .get_or_init(|| filesystem_folds_names(&self.vault_path))
-        {
+        if !self.folds_names() {
             return path;
         }
         // A note the cache holds is already spelled as stored.
@@ -68,27 +65,15 @@ impl VaultManager {
         {
             return path;
         }
-        let Ok(relative) = path.strip_prefix(&self.vault_path) else {
-            return path;
-        };
+        stored_spelling(&self.vault_path, path)
+    }
 
-        let mut spelled = self.vault_path.clone();
-        let mut components = relative.components();
-        while let Some(component) = components.next() {
-            let std::path::Component::Normal(name) = component else {
-                return path;
-            };
-            match stored_name(&spelled, name) {
-                Some(stored) => spelled.push(stored),
-                None => {
-                    // Nothing by this name yet, so nothing below it either.
-                    spelled.push(name);
-                    spelled.extend(components);
-                    break;
-                }
-            }
-        }
-        spelled
+    /// Whether the vault's filesystem finds a name whatever its case, worked
+    /// out once.
+    pub(super) fn folds_names(&self) -> bool {
+        *self
+            .folds_names
+            .get_or_init(|| filesystem_folds_names(&self.vault_path))
     }
 
     /// The vault root's real location (see the `real_root` field). Only a
@@ -153,6 +138,33 @@ impl VaultManager {
             protected.then(|| name.into_owned())
         })
     }
+}
+
+/// `path`, under `root`, with every part of it that exists spelled the way
+/// the filesystem stores it. Only meaningful on a filesystem that folds
+/// names; see [`VaultManager::on_disk_spelling`].
+pub(super) fn stored_spelling(root: &Path, path: PathBuf) -> PathBuf {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return path;
+    };
+
+    let mut spelled = root.to_path_buf();
+    let mut components = relative.components();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return path;
+        };
+        match stored_name(&spelled, name) {
+            Some(stored) => spelled.push(stored),
+            None => {
+                // Nothing by this name yet, so nothing below it either.
+                spelled.push(name);
+                spelled.extend(components);
+                break;
+            }
+        }
+    }
+    spelled
 }
 
 /// The name `dir` stores for `name`: `name` itself when it's there as
