@@ -641,7 +641,10 @@ mod tests {
             .build()
             .unwrap_err()
             .to_string();
-        assert!(error.contains("Notse") && error.contains("'notes'"), "{error}");
+        assert!(
+            error.contains("Notse") && error.contains("'notes'"),
+            "{error}"
+        );
         assert!(!missing.exists());
     }
 

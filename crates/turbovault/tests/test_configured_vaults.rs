@@ -143,7 +143,10 @@ async fn a_config_file_change_to_a_saved_vault_takes_effect() {
     std::fs::write(&config_path, yaml("    allowed_operations: read\n")).unwrap();
     let client = start_with(config_args, cache.path()).await;
     let listed = call(&client, "list_vaults", json!({"name": "notes"})).await;
-    assert_eq!(listed["data"]["config"]["allowed_operations"], json!(["read"]));
+    assert_eq!(
+        listed["data"]["config"]["allowed_operations"],
+        json!(["read"])
+    );
     let written = call_raw(
         &client,
         "write_note",
@@ -245,7 +248,10 @@ fn a_missing_config_file_vault_folder_stops_startup() {
         missing.display()
     ));
     let error = startup_error(&args, cache.path()).expect("startup is refused");
-    assert!(error.contains("'notes'") && error.contains("Notse"), "{error}");
+    assert!(
+        error.contains("'notes'") && error.contains("Notse"),
+        "{error}"
+    );
     assert!(!missing.exists(), "the folder must not be created");
 }
 
@@ -260,5 +266,8 @@ fn an_unknown_allowed_operation_stops_startup() {
         vault.path().display()
     ));
     let error = startup_error(&args, cache.path()).expect("startup is refused");
-    assert!(error.contains("'notes'") && error.contains("wirte"), "{error}");
+    assert!(
+        error.contains("'notes'") && error.contains("wirte"),
+        "{error}"
+    );
 }

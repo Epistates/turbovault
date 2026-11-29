@@ -55,7 +55,12 @@ async fn a_vault_re_added_under_the_same_name_uses_its_new_folder() {
     )
     .await;
 
-    let read = call(&server, "read_note", json!({"path": "Note.md", "vault": "notes"})).await;
+    let read = call(
+        &server,
+        "read_note",
+        json!({"path": "Note.md", "vault": "notes"}),
+    )
+    .await;
     call(
         &server,
         "write_note",

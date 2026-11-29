@@ -98,7 +98,11 @@ async fn a_confirmed_delete_removes_the_note_the_user_was_asked_about() {
         .await
         .unwrap();
 
-    assert!(!result.is_error(), "{}", result.first_text().unwrap_or_default());
+    assert!(
+        !result.is_error(),
+        "{}",
+        result.first_text().unwrap_or_default()
+    );
     let asked = session.asked.lock().unwrap().clone();
     assert!(asked.len() == 1 && asked[0].contains("alpha"), "{asked:?}");
     assert!(!alpha.path().join("Inbox.md").exists());

@@ -18,9 +18,7 @@ async fn call_raw(
         .call_tool(name, arguments, &RequestContext::new())
         .await
     {
-        Ok(result) if result.is_error() => {
-            Err(result.first_text().unwrap_or_default().to_string())
-        }
+        Ok(result) if result.is_error() => Err(result.first_text().unwrap_or_default().to_string()),
         Ok(result) => Ok(result.structured_content.unwrap_or(Value::Null)),
         Err(error) => Err(error.to_string()),
     }
@@ -45,10 +43,7 @@ fn init_git_repo(dir: &std::path::Path) {
 
 /// A server with a plain-folder vault `plain` and a Git-backed vault `repo`.
 /// `active` names the one that is the server's active vault.
-async fn plain_and_git(
-    active: &str,
-    git: VaultGitConfig,
-) -> (TempDir, TempDir, ObsidianMcpServer) {
+async fn plain_and_git(active: &str, git: VaultGitConfig) -> (TempDir, TempDir, ObsidianMcpServer) {
     let plain = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
     init_git_repo(repo.path());
@@ -87,7 +82,12 @@ async fn read_note_hash_is_in_the_named_vaults_format() {
     )
     .await;
 
-    let read = call(&server, "read_note", json!({"path": "Note.md", "vault": "repo"})).await;
+    let read = call(
+        &server,
+        "read_note",
+        json!({"path": "Note.md", "vault": "repo"}),
+    )
+    .await;
     let hash = read["data"]["hash"].as_str().unwrap().to_string();
 
     let written = call_raw(
@@ -96,8 +96,15 @@ async fn read_note_hash_is_in_the_named_vaults_format() {
         json!({"path": "Note.md", "content": "two\n", "vault": "repo", "expected_hash": hash}),
     )
     .await;
-    assert_eq!(hash.len(), 40, "a Git-backed vault's token is a 40-char blob oid");
-    assert!(written.is_ok(), "the hash read_note returned must be accepted");
+    assert_eq!(
+        hash.len(),
+        40,
+        "a Git-backed vault's token is a 40-char blob oid"
+    );
+    assert!(
+        written.is_ok(),
+        "the hash read_note returned must be accepted"
+    );
 }
 
 /// The reverse: the Git vault is active, the plain vault is named.
@@ -111,7 +118,12 @@ async fn read_note_hash_round_trips_on_a_named_plain_vault() {
         json!({"path": "Note.md", "content": "one\n", "vault": "plain"}),
     )
     .await;
-    let read = call(&server, "read_note", json!({"path": "Note.md", "vault": "plain"})).await;
+    let read = call(
+        &server,
+        "read_note",
+        json!({"path": "Note.md", "vault": "plain"}),
+    )
+    .await;
     let hash = read["data"]["hash"].as_str().unwrap().to_string();
     let written = call_raw(
         &server,
@@ -119,7 +131,10 @@ async fn read_note_hash_round_trips_on_a_named_plain_vault() {
         json!({"path": "Note.md", "content": "two\n", "vault": "plain", "expected_hash": hash}),
     )
     .await;
-    assert!(written.is_ok(), "the hash read_note returned must be accepted");
+    assert!(
+        written.is_ok(),
+        "the hash read_note returned must be accepted"
+    );
 }
 
 /// On a Git-backed vault `delete_note` refuses a note other notes link to,
@@ -129,7 +144,10 @@ async fn read_note_hash_round_trips_on_a_named_plain_vault() {
 #[serial_test::serial]
 async fn delete_note_keeps_the_named_git_vaults_backlink_refusal() {
     let (_plain, repo, server) = plain_and_git("plain", VaultGitConfig::default()).await;
-    for (path, content) in [("Target.md", "# Target\n"), ("Source.md", "See [[Target]].\n")] {
+    for (path, content) in [
+        ("Target.md", "# Target\n"),
+        ("Source.md", "See [[Target]].\n"),
+    ] {
         call(
             &server,
             "write_note",
@@ -156,7 +174,10 @@ async fn delete_note_keeps_the_named_git_vaults_backlink_refusal() {
 #[serial_test::serial]
 async fn move_note_keeps_the_named_git_vaults_link_rewrite() {
     let (_plain, repo, server) = plain_and_git("plain", VaultGitConfig::default()).await;
-    for (path, content) in [("Target.md", "# Target\n"), ("Source.md", "See [[Target]].\n")] {
+    for (path, content) in [
+        ("Target.md", "# Target\n"),
+        ("Source.md", "See [[Target]].\n"),
+    ] {
         call(
             &server,
             "write_note",

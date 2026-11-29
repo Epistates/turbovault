@@ -379,14 +379,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         None => (Vec::new(), String::new()),
     };
-    register_vaults(
-        &server,
-        configured,
-        saved,
-        &remembered_active,
-        &root_policy,
-    )
-    .await?;
+    register_vaults(&server, configured, saved, &remembered_active, &root_policy).await?;
     if server.multi_vault().vault_count().await == 0 {
         tracing::info!("No vault is registered. Use the add_vault tool to register one.");
     }
