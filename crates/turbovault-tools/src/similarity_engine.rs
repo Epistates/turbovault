@@ -1,9 +1,13 @@
-//! TF-IDF cosine similarity engine for semantic note search
+//! TF-IDF cosine similarity between notes
 //!
-//! Builds TF-IDF document vectors for all vault notes and enables:
-//! - Finding notes semantically similar to a query string
-//! - Finding notes most similar to a given note
+//! Builds a TF-IDF vector for every note in the vault and enables:
+//! - Finding the notes that share the most distinctive words with a query
+//! - Finding the notes most like a given note
+//! - Finding every pair of notes at least as alike as a threshold
 //! - Explainable results via shared term reporting
+//!
+//! It compares the words notes use, as written. Two notes about one subject
+//! in different words score nothing, and it knows nothing of meaning.
 //!
 //! # Memory model
 //!

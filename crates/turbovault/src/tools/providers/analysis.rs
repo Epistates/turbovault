@@ -624,7 +624,7 @@ impl AnalysisProvider {
     // ─── SIMILARITY ──────────────────────────────────────────────────
 
     #[tool(
-        description = "Find notes by meaning rather than exact words, ranked by TF-IDF cosine similarity: notes about a topic (`query`), or notes most like a given note (`path`). Give exactly one. Use search for exact keywords and phrases, and find_duplicates to scan the vault for near copies.",
+        description = "Find the notes that share the most distinctive words with a topic (`query`) or with a given note (`path`), ranked by TF-IDF cosine similarity, each with the words it shares. It compares words as written, so it finds the same vocabulary, not the same meaning: a synonym or another form of a word doesn't count. Give exactly one of `query` and `path`. Use search to find notes by keyword, phrase, tag or property, and find_duplicates to scan the vault for near copies.",
         title = "Find Similar",
         tags = ["read", "search", "semantic"],
         read_only = true,
@@ -636,7 +636,7 @@ impl AnalysisProvider {
     async fn find_similar(
         &self,
         #[description(
-            "What to look for, in plain words, such as `quarterly revenue forecast`. Give this or path."
+            "The words to look for, such as `quarterly revenue forecast`: notes are ranked by how much of their wording these words make up. Give this or path."
         )]
         query: Option<String>,
         #[description(
