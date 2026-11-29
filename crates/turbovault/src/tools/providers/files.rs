@@ -266,12 +266,18 @@ impl FileProvider {
         // Friendly pre-check for the create-by-default no-clobber case. A
         // create-on-present is the unified "changed underneath us" refusal
         // (`ConcurrencyError`), same kind as the substrate's `ExpectAbsent`
-        // backstop — surfaced here with an actionable message.
+        // backstop — surfaced here with an actionable message. The path is
+        // resolved first, so the answer is never about a file outside the
+        // vault or under a protected folder.
         if precondition == turbovault_core::Precondition::ExpectAbsent
             && write_mode == WriteMode::Overwrite
-            && tokio::fs::try_exists(manager.vault_path().join(&path))
-                .await
-                .unwrap_or(false)
+            && tokio::fs::try_exists(
+                manager
+                    .resolve_path(std::path::Path::new(&path))
+                    .map_err(to_mcp_error)?,
+            )
+            .await
+            .unwrap_or(false)
         {
             return Err(to_mcp_error(turbovault_core::Error::concurrency_error(
                 format!(
