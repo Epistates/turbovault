@@ -88,6 +88,9 @@ tool_visibility:
   disabled: []
   # Disable every tool carrying one of these tags (read, write, admin, ...).
   disabled_tags: []
+  # Hide tools carrying these tags from tools/list. Accepted, but it has no
+  # effect yet, and a warning is logged when it's set (--hidden-tags).
+  hidden_tags: []
   # List only tools annotated read-only.
   require_read_only: false
   # The 22 advanced tools are callable by name but not listed unless this is
