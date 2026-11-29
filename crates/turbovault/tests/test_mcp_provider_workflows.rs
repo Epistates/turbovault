@@ -1541,7 +1541,7 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
             .as_array()
             .expect("index previews")
             .iter()
-            .all(|index| index["written"] == false)
+            .all(|index| index["written"] == false && index["status"] == "would_write")
     );
     assert!(!temp.path().join("index.md").exists());
     assert!(!temp.path().join("tables/index.md").exists());
@@ -1565,7 +1565,7 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
             .as_array()
             .expect("unchanged indexes")
             .iter()
-            .all(|index| index["written"] == false)
+            .all(|index| index["written"] == false && index["status"] == "unchanged")
     );
 
     let first_log = call(

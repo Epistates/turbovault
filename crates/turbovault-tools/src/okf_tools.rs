@@ -15,15 +15,16 @@
 //! Both operate on the existing vault model — OKF is layered semantics over
 //! markdown + frontmatter, not a separate store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use turbovault_core::Precondition;
 use turbovault_core::Result;
 use turbovault_core::okf::{self, ReservedFile};
+use turbovault_core::{ChangePlan, Precondition};
 use turbovault_parser::parse_citations;
+use turbovault_parser::parsers::link_utils::markdown_link_path;
 use turbovault_vault::VaultManager;
 
 use crate::read_modify_write::{Change, read_modify_write};
@@ -108,6 +109,91 @@ pub struct GenerateIndexReport {
     pub total_entries: usize,
     /// Whether this was a dry run (nothing written).
     pub dry_run: bool,
+}
+
+/// What to index, and how, for [`OkfTools::refresh_indexes`]. Start from
+/// `IndexRequest::default()`, which indexes the bundle root alone.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct IndexRequest<'a> {
+    /// Vault-relative folder to index. `None` is the bundle root.
+    pub directory: Option<&'a str>,
+    /// Also index every folder below it.
+    pub recursive: bool,
+    /// Report what would be written without writing it.
+    pub dry_run: bool,
+    /// Replace an index that someone wrote by hand. Without it such an index
+    /// is left alone and reported as [`IndexStatus::HandWritten`].
+    pub replace_hand_written: bool,
+    /// The commit message on a Git-backed vault.
+    pub commit_message: Option<&'a str>,
+}
+
+/// What became of one folder's `index.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum IndexStatus {
+    /// It was written.
+    Written,
+    /// It already said what it should.
+    Unchanged,
+    /// A dry run: it would be written.
+    WouldWrite,
+    /// Someone wrote it by hand, so it was left alone.
+    HandWritten,
+}
+
+/// One folder's index, as [`OkfTools::refresh_indexes`] reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct IndexOutcome {
+    /// Vault-relative path of the `index.md`.
+    pub path: String,
+    /// Number of entries (notes and subfolders) the index lists.
+    pub entries: usize,
+    /// What became of it.
+    pub status: IndexStatus,
+    /// Whether the file was written: `status` is `written`. Kept for
+    /// callers that read this before `status` existed.
+    pub written: bool,
+}
+
+/// What [`OkfTools::refresh_indexes`] did.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct IndexReport {
+    /// One entry per folder, by path.
+    pub indexes: Vec<IndexOutcome>,
+    /// Entries across all of them.
+    pub total_entries: usize,
+    /// Whether this was a dry run.
+    pub dry_run: bool,
+}
+
+/// The last line of an index this tool wrote. It is how a later refresh
+/// knows the file is its own to replace, and it tells a reader where the
+/// text comes from.
+const GENERATED_MARKER: &str = "<!-- Written by generate_index from each note's description. Change the notes, not this file. -->";
+
+/// The frontmatter a new bundle-root index starts with (OKF §8.1).
+const NEW_ROOT_FRONTMATTER: &str = "---\nokf_version: \"0.3\"\n---\n";
+
+/// Whether an index's body is one this tool wrote: it ends with the marker,
+/// or it has exactly the shape earlier versions wrote, which carried none
+/// (a title, `## Notes` and `## Subdirectories`, and link entries).
+fn looks_generated(body: &str) -> bool {
+    if body.contains("<!-- Written by generate_index") {
+        return true;
+    }
+    let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+    lines.next().is_some_and(|first| first.starts_with("# "))
+        && lines.all(|line| {
+            line == "## Notes" || line == "## Subdirectories" || line.starts_with("* [")
+        })
 }
 
 /// Result of appending an entry to a `log.md` (spec §7).
@@ -217,16 +303,17 @@ impl OkfTools {
         })
     }
 
-    /// Generate or refresh `index.md` files for progressive disclosure.
+    /// Generate or refresh `index.md` files, replacing whatever is there.
+    ///
+    /// [`Self::refresh_indexes`] is the fuller form: it leaves an index
+    /// someone wrote by hand alone unless asked, and says what became of each
+    /// one. This keeps the earlier behavior for callers that have it.
     ///
     /// - `directory`: vault-relative directory to index. `None` = the bundle
     ///   root.
     /// - `recursive`: also index every subdirectory.
     /// - `dry_run`: compute the indexes but do not write them.
-    /// - `commit_message`: overrides the auto-derived `generate_index <path>`
-    ///   subject for every index written by this call (turbovault-qae.5.2 —
-    ///   lets the MCP layer's `git.require_commit_message` gate apply here
-    ///   the same way it does for every other mutation tool).
+    /// - `commit_message`: the commit message on a Git-backed vault.
     pub async fn generate_index(
         &self,
         directory: Option<&str>,
@@ -234,14 +321,68 @@ impl OkfTools {
         dry_run: bool,
         commit_message: Option<&str>,
     ) -> Result<GenerateIndexReport> {
+        let report = self
+            .refresh_indexes(&IndexRequest {
+                directory,
+                recursive,
+                dry_run,
+                replace_hand_written: true,
+                commit_message,
+            })
+            .await?;
+        Ok(GenerateIndexReport {
+            indexes: report
+                .indexes
+                .into_iter()
+                .map(|index| GeneratedIndex {
+                    path: index.path,
+                    entries: index.entries,
+                    written: index.status == IndexStatus::Written,
+                })
+                .collect(),
+            total_entries: report.total_entries,
+            dry_run: report.dry_run,
+        })
+    }
+
+    /// Write or refresh `index.md` files for progressive disclosure (OKF
+    /// §8): each indexed folder gets one listing its notes, with their
+    /// descriptions, and its subfolders.
+    ///
+    /// An index is replaced only when this tool wrote it, unless the request
+    /// says otherwise: a catalog someone curated by hand is not something to
+    /// overwrite on a routine refresh. Folders the vault keeps immutable are
+    /// not indexed. The bundle root's index keeps the frontmatter it has, and
+    /// a new one declares the OKF version. Every index that changes is
+    /// written in one plan, so on a Git-backed vault a refresh is one commit.
+    pub async fn refresh_indexes(&self, request: &IndexRequest<'_>) -> Result<IndexReport> {
+        let IndexRequest {
+            directory,
+            recursive,
+            dry_run,
+            replace_hand_written,
+            commit_message,
+        } = *request;
         // Cache-first: parsed notes (validated against disk mtime) instead of a
         // fresh scan + re-parse of every file.
         let validated = self.manager.notes_validated().await;
         let root = self.manager.vault_path().clone();
         let base = match directory {
-            Some(d) => root.join(d),
+            Some(d) => {
+                let base = self.manager.resolve_path(Path::new(d))?;
+                if !base.is_dir() {
+                    return Err(turbovault_core::Error::not_found(format!(
+                        "folder {d}: there is no such folder in the vault"
+                    )));
+                }
+                base
+            }
             None => root.clone(),
         };
+        // A folder the vault keeps immutable holds sources, not pages, and an
+        // index written there could never be refreshed.
+        let policy = self.manager.policy().unwrap_or_default();
+        let immutable = |path: &Path| policy.immutable_root(&self.rel(path)).is_some();
 
         // Prefetch (title, description) per concept so index rendering needs no
         // further I/O.
@@ -264,11 +405,21 @@ impl OkfTools {
         let mut dir_concepts: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         let mut dir_subdirs: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
 
+        // The folders that already have an index, which a parent's index
+        // can link to.
+        let mut indexed: HashSet<PathBuf> = HashSet::new();
+
         for vf in &validated {
             let path = &vf.path;
             let Some(parent) = path.parent() else {
                 continue;
             };
+            if immutable(path) {
+                continue;
+            }
+            if okf::reserved_file(path) == Some(ReservedFile::Index) {
+                indexed.insert(parent.to_path_buf());
+            }
             if okf::reserved_file(path).is_none() {
                 dir_concepts
                     .entry(parent.to_path_buf())
@@ -315,8 +466,19 @@ impl OkfTools {
             target_dirs.insert(base.clone());
         }
 
+        // Every folder this run writes an index for can be linked to as well.
+        for dir in &target_dirs {
+            let has_entries = dir_concepts.get(dir).is_some_and(|notes| !notes.is_empty())
+                || dir_subdirs.get(dir).is_some_and(|dirs| !dirs.is_empty());
+            if has_entries {
+                indexed.insert(dir.clone());
+            }
+        }
+
         let mut indexes = Vec::new();
         let mut total_entries = 0usize;
+        let mut plan: Option<ChangePlan> = None;
+        let mut written_at: Vec<usize> = Vec::new();
 
         for dir in &target_dirs {
             let concepts = dir_concepts.get(dir).cloned().unwrap_or_default();
@@ -324,24 +486,41 @@ impl OkfTools {
             if concepts.is_empty() && subdirs.is_empty() {
                 continue;
             }
-
-            let content = Self::render_index(dir, &concepts, &subdirs, &meta);
             let entries = concepts.len() + subdirs.len();
             total_entries += entries;
 
             let index_abs = dir.join("index.md");
             let index_rel = self.rel(&index_abs);
+            // Only a missing index counts as absent. One that can't be
+            // read is somebody's file, not a gap to fill.
+            let existing = match self.manager.read_file(&index_abs).await {
+                Ok(existing) => Some(existing),
+                Err(turbovault_core::Error::FileNotFound { .. }) => None,
+                Err(e) => return Err(e),
+            };
 
-            let mut written = false;
-            if !dry_run {
-                // Only a missing index counts as absent. One that can't be
-                // read is somebody's file, not a gap to fill.
-                let existing = match self.manager.read_file(&index_abs).await {
-                    Ok(existing) => Some(existing),
-                    Err(turbovault_core::Error::FileNotFound { .. }) => None,
-                    Err(e) => return Err(e),
-                };
-                if existing.as_deref() != Some(content.as_str()) {
+            // The bundle root's index may carry frontmatter (the OKF version,
+            // a title, a license), which a refresh must keep. A new one
+            // declares the version.
+            let existing_block = existing
+                .as_deref()
+                .and_then(|text| Some((text, turbovault_parser::frontmatter_block(text)?)));
+            let (frontmatter, existing_body) = match (&existing, existing_block) {
+                (_, Some((text, block))) => (&text[..block.body_start], &text[block.body_start..]),
+                (Some(text), None) => ("", text.as_str()),
+                (None, None) if *dir == root => (NEW_ROOT_FRONTMATTER, ""),
+                (None, None) => ("", ""),
+            };
+            let body = Self::render_index(dir, &concepts, &subdirs, &meta, &indexed);
+            let content = format!("{frontmatter}{body}");
+
+            let status = match &existing {
+                Some(existing) if *existing == content => IndexStatus::Unchanged,
+                Some(_) if !replace_hand_written && !looks_generated(existing_body) => {
+                    IndexStatus::HandWritten
+                }
+                _ if dry_run => IndexStatus::WouldWrite,
+                _ => {
                     // Held to what was just read, so an edit made since is
                     // refused rather than overwritten.
                     let precondition = match &existing {
@@ -350,29 +529,38 @@ impl OkfTools {
                         }
                         None => Precondition::ExpectAbsent,
                     };
-                    let auto_message = format!("generate_index {index_rel}");
-                    self.manager
-                        .write_file(
-                            &index_abs,
-                            &content,
-                            precondition,
-                            commit_message.unwrap_or(&auto_message),
-                        )
-                        .await?;
-                    written = true;
+                    let so_far = plan.take().unwrap_or_else(|| ChangePlan::new(""));
+                    plan = Some(
+                        so_far
+                            .upsert(index_rel.clone(), content.into_bytes())
+                            .with_precondition(index_rel.clone(), precondition),
+                    );
+                    written_at.push(indexes.len());
+                    IndexStatus::Written
                 }
-            }
-
-            indexes.push(GeneratedIndex {
+            };
+            indexes.push(IndexOutcome {
                 path: index_rel,
                 entries,
-                written,
+                status,
+                written: status == IndexStatus::Written,
             });
+        }
+
+        if let Some(mut plan) = plan {
+            plan.message = match commit_message {
+                Some(message) => message.to_string(),
+                None if written_at.len() == 1 => {
+                    format!("generate_index {}", indexes[written_at[0]].path)
+                }
+                None => format!("generate_index: {} indexes", written_at.len()),
+            };
+            self.manager.apply_changes(&plan).await?.into_result()?;
         }
 
         indexes.sort_by(|a, b| a.path.cmp(&b.path));
 
-        Ok(GenerateIndexReport {
+        Ok(IndexReport {
             indexes,
             total_entries,
             dry_run,
@@ -386,6 +574,7 @@ impl OkfTools {
         concepts: &[PathBuf],
         subdirs: &BTreeSet<PathBuf>,
         meta: &HashMap<PathBuf, ConceptMeta>,
+        indexed: &HashSet<PathBuf>,
     ) -> String {
         // Heading is the directory's own name (the bundle's folder name at root).
         let heading = dir.file_name().and_then(|n| n.to_str()).unwrap_or("Index");
@@ -415,12 +604,16 @@ impl OkfTools {
             };
             concept_entries.push((title, file_name, description));
         }
-        concept_entries.sort_by_key(|e| e.0.to_lowercase());
+        // By title, then by file name, so two notes with one title keep
+        // their order from run to run.
+        concept_entries.sort_by(|a, b| (a.0.to_lowercase(), &a.1).cmp(&(b.0.to_lowercase(), &b.1)));
 
         if !concept_entries.is_empty() {
             out.push_str("\n## Notes\n\n");
             for (title, link, description) in &concept_entries {
                 let title = escape_link_text(title);
+                // A name with a space in it is only a link when escaped.
+                let link = markdown_link_path(link);
                 match description {
                     Some(d) => {
                         out.push_str(&format!("* [{}]({}) - {}\n", title, link, one_line(d)))
@@ -432,22 +625,31 @@ impl OkfTools {
 
         // Subdirectory entries.
         if !subdirs.is_empty() {
+            // A link to a folder goes nowhere in Obsidian, so a subfolder
+            // that has an index is linked by it.
             let mut sub_entries: Vec<(String, String)> = subdirs
                 .iter()
                 .filter_map(|s| {
-                    s.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| (n.to_string(), format!("{}/", n)))
+                    let name = s.file_name().and_then(|n| n.to_str())?;
+                    let target = if indexed.contains(s) {
+                        format!("{name}/index.md")
+                    } else {
+                        format!("{name}/")
+                    };
+                    Some((name.to_string(), markdown_link_path(&target)))
                 })
                 .collect();
             sub_entries.sort_by_key(|e| e.0.to_lowercase());
 
             out.push_str("\n## Subdirectories\n\n");
             for (name, link) in &sub_entries {
-                out.push_str(&format!("* [{}]({})\n", name, link));
+                out.push_str(&format!("* [{}]({})\n", escape_link_text(name), link));
             }
         }
 
+        out.push('\n');
+        out.push_str(GENERATED_MARKER);
+        out.push('\n');
         out
     }
 

@@ -218,7 +218,8 @@ pub use grounding::{GroundingAnalysis, GroundingTools, UngroundedNote, Ungrounde
 pub use lint::{LintCheck, LintIssue, LintTools};
 pub use metadata_tools::MetadataTools;
 pub use okf_tools::{
-    GenerateIndexReport, GeneratedIndex, OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
+    GenerateIndexReport, GeneratedIndex, IndexOutcome, IndexReport, IndexRequest, IndexStatus,
+    OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
 };
 pub use output_formatter::OutputFormat;
 pub use quality_tools::{

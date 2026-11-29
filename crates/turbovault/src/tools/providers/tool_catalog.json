@@ -7264,13 +7264,13 @@
       "readOnlyHint": false,
       "title": "Generate OKF Index"
     },
-    "description": "Write or refresh OKF index.md files: each indexed folder gets an index.md listing its notes (with their frontmatter descriptions) and subfolders, so a reader can navigate one level at a time. Replaces an existing index.md; an index that would not change is left alone.",
+    "description": "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "commit_message": {
-          "description": "Commit message for every index written, on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise each index gets a derived message.",
+          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the indexes written.",
           "type": [
             "string",
             "null"
@@ -7284,7 +7284,7 @@
           ]
         },
         "dry_run": {
-          "description": "Report the indexes that would be written without writing them. Default false.",
+          "description": "Report what would become of each index (`would_write`, `unchanged` or `hand_written`) without writing any. Default false.",
           "type": [
             "boolean",
             "null"
@@ -7292,6 +7292,13 @@
         },
         "recursive": {
           "description": "Also index every folder below it. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "replace": {
+          "description": "Also replace an index.md that someone wrote by hand. Default false: such an index is left as it is.",
           "type": [
             "boolean",
             "null"
@@ -7307,14 +7314,37 @@
     "name": "generate_index",
     "outputSchema": {
       "$defs": {
-        "GenerateIndexReport": {
+        "IndexOutcome": {
+          "properties": {
+            "entries": {
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/IndexStatus"
+            },
+            "written": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "entries",
+            "status",
+            "written"
+          ],
+          "type": "object"
+        },
+        "IndexReport": {
           "properties": {
             "dry_run": {
               "type": "boolean"
             },
             "indexes": {
               "items": {
-                "$ref": "#/$defs/GeneratedIndex"
+                "$ref": "#/$defs/IndexOutcome"
               },
               "type": "array"
             },
@@ -7329,24 +7359,25 @@
           ],
           "type": "object"
         },
-        "GeneratedIndex": {
-          "properties": {
-            "entries": {
-              "type": "integer"
-            },
-            "path": {
+        "IndexStatus": {
+          "oneOf": [
+            {
+              "const": "written",
               "type": "string"
             },
-            "written": {
-              "type": "boolean"
+            {
+              "const": "unchanged",
+              "type": "string"
+            },
+            {
+              "const": "would_write",
+              "type": "string"
+            },
+            {
+              "const": "hand_written",
+              "type": "string"
             }
-          },
-          "required": [
-            "path",
-            "entries",
-            "written"
-          ],
-          "type": "object"
+          ]
         }
       },
       "properties": {
@@ -7357,7 +7388,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/GenerateIndexReport"
+          "$ref": "#/$defs/IndexReport"
         },
         "meta": {
           "additionalProperties": true,

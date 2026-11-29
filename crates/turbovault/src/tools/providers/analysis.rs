@@ -5,9 +5,9 @@ use std::ops::Deref;
 use turbovault_core::Precondition;
 use turbovault_tools::okf_tools::LogEntryResult;
 use turbovault_tools::{
-    CompareResult, DiffResult, DuplicateGroup, GenerateIndexReport, GroundingAnalysis,
-    OkfValidateReport, QualityScore, SimilarityResult, StaleNoteRecord, UngroundedReport,
-    VaultQualityReport, VisualizationResult,
+    CompareResult, DiffResult, DuplicateGroup, GroundingAnalysis, IndexReport, OkfValidateReport,
+    QualityScore, SimilarityResult, StaleNoteRecord, UngroundedReport, VaultQualityReport,
+    VisualizationResult,
 };
 
 use super::super::*;
@@ -452,14 +452,14 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "Write or refresh OKF index.md files: each indexed folder gets an index.md listing its notes (with their frontmatter descriptions) and subfolders, so a reader can navigate one level at a time. Replaces an existing index.md; an index that would not change is left alone.",
+        description = "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
         title = "Generate OKF Index",
         tags = ["write", "okf"],
         read_only = false,
         destructive = true,
         idempotent = true,
         open_world = false,
-        output_schema = StandardResponse<GenerateIndexReport>,
+        output_schema = StandardResponse<IndexReport>,
     )]
     async fn generate_index(
         &self,
@@ -469,45 +469,44 @@ impl AnalysisProvider {
         directory: Option<String>,
         #[description("Also index every folder below it. Default false.")] recursive: Option<bool>,
         #[description(
-            "Report the indexes that would be written without writing them. Default false."
+            "Report what would become of each index (`would_write`, `unchanged` or `hand_written`) without writing any. Default false."
         )]
         dry_run: Option<bool>,
         #[description(
-            "Commit message for every index written, on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise each index gets a derived message."
+            "Also replace an index.md that someone wrote by hand. Default false: such an index is left as it is."
+        )]
+        replace: Option<bool>,
+        #[description(
+            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the indexes written."
         )]
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let dry_run = dry_run.unwrap_or(false);
         let (vault_name, manager) = self.get_vault_pair().await?;
-        // turbovault-qae.5.2: `generate_index` can write several index.md
-        // files in one call (recursive), each with its own auto-derived
-        // subject — so unlike a single-write tool this doesn't compute one
-        // fallback subject via `resolve_commit_message` (that would flatten
-        // every file's message to the same string). It still reuses
-        // `require_commit_message` for the trim/filter/gate itself. A dry
-        // run writes nothing (the tool layer below never reads
-        // `commit_message` when `dry_run`), so the gate does not apply.
+        // A dry run writes nothing, so the commit-message rule doesn't
+        // apply to it.
         let commit_message = if dry_run {
             commit_message
         } else {
             self.require_commit_message(commit_message).await?
         };
         let tools = OkfTools::new(manager);
+        let mut request = turbovault_tools::IndexRequest::default();
+        request.directory = directory.as_deref();
+        request.recursive = recursive.unwrap_or(false);
+        request.dry_run = dry_run;
+        request.replace_hand_written = replace.unwrap_or(false);
+        request.commit_message = commit_message.as_deref();
         let result = tools
-            .generate_index(
-                directory.as_deref(),
-                recursive.unwrap_or(false),
-                dry_run,
-                commit_message.as_deref(),
-            )
+            .refresh_indexes(&request)
             .await
             .map_err(to_mcp_error)?;
 
         let written = result
             .indexes
             .iter()
-            .filter(|index| index.written)
+            .filter(|index| index.status == turbovault_tools::IndexStatus::Written)
             .map(|index| VaultChange::Modified {
                 path: index.path.clone(),
             })
