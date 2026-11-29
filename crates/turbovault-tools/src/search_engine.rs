@@ -149,7 +149,7 @@ pub struct SearchEngine {
 /// Bumped whenever what goes into a document changes (fields, title rules,
 /// plain-text conversion), so a persisted index from an older layout is
 /// rebuilt rather than trusted.
-const SEARCH_INDEX_VERSION: u32 = 1;
+const SEARCH_INDEX_VERSION: u32 = 2;
 
 /// The file in a persisted index directory saying what it indexes.
 const INDEX_MARKER: &str = "turbovault-index.json";
