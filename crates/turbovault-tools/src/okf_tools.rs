@@ -3,11 +3,11 @@
 //! Two capabilities that make TurboVault a first-class OKF *consumer* and
 //! *maintainer*:
 //!
-//! - [`OkfTools::validate`] — checks a vault (or subtree) for OKF v0.1
-//!   conformance (spec §9) and surfaces each concept's OKF metadata (`type`,
-//!   `title`, `description`, `resource`, `timestamp`, citation count). Designed
-//!   to double as a CI gate: the report is non-conformant if any concept lacks
-//!   a parseable frontmatter `type`.
+//! - [`OkfTools::validate`] — checks a vault (or subtree) against OKF 0.3
+//!   (spec §11.1) and surfaces each concept's OKF metadata (`type`, `title`,
+//!   `description`, `resource`, when it last changed, how many sources it
+//!   cites). Designed to double as a CI gate: a document is non-conformant
+//!   when its frontmatter block doesn't parse as a mapping.
 //! - [`OkfTools::generate_index`] — synthesizes/refreshes `index.md` files for
 //!   progressive disclosure (spec §6), enumerating each directory's concepts
 //!   and subdirectories using their frontmatter `description`.
@@ -235,15 +235,29 @@ impl OkfTools {
         okf::detect_bundle(self.manager.vault_path().as_path(), &files)
     }
 
-    /// Validate the vault (or a subtree) for OKF v0.1 conformance.
+    /// Validate the vault (or a subtree) as an OKF 0.3 bundle (§11.1).
     ///
-    /// `subtree`, when given, is a vault-relative directory; only documents
-    /// under it are examined.
+    /// A document is non-conformant when it has a frontmatter block that
+    /// doesn't parse as a mapping. One with no `type` is not a concept,
+    /// which is allowed; its `issues` say so. `subtree`, when given, is a
+    /// vault-relative directory; only documents under it are examined, and
+    /// one that isn't there is an error.
     pub async fn validate(&self, subtree: Option<&str>) -> Result<OkfValidateReport> {
         // Cache-first: parsed notes validated against disk mtime, no re-scan.
         let files = self.manager.notes_validated().await;
         let root = self.manager.vault_path();
-        let filter_prefix = subtree.map(|s| root.join(s));
+        let filter_prefix = match subtree {
+            Some(folder) => {
+                let prefix = self.manager.resolve_path(Path::new(folder))?;
+                if !prefix.is_dir() {
+                    return Err(turbovault_core::Error::not_found(format!(
+                        "folder {folder}: there is no such folder in the vault"
+                    )));
+                }
+                Some(prefix)
+            }
+            None => None,
+        };
 
         let mut infos: Vec<OkfConceptInfo> = Vec::new();
         let mut type_distribution: BTreeMap<String, usize> = BTreeMap::new();
@@ -257,7 +271,18 @@ impl OkfTools {
             }
 
             let fm = vault_file.frontmatter.as_ref();
-            let conformance = okf::check_concept(fm, path);
+            let mut conformance = okf::check_concept(fm, path);
+            // The one thing that makes a document non-conformant: a
+            // frontmatter block that is there and can't be read.
+            if let Some(reason) =
+                crate::validation_tools::unreadable_frontmatter_reason(&self.manager, vault_file)
+                    .await
+            {
+                conformance.conformant = false;
+                conformance.issues = vec![format!(
+                    "its frontmatter doesn't parse as a mapping: {reason}"
+                )];
+            }
 
             let type_ = fm.and_then(|f| f.okf_type());
             if let (Some(t), None) = (&type_, conformance.reserved) {
@@ -274,7 +299,12 @@ impl OkfTools {
                 description: fm.and_then(|f| f.okf_description()),
                 resource: fm.and_then(|f| f.okf_resource()),
                 timestamp: fm.and_then(|f| f.okf_timestamp()),
-                citation_count: parse_citations(&vault_file.content).len(),
+                // What the concept says it draws on: `sources`, or the
+                // `# Citations` list OKF 0.1 used for it.
+                citation_count: match fm.map(|f| f.okf_sources().len()) {
+                    Some(sources) if sources > 0 => sources,
+                    _ => parse_citations(&vault_file.content).len(),
+                },
                 issues: conformance.issues,
             });
         }
@@ -295,7 +325,10 @@ impl OkfTools {
             total,
             conformant,
             non_conformant: total - conformant,
-            concepts: total - reserved_files,
+            concepts: infos
+                .iter()
+                .filter(|info| info.reserved.is_none() && info.type_.is_some())
+                .count(),
             reserved_files,
             type_distribution,
             non_conformant_paths,
@@ -848,12 +881,32 @@ mod tests {
 
         let manager = make_manager(temp.path());
         manager.initialize().await.unwrap();
-        let tools = OkfTools::new(manager);
+        let tools = OkfTools::new(manager.clone());
+
+        // A block that is there and can't be read is the one thing OKF 0.3
+        // calls non-conformant. A note with no `type` is not a concept.
+        std::fs::write(
+            temp.path().join("broken.md"),
+            "---\ntype: [unclosed\n---\n# Body\n",
+        )
+        .unwrap();
+        manager.reconcile_now().await;
 
         let report = tools.validate(None).await.unwrap();
-        assert_eq!(report.total, 3);
+        assert_eq!(report.total, 4);
+        assert_eq!(report.concepts, 1);
         assert_eq!(report.non_conformant, 1);
-        assert_eq!(report.non_conformant_paths, vec!["loose.md".to_string()]);
+        assert_eq!(report.non_conformant_paths, vec!["broken.md".to_string()]);
+        let loose = report
+            .files
+            .iter()
+            .find(|file| file.path == "loose.md")
+            .unwrap();
+        assert!(loose.conformant);
+        assert_eq!(
+            loose.issues,
+            ["not a concept: its frontmatter has no `type`"]
+        );
         assert_eq!(report.reserved_files, 1); // index.md
         assert_eq!(
             report.type_distribution.get("BigQuery Table").copied(),

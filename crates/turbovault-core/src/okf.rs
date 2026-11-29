@@ -522,56 +522,57 @@ pub struct Citation {
     pub url: String,
 }
 
-/// Per-document OKF conformance result (spec §9).
+/// What a document is to an OKF bundle (spec §3.2, §11.1).
 ///
-/// A document is conformant when it has parseable frontmatter carrying a
-/// non-empty `type`. Reserved files (`index.md`/`log.md`) are exempt from the
-/// `type` requirement — they are structural, not concepts.
+/// A `.md` file with a non-empty `type` in its frontmatter is a concept.
+/// One without is not a concept, and that is allowed: a bundle can hold a
+/// README or a conventions note. `index.md` and `log.md` are reserved and
+/// never concepts. Since OKF 0.3 only one thing makes a document
+/// non-conformant, a frontmatter block that doesn't parse as a mapping,
+/// and the parser reports such a note as having no frontmatter at all. So
+/// [`check_concept`] can't see it: a caller that has the note's text
+/// decides that part (`okf_validate` does).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConceptConformance {
-    /// Whether the document is conformant.
+    /// Whether the document is conformant. Always true from
+    /// [`check_concept`]; see above.
     pub conformant: bool,
     /// Whether a frontmatter block was present and parseable.
     pub has_frontmatter: bool,
-    /// Whether a non-empty `type` field was present.
+    /// Whether a non-empty `type` field was present: the document is a
+    /// concept.
     pub has_type: bool,
     /// The reserved-file kind, if this path is a reserved file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved: Option<ReservedFile>,
-    /// Human-readable issues explaining any non-conformance.
+    /// Notes for a reader, such as why the document isn't a concept. The
+    /// spec asks validators to say so, though it doesn't affect conformance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<String>,
 }
 
-/// Check a single document for OKF v0.1 conformance (§9).
+/// Classify a single document for an OKF 0.3 bundle (§3.2).
 ///
 /// `frontmatter` is the already-parsed frontmatter (or `None` if absent /
-/// unparseable). `path` determines reserved-file exemption.
+/// unparseable). `path` decides whether the file is reserved. OKF 0.1
+/// required a `type` on every document; 0.3 calls a document without one
+/// "not a concept" and leaves the bundle conformant.
 pub fn check_concept(frontmatter: Option<&Frontmatter>, path: &Path) -> ConceptConformance {
     let reserved = reserved_file(path);
     let has_frontmatter = frontmatter.is_some();
     let has_type = frontmatter.is_some_and(Frontmatter::is_okf_concept);
     let mut issues = Vec::new();
 
-    // Reserved files are structural; they are conformant without a `type`.
-    if reserved.is_some() {
-        return ConceptConformance {
-            conformant: true,
-            has_frontmatter,
-            has_type,
-            reserved,
-            issues,
-        };
-    }
-
-    if !has_frontmatter {
-        issues.push("missing parseable YAML frontmatter block".to_string());
-    } else if !has_type {
-        issues.push("frontmatter is missing a non-empty `type` field".to_string());
+    if reserved.is_none() && !has_type {
+        issues.push(if has_frontmatter {
+            "not a concept: its frontmatter has no `type`".to_string()
+        } else {
+            "not a concept: it has no frontmatter".to_string()
+        });
     }
 
     ConceptConformance {
-        conformant: issues.is_empty(),
+        conformant: true,
         has_frontmatter,
         has_type,
         reserved,
@@ -1029,22 +1030,26 @@ mod tests {
     }
 
     #[test]
-    fn conformance_requires_type_for_concepts() {
+    fn a_document_without_a_type_is_not_a_concept_and_still_conformant() {
         let ok = check_concept(
             Some(&fm(&[("type", serde_json::json!("Playbook"))])),
             Path::new("/v/playbooks/x.md"),
         );
-        assert!(ok.conformant);
+        assert!(ok.conformant && ok.has_type && ok.issues.is_empty());
 
         let no_type = check_concept(Some(&fm(&[])), Path::new("/v/x.md"));
-        assert!(!no_type.conformant);
+        assert!(no_type.conformant);
         assert!(no_type.has_frontmatter);
         assert!(!no_type.has_type);
-        assert_eq!(no_type.issues.len(), 1);
+        assert_eq!(
+            no_type.issues,
+            ["not a concept: its frontmatter has no `type`"]
+        );
 
-        let no_fm = check_concept(None, Path::new("/v/x.md"));
-        assert!(!no_fm.conformant);
+        let no_fm = check_concept(None, Path::new("/v/AGENTS.md"));
+        assert!(no_fm.conformant);
         assert!(!no_fm.has_frontmatter);
+        assert_eq!(no_fm.issues, ["not a concept: it has no frontmatter"]);
     }
 
     #[test]

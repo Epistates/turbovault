@@ -5,9 +5,8 @@ use std::ops::Deref;
 use turbovault_core::Precondition;
 use turbovault_tools::okf_tools::LogEntryResult;
 use turbovault_tools::{
-    CompareResult, DiffResult, DuplicateGroup, GroundingAnalysis, IndexReport, OkfValidateReport,
-    QualityScore, SimilarityResult, StaleNoteRecord, UngroundedReport, VaultQualityReport,
-    VisualizationResult,
+    CompareResult, DiffResult, DuplicateGroup, GroundingAnalysis, IndexReport, QualityScore,
+    SimilarityResult, StaleNoteRecord, UngroundedReport, VaultQualityReport, VisualizationResult,
 };
 
 use super::super::*;
@@ -142,6 +141,30 @@ struct ValidationIssue {
     /// that link to a missing page. At most 20; the message has the count.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     related: Vec<String>,
+}
+
+/// What `okf_validate` returns: the bundle's counts, and one page of its
+/// documents.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct OkfValidatePayload {
+    /// The OKF version the vault was checked against.
+    okf_version: &'static str,
+    /// Markdown documents examined.
+    total: usize,
+    conformant: usize,
+    /// Documents whose frontmatter block doesn't parse as a mapping. A gate
+    /// fails when this is above zero.
+    non_conformant: usize,
+    /// Documents with a `type`.
+    concepts: usize,
+    /// `index.md` and `log.md` files.
+    reserved_files: usize,
+    /// How many concepts carry each `type`.
+    type_distribution: std::collections::BTreeMap<String, usize>,
+    /// Vault-relative paths of the non-conformant documents, at most 500.
+    non_conformant_paths: Vec<String>,
+    /// One page of per-document detail, by path.
+    files: Vec<turbovault_tools::OkfConceptInfo>,
 }
 
 /// The checks `validate_vault` runs, in the order their issues are listed
@@ -417,14 +440,14 @@ impl AnalysisProvider {
     // ==================== Open Knowledge Format (OKF) ====================
 
     #[tool(
-        description = "Validate the vault as an Open Knowledge Format (OKF) bundle: checks every note for OKF v0.1 conformance (parseable frontmatter with a non-empty `type`) and surfaces each concept's OKF metadata (type, title, description, resource, timestamp, citation count) plus the bundle's type vocabulary. Reports non-conformant files for use as a CI gate",
+        description = "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and one page of per-document detail: type, title, description, resource, when it last changed and how many sources it cites. Use it as a gate in CI, or to see what a knowledge base holds; validate_vault is the tool for what needs fixing.",
         title = "Validate OKF Bundle",
         tags = ["read", "okf", "frontmatter"],
         read_only = true,
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = StandardResponse<OkfValidateReport>,
+        output_schema = Paged<OkfValidatePayload>,
     )]
     async fn okf_validate(
         &self,
@@ -432,6 +455,12 @@ impl AnalysisProvider {
             "Vault-relative folder to check, such as `concepts/`. Omit to check the whole vault."
         )]
         subtree: Option<String>,
+        #[description("Most documents to detail in `files`. Default 50, maximum 500.")]
+        limit: Option<usize>,
+        #[description(
+            "How many documents to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
+        )]
+        offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
@@ -442,13 +471,29 @@ impl AnalysisProvider {
             .map_err(to_mcp_error)?;
 
         let total = result.total;
-        let conformant = result.non_conformant == 0;
-        StandardResponse::new(&vault_name, "okf_validate", &result)
-            .with_count(total)
-            .with_success(conformant)
-            .with_duration(start.elapsed().as_millis() as u64)
-            .with_next_steps(&["generate_index", "read_note"])
-            .to_json()
+        let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
+        let (files, page) = request.slice(result.files);
+        let mut non_conformant_paths = result.non_conformant_paths;
+        non_conformant_paths.truncate(MAX_REPORT_ITEMS);
+        StandardResponse::new(
+            &vault_name,
+            "okf_validate",
+            OkfValidatePayload {
+                okf_version: turbovault_core::okf::OKF_VERSION,
+                total,
+                conformant: result.conformant,
+                non_conformant: result.non_conformant,
+                concepts: result.concepts,
+                reserved_files: result.reserved_files,
+                type_distribution: result.type_distribution,
+                non_conformant_paths,
+                files,
+            },
+        )
+        .with_page(page)
+        .with_duration(start.elapsed().as_millis() as u64)
+        .with_next_steps(&["validate_vault", "read_note"])
+        .to_json()
     }
 
     #[tool(

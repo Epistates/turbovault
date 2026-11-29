@@ -119,7 +119,7 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `note_quality` *(advanced)*: Quality score for one note, or the vault-wide report; tags count from the frontmatter and the body, and Chinese and Japanese text counts a word per character
 - `find_stale_notes` *(advanced)*: Notes not modified within a threshold of days, each with its last modified time and age
 - `analyze_grounding` *(advanced)*: A note's claims and citations for an external judge, or the vault's uncited notes
-- `okf_validate` *(advanced)*: Validate the vault as an [OKF](https://github.com/GoogleCloudPlatform/knowledge-catalog) v0.1 bundle; usable as a CI gate
+- `okf_validate` *(advanced)*: Check the vault against the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) 0.3 and list its concepts; usable as a CI gate
 - `generate_index` *(advanced)*: Generate or refresh `index.md` files for progressive disclosure (idempotent)
 - `append_log_entry` *(advanced)*: Append a dated entry to a folder's `log.md` (OKF section 7)
 - `visualize` *(advanced)*: Render the graph as a self-contained HTML file

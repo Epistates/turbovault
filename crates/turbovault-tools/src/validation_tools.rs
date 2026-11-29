@@ -149,36 +149,7 @@ impl ValidationTools {
         &self,
         vault_file: &turbovault_core::VaultFile,
     ) -> Option<ValidationIssue> {
-        use turbovault_parser::FrontmatterFormat;
-
-        // The note's content is its body. Unless more than a byte order mark
-        // came before it, the note opens with no block, and there is nothing
-        // to read from disk for.
-        let before_body =
-            (vault_file.metadata.size as usize).saturating_sub(vault_file.content.len());
-        if vault_file.frontmatter.is_some() || before_body <= 3 {
-            return None;
-        }
-        let relative = self.manager.relative_path(&vault_file.path);
-        let text = self
-            .manager
-            .read_file(std::path::Path::new(&relative))
-            .await
-            .ok()?;
-        let block = turbovault_parser::frontmatter_block(&text)?;
-        let written = &text[block.content.clone()];
-        if written.trim().is_empty() {
-            return None;
-        }
-        let reason = match block.format {
-            FrontmatterFormat::Toml => turbovault_parser::parse_frontmatter_toml(written).err(),
-            _ => match turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(written) {
-                Ok(serde_json::Value::Object(_)) => None,
-                Ok(_) => Some("it is not a list of `key: value` properties".to_string()),
-                Err(reason) => Some(reason),
-            },
-        }?;
-
+        let reason = unreadable_frontmatter_reason(&self.manager, vault_file).await?;
         let mut issue = ValidationIssue::new(
             Severity::Error,
             "frontmatter",
@@ -277,5 +248,41 @@ impl ValidationTools {
             Severity::Critical => "critical".to_string(),
             other => format!("{other:?}").to_lowercase(),
         }
+    }
+}
+
+/// Why a note's front matter block can't be read as properties, when the
+/// note has a block and it can't. `None` for a note with readable
+/// frontmatter, an empty block or none.
+pub(crate) async fn unreadable_frontmatter_reason(
+    manager: &VaultManager,
+    vault_file: &turbovault_core::VaultFile,
+) -> Option<String> {
+    use turbovault_parser::FrontmatterFormat;
+
+    // The note's content is its body. Unless more than a byte order mark
+    // came before it, the note opens with no block, and there is nothing
+    // to read from disk for.
+    let before_body = (vault_file.metadata.size as usize).saturating_sub(vault_file.content.len());
+    if vault_file.frontmatter.is_some() || before_body <= 3 {
+        return None;
+    }
+    let relative = manager.relative_path(&vault_file.path);
+    let text = manager
+        .read_file(std::path::Path::new(&relative))
+        .await
+        .ok()?;
+    let block = turbovault_parser::frontmatter_block(&text)?;
+    let written = &text[block.content.clone()];
+    if written.trim().is_empty() {
+        return None;
+    }
+    match block.format {
+        FrontmatterFormat::Toml => turbovault_parser::parse_frontmatter_toml(written).err(),
+        _ => match turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(written) {
+            Ok(serde_json::Value::Object(_)) => None,
+            Ok(_) => Some("it is not a list of `key: value` properties".to_string()),
+            Err(reason) => Some(reason),
+        },
     }
 }

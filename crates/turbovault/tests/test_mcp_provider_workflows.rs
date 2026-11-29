@@ -1511,17 +1511,39 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
         1
     );
 
+    // OKF 0.3: a note with no `type` is not a concept, and the bundle is
+    // still conformant. The call succeeds either way; the counts say what
+    // was found.
     let validation = call(&server, "okf_validate", json!({})).await;
-    assert_eq!(validation["success"], false);
-    assert_eq!(validation["count"], 3);
+    assert_eq!(validation["success"], true);
+    assert_eq!(validation["data"]["okf_version"], "0.3");
     assert_eq!(validation["data"]["total"], 3);
-    assert_eq!(validation["data"]["conformant"], 2);
-    assert_eq!(validation["data"]["non_conformant"], 1);
+    assert_eq!(validation["data"]["concepts"], 2);
+    assert_eq!(validation["data"]["conformant"], 3);
+    assert_eq!(validation["data"]["non_conformant"], 0);
     assert_eq!(validation["data"]["type_distribution"]["table"], 2);
-    assert_eq!(
-        validation["data"]["non_conformant_paths"],
-        json!(["plain.md"])
+    assert_eq!(validation["meta"]["pagination"]["total"], 3);
+    let plain = validation["data"]["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .find(|file| file["path"] == "plain.md")
+        .expect("plain.md is listed");
+    assert_eq!(plain["conformant"], true);
+    assert!(
+        plain["issues"][0]
+            .as_str()
+            .expect("issue")
+            .contains("not a concept")
     );
+
+    let paged = call(&server, "okf_validate", json!({"limit": 1, "offset": 1})).await;
+    assert_eq!(paged["data"]["files"].as_array().expect("files").len(), 1);
+    assert_eq!(paged["data"]["total"], 3);
+    assert_eq!(paged["meta"]["pagination"]["next_offset"], 2);
+
+    let missing = call_error(&server, "okf_validate", json!({"subtree": "nope"})).await;
+    assert!(missing.contains("nope"), "{missing}");
 
     let subtree = call(&server, "okf_validate", json!({"subtree": "tables"})).await;
     assert_eq!(subtree["success"], true);

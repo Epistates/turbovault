@@ -7049,11 +7049,29 @@
       "readOnlyHint": true,
       "title": "Validate OKF Bundle"
     },
-    "description": "Validate the vault as an Open Knowledge Format (OKF) bundle: checks every note for OKF v0.1 conformance (parseable frontmatter with a non-empty `type`) and surfaces each concept's OKF metadata (type, title, description, resource, timestamp, citation count) plus the bundle's type vocabulary. Reports non-conformant files for use as a CI gate",
+    "description": "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and one page of per-document detail: type, title, description, resource, when it last changed and how many sources it cites. Use it as a gate in CI, or to see what a knowledge base holds; validate_vault is the tool for what needs fixing.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "limit": {
+          "description": "Most documents to detail in `files`. Default 50, maximum 500.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "How many documents to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "subtree": {
           "description": "Vault-relative folder to check, such as `concepts/`. Omit to check the whole vault.",
           "type": [
@@ -7140,7 +7158,7 @@
           ],
           "type": "object"
         },
-        "OkfValidateReport": {
+        "OkfValidatePayload": {
           "properties": {
             "concepts": {
               "type": "integer"
@@ -7163,6 +7181,9 @@
               },
               "type": "array"
             },
+            "okf_version": {
+              "type": "string"
+            },
             "reserved_files": {
               "type": "integer"
             },
@@ -7177,13 +7198,62 @@
             }
           },
           "required": [
+            "okf_version",
             "total",
             "conformant",
             "non_conformant",
             "concepts",
             "reserved_files",
             "type_distribution",
+            "non_conformant_paths",
             "files"
+          ],
+          "type": "object"
+        },
+        "Page": {
+          "properties": {
+            "limit": {
+              "type": "integer"
+            },
+            "next_offset": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offset": {
+              "type": "integer"
+            },
+            "returned": {
+              "type": "integer"
+            },
+            "total": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "offset",
+            "limit",
+            "returned",
+            "truncated"
+          ],
+          "type": "object"
+        },
+        "PagedMeta": {
+          "additionalProperties": true,
+          "properties": {
+            "pagination": {
+              "$ref": "#/$defs/Page"
+            }
+          },
+          "required": [
+            "pagination"
           ],
           "type": "object"
         },
@@ -7208,11 +7278,10 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/OkfValidateReport"
+          "$ref": "#/$defs/OkfValidatePayload"
         },
         "meta": {
-          "additionalProperties": true,
-          "type": "object"
+          "$ref": "#/$defs/PagedMeta"
         },
         "next_steps": {
           "items": {
@@ -7244,7 +7313,8 @@
         "operation",
         "success",
         "data",
-        "took_ms"
+        "took_ms",
+        "meta"
       ],
       "type": "object"
     },
