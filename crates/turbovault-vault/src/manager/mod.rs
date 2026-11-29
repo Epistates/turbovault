@@ -134,11 +134,13 @@ pub struct SkippedNote {
 
 mod freshness;
 mod paths;
+mod policy;
 mod scan;
 mod state;
 mod write;
 
 pub use paths::MoveTarget;
+pub use policy::{VAULT_POLICY_FILE, VaultPolicy};
 use scan::*;
 use state::*;
 
@@ -197,6 +199,10 @@ pub struct VaultManager {
     /// The protected directory names, folded the way `protected_component`
     /// compares them, once rather than on every path component.
     protected_names: Vec<String>,
+    /// The vault's own rules as last read from [`VAULT_POLICY_FILE`]. std
+    /// `Mutex`: the critical section is a `stat` and, when the file changed,
+    /// one small read.
+    policy: StdMutex<policy::PolicyState>,
 }
 
 impl VaultManager {
@@ -331,9 +337,12 @@ impl VaultManager {
         };
 
         let scan_spec = Arc::new(ScanSpec::new(&config, vault_path.clone()));
+        // The vault's own rules are its owner's to write, so the file that
+        // holds them is out of the tools' reach like `.turbovault/` is.
         let protected_names = PROTECTED_COMPONENTS
             .iter()
             .copied()
+            .chain([VAULT_POLICY_FILE])
             .chain(config.excluded_paths.iter().map(String::as_str))
             .map(str::to_lowercase)
             .collect();
@@ -342,6 +351,7 @@ impl VaultManager {
             real_root: OnceLock::new(),
             folds_names: OnceLock::new(),
             protected_names,
+            policy: StdMutex::new(policy::PolicyState::default()),
             config,
             link_graph: Arc::new(RwLock::new(LinkGraph::with_root(vault_path.clone()))),
             vault_path,
