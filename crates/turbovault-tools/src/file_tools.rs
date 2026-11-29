@@ -651,8 +651,8 @@ fn without_byte_order_mark(content: &str) -> &str {
 /// what a write treats as frontmatter is what a read reports as frontmatter.
 /// A leading byte order mark is in neither part. A note with no block, an
 /// empty one, or a TOML one (`+++`) has no YAML: it comes back as `None` and
-/// the whole text; use [`split_editable_frontmatter`] before rewriting, which
-/// refuses the TOML case instead of adding a second block above it.
+/// the whole text. The tools that rewrite frontmatter refuse the TOML case
+/// rather than add a second block above it.
 pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
     use turbovault_parser::FrontmatterFormat;
 
