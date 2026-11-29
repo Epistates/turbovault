@@ -34,10 +34,10 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 - `explain_vault`: Holistic overview of structure, health, hubs and next actions
 
 ## Search & Similarity (6)
-- `search`: BM25 search by keyword, narrowed by tags, frontmatter and folders, or `related_to` a note
-- `find_similar`: Notes about a topic or like a given note, by TF-IDF meaning rather than exact words
+- `search`: BM25 search by keyword, with the note named for the query first; narrowed by tags, folders and frontmatter, or `related_to` a note. Each result has the passage that matched, its line and its heading
+- `find_similar`: Notes that share the most distinctive words with a topic or a given note (TF-IDF over the words as written)
 - `query_metadata`: One frontmatter condition (`equals`, `contains`, `>`, `<`), with each match's frontmatter
-- `find_duplicates` *(advanced)*: Near-duplicate pairs across the vault
+- `find_duplicates` *(advanced)*: Every pair of notes at or above a similarity threshold, most alike first
 - `compare_notes` *(advanced)*: How alike two notes are and how strongly the graph links them
 - `suggest_links` *(advanced)*: Notes a note could link to, with reasons
 
@@ -82,6 +82,24 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 - `rollback_note` *(advanced)*: Undo a change by operation id (audited, itself undoable)
 - `export` *(advanced)*: A `health`, `broken_links`, `stats` or `analysis` report as JSON or CSV
 
+## How `search` works
+
+**What it reads.** A note's names (its `title` property, its file name and its aliases), its text, its tags and the value of every property. Words match in any letter case and whatever their English endings, so `plans` finds `plan`, below the notes that say `plans`. Each character of Chinese, Japanese and Korean text is a word of its own, so a word inside a sentence is found, and a word is indexed whatever its length (a full commit hash, say).
+
+**How it ranks.** By BM25. A match in a note's names counts five times a match in its text, so the note named for the query comes before the notes that mention it. When the query is several plain words, a note that has all of them scores twice over and one that has them side by side scores more again, so a phrase from a note finds that note first. Equal scores are in path order. `score` runs from 0.0 to 1.0 and only orders the results of one search.
+
+**Query syntax.** Plain words match any of them. `"exact phrase"`, `+required`, `-excluded`, and `title:word`, `content:word` or `tags:word` to look in one place.
+
+**Filters.** `tags` (all of them; a tag matches in any letter case, with or without `#`, in the properties or the text, and matches the tags nested under it), `paths` and `exclude_paths` (a folder, or one note's exact path) and `frontmatter_filters` (the property holds every word of the value; an empty value asks only that the property is there). Filters are part of the index query, so `meta.pagination.total` counts every match and `truncated` is false only on the last page. Filters with no query list what they match in path order, each with a `score` of 0.
+
+**A misspelled word.** If no note has any word of a plain query, each word of five letters or more that the vault doesn't have is replaced by the vault's words one edit away, and a warning names them. Those results score half of what the same match would as written. A query that uses the query syntax is never respelled.
+
+**Each result** has the passage that best matches (`snippet`, as written in the note), the `line` it starts on and the `heading` the match is under, which `read_note` takes as `heading_equals` to read just that section.
+
+**Paging.** `offset` goes up to 1000. An offset past that is refused, and a list that goes on past it has `truncated: true`, no `next_offset` and a warning saying so. The same holds for `find_similar`, `suggest_links`, `find_stale_notes` and `analyze_grounding`.
+
+`find_similar`, `find_duplicates` and `compare_notes` use one TF-IDF model over the words notes use, as written: they find the same vocabulary, not the same meaning, and a note with no text of its own (properties only) is like nothing.
+
 ## Workflows
 
 **Start without a vault.** With no vault registered, `get_vault_context` says so; `add_vault {name: "personal", path: "~/Documents/Vault"}` registers and indexes one, and it's remembered for the next session.
@@ -90,7 +108,7 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 
 **Maintenance.** `vault_health` for the score and counts, `graph_report {kind: "broken_links"}` and `{kind: "dead_ends"}` for the notes behind them, `validate_vault` for notes Obsidian would trip on, then fix with `edit_note`, `move_note` or one `batch_execute` (a single commit on a Git-backed vault), and check `vault_health` again.
 
-**Discovery.** `graph_report {kind: "hubs"}` for the notes everything links to, `search` for keywords, `find_similar {path: "AI/ML.md"}` for notes about the same thing, `get_related_notes {path: "AI/ML.md", max_hops: 2}` to follow the links, and `suggest_links` for links a note is missing.
+**Discovery.** `graph_report {kind: "hubs"}` for the notes everything links to, `search` for keywords, `find_similar {path: "AI/ML.md"}` for notes that use the same words, `get_related_notes {path: "AI/ML.md", max_hops: 2}` to follow the links, and `suggest_links` for links a note is missing.
 
 **Daily notes and tasks.** `get_periodic_note {period: "daily", create: true}` opens today's note where the vault's settings put it; `query_tasks {status: ["todo"], due_before: "2026-11-01"}` lists what's due.
 
