@@ -105,11 +105,14 @@ impl CanvasTools {
             let Ok(canvas) = parse_canvas(&content) else {
                 continue;
             };
+            // A link in a text node is read from the canvas's own folder
+            // first, as a note's is from its own.
+            let canvas_full = self.manager.vault_path().join(&canvas_path);
             let points_here = canvas.references().iter().any(|reference| match reference {
                 CanvasReference::File { path, .. } => same_vault_path(path, note),
-                CanvasReference::Text { link, .. } => {
-                    graph.resolve(&link.target).is_some_and(|p| p == &target)
-                }
+                CanvasReference::Text { link, .. } => graph
+                    .resolve_from(&canvas_full, &link.target)
+                    .is_some_and(|p| p == &target),
             });
             if points_here {
                 found.push(canvas_path);
@@ -139,6 +142,7 @@ impl CanvasTools {
             let Ok(mut canvas) = parse_canvas(&content) else {
                 continue;
             };
+            let canvas_full = self.manager.vault_path().join(&canvas_path);
             let mut changed = false;
             for node in &mut canvas.nodes {
                 match node.kind.as_str() {
@@ -155,7 +159,9 @@ impl CanvasTools {
                         let links: Vec<_> = links_in(text)
                             .into_iter()
                             .filter(|link| {
-                                graph.resolve(&link.target).is_some_and(|p| p == &from_full)
+                                graph
+                                    .resolve_from(&canvas_full, &link.target)
+                                    .is_some_and(|p| p == &from_full)
                             })
                             .collect();
                         if links.is_empty() {

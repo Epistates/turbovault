@@ -1414,6 +1414,93 @@ async fn test_scan_vault_skips_the_protected_directory() {
     assert!(files[0].ends_with("real.md"));
 }
 
+/// Beside the notes, the walk lists every other file a note could link or
+/// embed, whatever its extension or size, and one path can be asked about
+/// on its own with the same answer. A file under an excluded or protected
+/// folder, or behind a symlinked folder, is not listed; a symlink to a file
+/// is, unless it is named like a note.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_walk_lists_the_files_that_are_not_notes() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let mut config = create_test_config(root);
+    config.max_file_size = 64;
+    let manager = VaultManager::new(config).unwrap();
+
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("photo.jpg"), "jpg").unwrap();
+    std::fs::write(outside.path().join("note.md"), "# Outside").unwrap();
+    for folder in ["assets", ".obsidian", ".turbovault"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for (path, content) in [
+        ("note.md", "# Note".to_string()),
+        ("huge.md", "x".repeat(100)),
+        ("Board.canvas", "{}".to_string()),
+        ("assets/chart.png", "png".to_string()),
+        ("assets/film.mov", "m".repeat(100)),
+        ("assets/data.xyz", "?".to_string()),
+        (".obsidian/app.json", "{}".to_string()),
+        (".turbovault/audit.log", "log".to_string()),
+    ] {
+        std::fs::write(root.join(path), content).unwrap();
+    }
+    std::os::unix::fs::symlink(outside.path().join("photo.jpg"), root.join("linked.jpg")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("note.md"), root.join("linked.md")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("elsewhere")).unwrap();
+
+    let (notes, attachments) = manager
+        .scan_spec
+        .walk()
+        .unwrap()
+        .into_notes_and_attachments();
+    let mut admitted: Vec<String> = notes
+        .iter()
+        .map(|note| manager.relative_path(&note.path))
+        .collect();
+    admitted.sort();
+    assert_eq!(admitted, ["Board.canvas", "note.md"]);
+    let mut listed: Vec<String> = attachments
+        .iter()
+        .map(|path| manager.relative_path(path))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "Board.canvas",
+            "assets/chart.png",
+            "assets/data.xyz",
+            "assets/film.mov",
+            "linked.jpg",
+        ]
+    );
+
+    for path in [
+        "note.md",
+        "huge.md",
+        "Board.canvas",
+        "assets/chart.png",
+        "assets/film.mov",
+        "assets/data.xyz",
+        "assets/missing.png",
+        ".obsidian/app.json",
+        ".turbovault/audit.log",
+        "linked.jpg",
+        "linked.md",
+        "elsewhere/photo.jpg",
+        "assets",
+    ] {
+        let full = root.join(path);
+        assert_eq!(
+            manager.scan_spec.holds_attachment(&full),
+            attachments.contains(&full),
+            "{path}"
+        );
+    }
+}
+
 // ── external-change reconciliation ───────────────────────────────────────
 
 /// A note created by somebody else reaches the link graph and the cache.
