@@ -4086,14 +4086,14 @@
           "description": "Individual batch operation to execute",
           "oneOf": [
             {
-              "description": "Create a note. Fails the batch if a note is already at the path, unless force is true.",
+              "description": "Create a note. Fails the batch if a note is already at the path; to replace a note, use WriteNote with expected_hash.",
               "properties": {
                 "content": {
                   "description": "The note's markdown.",
                   "type": "string"
                 },
                 "force": {
-                  "description": "Replace a note already at the path. Default false.",
+                  "description": "No longer has any effect: CreateNote never replaces a note. Use WriteNote with expected_hash for that.",
                   "type": [
                     "boolean",
                     "null"
@@ -4116,14 +4116,14 @@
               "type": "object"
             },
             {
-              "description": "Write a note's whole content, creating it or replacing it.",
+              "description": "Write a note's whole content. Creates the note; replacing an existing one needs expected_hash.",
               "properties": {
                 "content": {
                   "description": "The note's full markdown.",
                   "type": "string"
                 },
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if the note changed since. Omit to write whatever is there.",
+                  "description": "The note's `hash` from read_note. Required to replace an existing note, and the batch fails if the note changed since. `blind` replaces it without checking; omit to create a note that isn't there yet.",
                   "type": [
                     "string",
                     "null"
@@ -4225,7 +4225,7 @@
               "description": "In one note, re-point every link to one target at another.",
               "properties": {
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"
@@ -4264,7 +4264,7 @@
                   "type": "string"
                 },
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"
@@ -4290,7 +4290,7 @@
               "description": "Change a note's frontmatter, as update_frontmatter does.",
               "properties": {
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"
@@ -4328,7 +4328,7 @@
               "description": "Add or remove tags in a note's frontmatter `tags` list.",
               "properties": {
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"

@@ -300,7 +300,9 @@ async fn test_batch_execute_rollback_on_error() {
         BatchOperation::WriteNote {
             path: "blocker.md/child.md".to_string(), // This will fail
             content: "# Never lands".to_string(),
-            expected_hash: None,
+            // `blind`: no precondition, so the gate passes and the write
+            // itself is what fails.
+            expected_hash: Some("blind".to_string()),
         },
         BatchOperation::WriteNote {
             path: "success2.md".to_string(),
@@ -395,7 +397,9 @@ async fn test_batch_execute_atomic_guarantees() {
         BatchOperation::WriteNote {
             path: "blocker.md/child.md".to_string(),
             content: "# Never lands".to_string(),
-            expected_hash: None,
+            // `blind`: no precondition, so the gate passes and the write
+            // itself is what fails.
+            expected_hash: Some("blind".to_string()),
         },
     ];
 
@@ -461,6 +465,7 @@ async fn test_plan_mixed_ops_builds_expected_changes_and_preconditions() {
 
     let mut frontmatter = HashMap::new();
     frontmatter.insert("status".to_string(), serde_json::json!("done"));
+    let existing_hash = manager.hash_bytes(b"# Existing\nOriginal content").unwrap();
 
     let ops = vec![
         BatchOperation::CreateNote {
@@ -472,7 +477,7 @@ async fn test_plan_mixed_ops_builds_expected_changes_and_preconditions() {
             path: "existing.md".to_string(),
             frontmatter: frontmatter.clone(),
             merge: Some(true),
-            expected_hash: Some("cafebabe".to_string()),
+            expected_hash: Some(existing_hash.clone()),
         },
         BatchOperation::ManageTags {
             path: "tagged.md".to_string(),
@@ -520,10 +525,14 @@ async fn test_plan_mixed_ops_builds_expected_changes_and_preconditions() {
             ("new.md".to_string(), Precondition::ExpectAbsent),
             (
                 "existing.md".to_string(),
-                Precondition::ExpectBlob("cafebabe".to_string())
+                Precondition::ExpectBlob(existing_hash)
+            ),
+            (
+                "tagged.md".to_string(),
+                Precondition::ExpectBlob(manager.hash_bytes(b"# Tagged\n").unwrap())
             ),
         ],
-        "tagged.md carries no precondition — its op passed expected_hash: None"
+        "tagged.md passed no expected_hash, so it is held to the content its change was made from"
     );
 }
 
@@ -694,11 +703,11 @@ async fn test_batch_partial_failure_reports_the_op_that_landed() {
         },
         BatchOperation::WriteNote {
             // Fails in the apply loop: create_dir_all("blocker.md") hits the
-            // existing regular file. No expected_hash => no precondition, so
-            // the gate never touches this path.
+            // existing regular file. `blind` => no precondition, so the gate
+            // never touches this path.
             path: "blocker.md/child.md".to_string(),
             content: "# never lands".to_string(),
-            expected_hash: None,
+            expected_hash: Some("blind".to_string()),
         },
         BatchOperation::CreateNote {
             path: "vc.md".to_string(),
@@ -1327,5 +1336,245 @@ async fn test_delete_with_stale_links_by_another_spelling_marks_the_links() {
             "See ~~[[old]]~~.\n"
         );
         assert!(!temp_dir.path().join("notes/old.md").exists());
+    }
+}
+
+// ==================== A batch holds each note to what it read ====================
+
+/// One of each operation that changes a note in place, on `n.md`, with no
+/// `expected_hash`.
+fn in_place_operations() -> Vec<BatchOperation> {
+    let mut frontmatter = HashMap::new();
+    frontmatter.insert("status".to_string(), serde_json::json!("done"));
+    vec![
+        edit_note("n.md", "status: draft", "status: done"),
+        BatchOperation::UpdateFrontmatter {
+            path: "n.md".into(),
+            frontmatter,
+            merge: None,
+            expected_hash: None,
+        },
+        BatchOperation::ManageTags {
+            path: "n.md".into(),
+            operation: "add".into(),
+            tags: vec!["reviewed".into()],
+            expected_hash: None,
+        },
+        BatchOperation::UpdateLinks {
+            file: "n.md".into(),
+            old_target: "Plan".into(),
+            new_target: "Roadmap".into(),
+            expected_hash: None,
+        },
+    ]
+}
+
+const DRAFT: &str = "---\nstatus: draft\n---\n\nSee [[Plan]].\n";
+
+/// A batch plans every operation, then applies the plan. A change saved to a
+/// note in between (in Obsidian, by another tool call) used to be overwritten
+/// by content computed from the older text, because an operation without an
+/// `expected_hash` put no guard on its note. Each one now holds the note to
+/// the content it read, as `edit_note` does on its own.
+#[tokio::test]
+async fn test_batch_in_place_operations_do_not_overwrite_a_later_save() {
+    for operation in in_place_operations() {
+        let (temp_dir, manager) = setup_vault_with_files(&[("n.md", DRAFT)]).await;
+        let note = temp_dir.path().join("n.md");
+        let tools = BatchTools::new(manager.clone());
+
+        let plan = tools.plan(std::slice::from_ref(&operation)).await.unwrap();
+        assert_eq!(
+            plan.preconditions,
+            [(
+                "n.md".to_string(),
+                Precondition::ExpectBlob(manager.hash_bytes(DRAFT.as_bytes()).unwrap())
+            )],
+            "{operation:?}"
+        );
+
+        let saved = format!("{DRAFT}\nSaved from Obsidian.\n");
+        std::fs::write(&note, &saved).unwrap();
+        let refused = manager.apply_changes(&plan).await.unwrap_err();
+
+        assert!(
+            matches!(refused, turbovault_core::Error::ConcurrencyError { .. }),
+            "{operation:?}: {refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), saved);
+    }
+}
+
+/// An `expected_hash` that isn't the hash of the note as the batch finds it
+/// is refused while the batch is planned, naming the note.
+#[tokio::test]
+async fn test_batch_in_place_operation_with_a_stale_hash_is_refused() {
+    let (temp_dir, manager) = setup_vault_with_files(&[("n.md", DRAFT)]).await;
+    let stale = manager.hash_bytes(b"an older version").unwrap();
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![BatchOperation::EditNote {
+                path: "n.md".into(),
+                edits: "<<<<<<< SEARCH\nstatus: draft\n=======\nstatus: done\n>>>>>>> REPLACE"
+                    .into(),
+                expected_hash: Some(stale),
+            }],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(result.errors[0].contains("n.md"), "{:?}", result.errors);
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("n.md")).unwrap(),
+        DRAFT
+    );
+}
+
+fn rename_only(from: &str, to: &str) -> BatchOperation {
+    BatchOperation::MoveNote {
+        from: from.into(),
+        to: to.into(),
+        expected_hash: None,
+        dest_expected_hash: None,
+        update_backlinks: Some(false),
+    }
+}
+
+/// A batch move without link updates was planned as "remove the source, then
+/// write the destination", from content read while planning and with no
+/// guard on the source. It is one rename, held to the content read.
+#[tokio::test]
+async fn test_batch_rename_only_move_is_one_guarded_rename() {
+    let (temp_dir, manager) = setup_vault_with_files(&[("a.md", "v1\n")]).await;
+    let tools = BatchTools::new(manager.clone());
+
+    let plan = tools.plan(&[rename_only("a.md", "b.md")]).await.unwrap();
+    assert_eq!(
+        plan.changes,
+        [Change::Rename {
+            from: "a.md".into(),
+            to: "b.md".into()
+        }]
+    );
+    assert_eq!(
+        plan.preconditions,
+        [
+            (
+                "a.md".to_string(),
+                Precondition::ExpectBlob(manager.hash_bytes(b"v1\n").unwrap())
+            ),
+            ("b.md".to_string(), Precondition::ExpectAbsent),
+        ]
+    );
+
+    // Saved after the plan was built: the move is refused, not applied with
+    // the older text.
+    std::fs::write(temp_dir.path().join("a.md"), "v1\n\nSaved from Obsidian.\n").unwrap();
+    assert!(manager.apply_changes(&plan).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("a.md")).unwrap(),
+        "v1\n\nSaved from Obsidian.\n"
+    );
+    assert!(!temp_dir.path().join("b.md").exists());
+}
+
+/// A rename-only batch move into a folder that can't be written used to
+/// remove the source and then fail to write the destination, leaving the
+/// note at neither path.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_failed_batch_rename_only_move_keeps_the_note() {
+    let (temp_dir, manager) =
+        setup_vault_with_files(&[("a.md", "the only copy\n"), ("archive/keep.md", "")]).await;
+    let locked = temp_dir.path().join("archive");
+    if !lock_dir(&locked) {
+        return;
+    }
+
+    let result = BatchTools::new(manager)
+        .batch_execute(vec![rename_only("a.md", "archive/a.md")], "batch")
+        .await
+        .unwrap();
+    unlock_dir(&locked);
+
+    assert!(!result.success);
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("a.md")).unwrap(),
+        "the only copy\n"
+    );
+}
+
+/// `WriteNote` follows `write_note`: with no `expected_hash` it only creates,
+/// and replacing a note takes the note's hash, or `blind`.
+#[tokio::test]
+async fn test_batch_write_note_needs_a_hash_to_replace_a_note() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    let tools = BatchTools::new(manager.clone());
+    let existing = temp_dir.path().join("existing.md");
+    let original = std::fs::read_to_string(&existing).unwrap();
+    let write = |path: &str, content: &str, expected_hash: Option<String>| {
+        tools.batch_execute(
+            vec![BatchOperation::WriteNote {
+                path: path.into(),
+                content: content.into(),
+                expected_hash,
+            }],
+            "batch",
+        )
+    };
+
+    let refused = write("existing.md", "replaced", None).await.unwrap();
+    assert!(!refused.success);
+    assert!(
+        refused.errors[0].contains("expected_hash"),
+        "{:?}",
+        refused.errors
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
+
+    let created = write("fresh.md", "new", None).await.unwrap();
+    assert!(created.success, "{:?}", created.errors);
+
+    let hash = manager.hash_bytes(original.as_bytes()).unwrap();
+    let replaced = write("existing.md", "second", Some(hash)).await.unwrap();
+    assert!(replaced.success, "{:?}", replaced.errors);
+    let blind = write("existing.md", "third", Some("blind".into()))
+        .await
+        .unwrap();
+    assert!(blind.success, "{:?}", blind.errors);
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "third");
+}
+
+/// `CreateNote` creates. `force: true` used to make it a blind write over
+/// whatever was there; replacing a note is `WriteNote`'s, with a hash.
+#[tokio::test]
+async fn test_batch_create_note_never_replaces_a_note() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    let existing = temp_dir.path().join("existing.md");
+    let original = std::fs::read_to_string(&existing).unwrap();
+
+    for force in [None, Some(true)] {
+        let result = BatchTools::new(manager.clone())
+            .batch_execute(
+                vec![BatchOperation::CreateNote {
+                    path: "existing.md".into(),
+                    content: "replaced".into(),
+                    force,
+                }],
+                "batch",
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success, "force: {force:?}");
+        assert!(
+            result.errors[0].contains("WriteNote"),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
     }
 }

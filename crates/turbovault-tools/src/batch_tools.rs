@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use turbovault_batch::{BatchOperation, BatchResult, OperationRecord};
 use turbovault_core::prelude::*;
-use turbovault_core::{Change, ChangePlan};
+use turbovault_core::{Change, ChangePlan, Precondition};
 use turbovault_vault::{EditEngine, VaultManager};
 
 /// Batch operation tools
@@ -309,23 +309,40 @@ impl BatchTools {
                 content,
                 force,
             } => {
+                // `force` once made this a blind write. Replacing a note
+                // takes its hash, which only `WriteNote` carries, so a
+                // create is a create whatever `force` says.
+                let _ = force;
                 let path = self.stored_path(path)?;
-                if force.unwrap_or(false) {
-                    plan.upsert(path, content.as_bytes())
-                } else {
-                    plan.create(path, content.as_bytes())
-                }
+                self.refuse_to_replace(
+                    &path,
+                    "CreateNote only creates a note. To replace this one, use WriteNote with expected_hash",
+                )
+                .await?;
+                plan.create(path, content.as_bytes())
             }
             BatchOperation::WriteNote {
                 path,
                 content,
                 expected_hash,
-            } => upsert_expecting(
-                plan,
-                &self.stored_path(path)?,
-                content.as_bytes().to_vec(),
-                expected_hash.as_deref(),
-            ),
+            } => {
+                // The rule `write_note` has: with no `expected_hash` the
+                // write only creates, and replacing a note takes its hash,
+                // or `blind` said in so many words.
+                let path = self.stored_path(path)?;
+                let guard =
+                    Precondition::from_wire(expected_hash.as_deref(), Precondition::ExpectAbsent);
+                if guard == Precondition::ExpectAbsent {
+                    self.refuse_to_replace(&path, "Pass expected_hash to replace it")
+                        .await?;
+                }
+                let plan = plan.upsert(path.clone(), content.as_bytes());
+                match guard {
+                    // Blind is the absence of a guard.
+                    Precondition::Blind => plan,
+                    guard => plan.with_precondition(path, guard),
+                }
+            }
             BatchOperation::DeleteNote {
                 path,
                 expected_hash,
@@ -370,7 +387,7 @@ impl BatchTools {
                 let file = &self.stored_path(file)?;
                 let current = self.read_file(file).await?;
                 let updated = current.replace(old_target, new_target);
-                upsert_expecting(plan, file, updated.into_bytes(), expected_hash.as_deref())
+                self.replace_what_was_read(plan, file, &current, updated, expected_hash.as_deref())?
             }
             BatchOperation::EditNote {
                 path,
@@ -475,21 +492,21 @@ impl BatchTools {
                 .await?
                 .0)
         } else {
-            // Rename-only: no backlink rewrite, inbound links dangle. The
-            // destination precondition decodes from `dest_expected_hash`
-            // (omitted → expect_absent, the clobber guard).
+            // Rename-only: the links to the note are left as they are. One
+            // rename, as `move_note` makes without link updates: the note is
+            // at one path or the other whatever happens partway, and it
+            // moves as it is rather than as it was when this was planned.
+            // It is still held to the content read here, like every other
+            // operation in a batch.
             let content = self.read_file(from).await?;
             let ends = self.move_ends(from, to)?;
-            if ends.same_file {
-                let guard = in_place_guard(expected_hash);
-                return Ok(rename_in_place(plan, &ends).with_precondition(ends.from, guard));
-            }
-            let (from, to) = (ends.from.as_str(), ends.to.as_str());
-            let mut p = plan.remove(from).upsert(to, content.into_bytes());
-            if let Some(token) = expected_hash {
-                p = p.expect_blob(from, token.to_string());
-            }
-            Ok(apply_dest_precondition(p, to, dest_expected_hash))
+            let read = self.version_read(&ends.from, content.as_bytes(), expected_hash)?;
+            let plan = rename_in_place(plan, &ends).expect_blob(ends.from.clone(), read);
+            Ok(if ends.same_file {
+                plan
+            } else {
+                apply_dest_precondition(plan, &ends.to, dest_expected_hash)
+            })
         }
     }
 
@@ -508,12 +525,7 @@ impl BatchTools {
         let engine = EditEngine::new();
         let blocks = engine.parse_blocks(edits)?;
         let (_result, new_content) = engine.apply_edits(&current, &blocks, false)?;
-        Ok(upsert_expecting(
-            plan,
-            path,
-            new_content.into_bytes(),
-            expected_hash,
-        ))
+        self.replace_what_was_read(plan, path, &current, new_content, expected_hash)
     }
 
     /// UpdateFrontmatter arm (turbovault-0g4.2) — reuse
@@ -528,18 +540,16 @@ impl BatchTools {
         expected_hash: Option<&str>,
     ) -> Result<ChangePlan> {
         let path = &self.stored_path(path)?;
+        // Read before the change is computed, so the note is held to a
+        // version no newer than the one the change was made from.
+        let current = self.read_file(path).await?;
         let mt = crate::MetadataTools::new(Arc::clone(&self.manager));
         let fm_map: serde_json::Map<String, serde_json::Value> =
             frontmatter.clone().into_iter().collect();
         let (new_content, _info) = mt
             .compute_update_frontmatter(path, fm_map, merge.unwrap_or(true))
             .await?;
-        Ok(upsert_expecting(
-            plan,
-            path,
-            new_content.into_bytes(),
-            expected_hash,
-        ))
+        self.replace_what_was_read(plan, path, &current, new_content, expected_hash)
     }
 
     /// ManageTags arm (turbovault-0g4.3) — reuse
@@ -554,6 +564,8 @@ impl BatchTools {
         expected_hash: Option<&str>,
     ) -> Result<ChangePlan> {
         let path = &self.stored_path(path)?;
+        // Read first, as in `fold_update_frontmatter`.
+        let current = self.read_file(path).await?;
         let mt = crate::MetadataTools::new(Arc::clone(&self.manager));
         let (maybe, _info) = mt.compute_manage_tags(path, operation, Some(tags)).await?;
         let new_content = match maybe {
@@ -561,7 +573,7 @@ impl BatchTools {
             // An add or remove that changes nothing (the tag is there
             // already, or was never there) folds the note in as it is, so
             // the op still succeeds and its `expected_hash` is still checked.
-            None if matches!(operation, "add" | "remove") => self.read_file(path).await?,
+            None if matches!(operation, "add" | "remove") => current.clone(),
             None => {
                 return Err(Error::validation_error(format!(
                     "ManageTags operation '{}' produces no write; only 'add'/'remove' are valid in a batch ('list' is read-only)",
@@ -569,12 +581,7 @@ impl BatchTools {
                 )));
             }
         };
-        Ok(upsert_expecting(
-            plan,
-            path,
-            new_content.into_bytes(),
-            expected_hash,
-        ))
+        self.replace_what_was_read(plan, path, &current, new_content, expected_hash)
     }
 
     /// CreateFromTemplate arm (turbovault-0g4.4) — render via
@@ -670,10 +677,7 @@ impl BatchTools {
         // The source is held to the content this move read, unless the caller
         // pinned it already: an edit that lands while the backlinks are being
         // read would otherwise be deleted with it.
-        let from_token = match expected_from {
-            Some(token) => token.to_string(),
-            None => self.manager.hash_bytes(content.as_bytes())?,
-        };
+        let from_token = self.version_read(from, content.as_bytes(), expected_from)?;
         // A rename by case is one file under a new name. Written as a copy
         // and a remove, it would write the note and then delete it.
         let mut plan = if ends.same_file {
@@ -761,6 +765,58 @@ impl BatchTools {
 
         let updated = link_updates.into_iter().map(|(p, _, _)| p).collect();
         Ok((plan, updated))
+    }
+
+    /// The version of the note at `path` an operation must find when the
+    /// batch applies: the content it read and worked from, `read`.
+    ///
+    /// A batch plans every operation first and applies the plan afterwards,
+    /// so without this an edit saved in between (in Obsidian, by another
+    /// tool call) would be overwritten with content computed from the older
+    /// text. The caller's own `expected_hash`, when it is a hash, has to be
+    /// the hash of that content too: a stale one is refused here, before
+    /// there is a plan.
+    fn version_read(&self, path: &str, read: &[u8], expected_hash: Option<&str>) -> Result<String> {
+        let read_hash = self.manager.hash_bytes(read)?;
+        match Precondition::for_in_place(expected_hash) {
+            Precondition::ExpectBlob(expected) if expected != read_hash => {
+                Err(Error::concurrency_error(format!(
+                    "{path} changed since it was read. Expected hash: {expected}, actual: {read_hash}. Re-read the note and retry."
+                )))
+            }
+            _ => Ok(read_hash),
+        }
+    }
+
+    /// Fold "replace the note at `path` with `updated`" onto `plan`, held to
+    /// `read`, the content `updated` was computed from
+    /// ([`Self::version_read`]). The shared tail of every operation that
+    /// changes a note in place.
+    fn replace_what_was_read(
+        &self,
+        plan: ChangePlan,
+        path: &str,
+        read: &str,
+        updated: String,
+        expected_hash: Option<&str>,
+    ) -> Result<ChangePlan> {
+        let read_hash = self.version_read(path, read.as_bytes(), expected_hash)?;
+        Ok(plan
+            .upsert(path, updated.into_bytes())
+            .expect_blob(path, read_hash))
+    }
+
+    /// Refuse, as a write that only creates does, when something is already
+    /// at `path` (as the vault stores it). The substrate's own guard says the
+    /// same later; here the refusal can say what to do instead (`advice`).
+    async fn refuse_to_replace(&self, path: &str, advice: &str) -> Result<()> {
+        let resolved = self.manager.resolve_path(Path::new(path))?;
+        if tokio::fs::try_exists(&resolved).await.unwrap_or(false) {
+            return Err(Error::concurrency_error(format!(
+                "'{path}' exists. {advice} (its `hash` from read_note, or \"blind\" to replace it without checking)."
+            )));
+        }
+        Ok(())
     }
 
     /// `path` as the vault stores it: vault-relative, with `.` and `..`
@@ -890,25 +946,6 @@ fn rename_in_place(plan: ChangePlan, ends: &MoveEnds) -> ChangePlan {
     })
 }
 
-/// Fold `upsert(path, bytes)` plus an optional `expect_blob` CAS
-/// precondition into `plan`. The shared tail of every content-replacing
-/// batch op (WriteNote / UpdateLinks / EditNote / UpdateFrontmatter /
-/// ManageTags). Git2-free: `expected_hash` is carried verbatim as the
-/// precondition's opaque token — no format validation at this layer (§6.2:
-/// only the substrate that applies the plan parses it).
-fn upsert_expecting(
-    plan: ChangePlan,
-    path: &str,
-    bytes: Vec<u8>,
-    expected_hash: Option<&str>,
-) -> ChangePlan {
-    let mut p = plan.upsert(path, bytes);
-    if let Some(token) = expected_hash {
-        p = p.expect_blob(path, token.to_string());
-    }
-    p
-}
-
 /// Fold `remove(path)` plus its precondition into `plan` — the shared tail of
 /// the bare-delete branches. A token pins the note to that version; with none,
 /// the delete takes the in-place default every standalone delete takes, that
@@ -921,11 +958,8 @@ fn remove_expecting(plan: ChangePlan, path: &str, expected_hash: Option<&str>) -
 
 /// What a batch delete holds its note to: the version the caller read, else
 /// that the note exists.
-fn in_place_guard(expected_hash: Option<&str>) -> turbovault_core::Precondition {
-    match expected_hash {
-        Some(token) => turbovault_core::Precondition::ExpectBlob(token.to_string()),
-        None => turbovault_core::Precondition::ExpectExists,
-    }
+fn in_place_guard(expected_hash: Option<&str>) -> Precondition {
+    Precondition::for_in_place(expected_hash)
 }
 
 /// Decode a batch move's `dest_expected_hash` sentinel-or-oid string
@@ -943,12 +977,9 @@ fn apply_dest_precondition(
     // independent readings of the same wire contract that could drift apart (a new
     // sentinel understood on one path and silently treated as an oid on the other).
     // Omitted => ExpectAbsent: the destination clobber guard is the default.
-    match turbovault_core::Precondition::from_wire(
-        dest_expected_hash,
-        turbovault_core::Precondition::ExpectAbsent,
-    ) {
+    match Precondition::from_wire(dest_expected_hash, Precondition::ExpectAbsent) {
         // Blind is the absence of a guard, so it adds no precondition entry.
-        turbovault_core::Precondition::Blind => plan,
+        Precondition::Blind => plan,
         pc => plan.with_precondition(to, pc),
     }
 }

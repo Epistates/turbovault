@@ -70,17 +70,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum BatchOperation {
-    /// Create a new note with content. Defaults to strict-create: the
-    /// substrate adds `expect_absent`, so the loser of a concurrent-create
-    /// race aborts the entire batch with `ConcurrencyError`
-    /// (turbovault-947 / 6fo §6 reconsideration domino).
+    /// Create a new note with content. A create only creates: the plan
+    /// carries `expect_absent`, so a note already at the path, or one that
+    /// appears before the batch applies, fails the whole batch with a
+    /// `ConcurrencyError`.
     ///
-    /// `force: Some(true)` disables `expect_absent`, falling back to
-    /// upsert semantics (caller-acknowledged blind create/overwrite —
-    /// equivalent to `WriteNote { expected_hash: None }`).
+    /// `force` once turned this into a blind write over whatever was there.
+    /// It no longer does: replacing a note is [`BatchOperation::WriteNote`]'s,
+    /// which takes the note's hash. The field is kept so existing callers
+    /// still deserialize.
     #[serde(rename = "CreateNote", alias = "CreateFile")]
     #[schemars(
-        description = "Create a note. Fails the batch if a note is already at the path, unless force is true."
+        description = "Create a note. Fails the batch if a note is already at the path; to replace a note, use WriteNote with expected_hash."
     )]
     CreateNote {
         /// Vault-relative path of the new note, such as `projects/Plan.md`.
@@ -91,19 +92,23 @@ pub enum BatchOperation {
         /// The note's markdown.
         #[schemars(description = "The note's markdown.")]
         content: String,
-        /// Disable the implicit `expect_absent` precondition. Default
-        /// false; pass true to acknowledge a blind create/overwrite.
-        #[schemars(description = "Replace a note already at the path. Default false.")]
+        /// No longer has any effect: a create never replaces a note.
+        #[schemars(
+            description = "No longer has any effect: CreateNote never replaces a note. Use WriteNote with expected_hash for that."
+        )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         force: Option<bool>,
     },
 
-    /// Write/overwrite a note. `expected_hash` (git blob OID hex on git
-    /// backend, SHA-256 on direct) carries an `expect_blob` precondition;
-    /// the whole batch aborts if the target file no longer matches the
-    /// expected pre-image (turbovault-c0e).
+    /// Write a note's whole content, by the rule `write_note` has. With no
+    /// `expected_hash` the write only creates. Replacing a note takes
+    /// `expected_hash`: the note's hash (git blob OID hex on the git backend,
+    /// SHA-256 on direct), which fails the whole batch if the note no longer
+    /// matches it, or `blind` to replace whatever is there.
     #[serde(rename = "WriteNote", alias = "WriteFile")]
-    #[schemars(description = "Write a note's whole content, creating it or replacing it.")]
+    #[schemars(
+        description = "Write a note's whole content. Creates the note; replacing an existing one needs expected_hash."
+    )]
     WriteNote {
         /// Vault-relative path of the note, such as `projects/Plan.md`.
         #[schemars(description = "Vault-relative path of the note, such as `projects/Plan.md`.")]
@@ -111,9 +116,12 @@ pub enum BatchOperation {
         /// The note's full markdown.
         #[schemars(description = "The note's full markdown.")]
         content: String,
-        /// Optional optimistic-concurrency precondition checked before any operation in the batch is applied.
+        /// Sentinel-or-hash guard on the note: omitted or `absent` creates
+        /// only, a hash replaces that exact version, `exists` replaces
+        /// whatever is there as long as something is, `blind` writes
+        /// regardless.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if the note changed since. Omit to write whatever is there."
+            description = "The note's `hash` from read_note. Required to replace an existing note, and the batch fails if the note changed since. `blind` replaces it without checking; omit to create a note that isn't there yet."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -220,9 +228,11 @@ pub enum BatchOperation {
         /// The target to put instead, such as `New Note`.
         #[schemars(description = "The target to put instead, such as `New Note`.")]
         new_target: String,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -247,9 +257,11 @@ pub enum BatchOperation {
             description = "SEARCH/REPLACE blocks in edit_note's format: `<<<<<<< SEARCH`, text to find, `=======`, replacement, `>>>>>>> REPLACE`."
         )]
         edits: String,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -277,9 +289,11 @@ pub enum BatchOperation {
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         merge: Option<bool>,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -302,9 +316,11 @@ pub enum BatchOperation {
         /// Tags without `#`, such as `["work", "project/alpha"]`.
         #[schemars(description = "Tags without `#`, such as `[\"work\", \"project/alpha\"]`.")]
         tags: Vec<String>,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
