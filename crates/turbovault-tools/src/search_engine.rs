@@ -272,9 +272,9 @@ pub struct SearchEngine {
 }
 
 /// Bumped whenever what goes into a document changes (fields, title rules,
-/// plain-text conversion), so a persisted index from an older layout is
-/// rebuilt rather than trusted.
-const SEARCH_INDEX_VERSION: u32 = 2;
+/// plain-text conversion, how words are split), so a persisted index from an
+/// older layout is rebuilt rather than trusted.
+const SEARCH_INDEX_VERSION: u32 = 3;
 
 /// The file in a persisted index directory saying what it indexes.
 const INDEX_MARKER: &str = "turbovault-index.json";
@@ -2319,6 +2319,110 @@ mod tests {
             .unwrap();
         assert_eq!(reindexed, 1);
         assert_eq!(paths(&engine.search("walrus").await.unwrap()), ["a.md"]);
+    }
+
+    /// The index as the first layout wrote it: five fields under tantivy's
+    /// default tokenizer, and a marker saying version 1. `marker_version` is
+    /// what the marker claims, so a test can also leave an old index behind
+    /// a marker that says it is current.
+    fn write_first_layout_index(dir: &Path, vault: &Path, marker_version: u32) {
+        use tantivy::doc;
+
+        let mut schema_builder = Schema::builder();
+        let path = schema_builder.add_text_field("path", STRING | STORED);
+        let title = schema_builder.add_text_field("title", TEXT | STORED);
+        let content = schema_builder.add_text_field("content", TEXT);
+        let tags = schema_builder.add_text_field("tags", TEXT | STORED);
+        let checksum = schema_builder.add_text_field("checksum", STRING | STORED);
+        create_private_dir(dir).unwrap();
+        let index = Index::create(
+            CacheDirectory::open(dir).unwrap(),
+            schema_builder.build(),
+            tantivy::IndexSettings::default(),
+        )
+        .unwrap();
+        let mut writer: IndexWriter = index.writer(50_000_000).unwrap();
+        // A note that is no longer in the vault, under a hash that can't
+        // match anything.
+        writer
+            .add_document(doc!(
+                path => "gone.md",
+                title => "Gone",
+                content => "the ghostword of an older index",
+                tags => "",
+                checksum => "stale",
+            ))
+            .unwrap();
+        // And the note that is, under the hash it has now, so nothing but
+        // the layout says it needs indexing again.
+        let current = std::fs::read_to_string(vault.join("a.md")).unwrap();
+        writer
+            .add_document(doc!(
+                path => "a.md",
+                title => "a",
+                content => "walrus",
+                tags => "",
+                checksum => turbovault_core::compute_hash(&current),
+            ))
+            .unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        let marker = IndexMarker {
+            version: marker_version,
+            turbovault: env!("CARGO_PKG_VERSION").to_string(),
+            vault: vault.to_path_buf(),
+        };
+        std::fs::write(
+            dir.join(INDEX_MARKER),
+            serde_json::to_string(&marker).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// An index the previous layout wrote has none of the fields this one
+    /// searches. It is rebuilt on first use: every note is indexed again,
+    /// what the old index held is gone, and what only the new layout indexes
+    /// can be found.
+    #[tokio::test]
+    async fn an_index_from_the_previous_layout_is_rebuilt() {
+        let note =
+            "---\npublication: Northlight Research\ntags: [paper]\n---\n# A\n\nwalrus 図書館\n";
+        // As version 1 left it, as version 2 (another layout) would be
+        // marked, and behind a marker that claims the current version, where
+        // only the schema gives it away.
+        for marker_version in [1, 2, SEARCH_INDEX_VERSION] {
+            let (vault, manager) = vault_with(&[("a.md", note)]).await;
+            let index_dir = tempfile::TempDir::new().unwrap();
+            let dir = index_dir.path().join("index");
+            write_first_layout_index(&dir, vault.path(), marker_version);
+
+            let (engine, reindexed) = SearchEngine::open_counting(Arc::clone(&manager), &dir)
+                .await
+                .unwrap();
+            assert_eq!(reindexed, 1, "version {marker_version}: indexed afresh");
+            assert_eq!(paths(&engine.search("walrus").await.unwrap()), ["a.md"]);
+            assert!(engine.search("ghostword").await.unwrap().is_empty());
+            for only_now in ["Northlight", "図書館"] {
+                assert_eq!(
+                    paths(&engine.search(only_now).await.unwrap()),
+                    ["a.md"],
+                    "version {marker_version}: {only_now}"
+                );
+            }
+            let tagged = engine
+                .advanced_search(SearchQuery::new("*").with_tags(vec!["paper".to_string()]))
+                .await
+                .unwrap();
+            assert_eq!(paths(&tagged), ["a.md"]);
+            drop(engine);
+
+            // And it is the current layout from then on: opening it again
+            // re-indexes nothing.
+            let (_engine, reindexed) = SearchEngine::open_counting(Arc::clone(&manager), &dir)
+                .await
+                .unwrap();
+            assert_eq!(reindexed, 0, "version {marker_version}: kept");
+        }
     }
 
     /// The index is written without fsync, so a power loss can leave a file
