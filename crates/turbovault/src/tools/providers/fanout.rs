@@ -206,11 +206,7 @@ impl FanoutProvider {
 impl FanoutProvider {
     async fn fanout_begin(&self, merge_strategy: Option<String>) -> McpResult<serde_json::Value> {
         let base_vault = self.get_active_vault_name().await?;
-        let base_config = self
-            .multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map_err(|error| McpError::internal(error.to_string()))?;
+        let base_config = self.call_vault_config().await?;
         if base_config.write_backend != WriteBackend::Git {
             return Err(McpError::unavailable(
                 "fanouts require write_backend=git; this vault writes files directly".to_string(),

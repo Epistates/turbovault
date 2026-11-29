@@ -1826,12 +1826,24 @@ impl CoreToolHandler {
         Ok(vault_name)
     }
 
-    /// turbovault-5nn: true when the active vault is on the git backend AND has
-    /// `git.require_commit_message = true`. Only meaningful on git (the direct
-    /// backend produces no commits).
-    async fn active_vault_requires_commit_message(&self) -> bool {
+    /// The configuration of the vault this call works on: the one it named
+    /// in its `vault` argument, or else the active vault. Every decision
+    /// that depends on a vault's settings (its write backend, whether it
+    /// requires a commit message) reads them here, so a call naming a vault
+    /// is never decided by another vault's settings.
+    pub(super) async fn call_vault_config(&self) -> McpResult<VaultConfig> {
+        let vault_name = self.get_active_vault_name().await?;
         self.multi_vault_mgr
-            .get_active_vault_config()
+            .get_vault_config(&vault_name)
+            .await
+            .map_err(to_mcp_error)
+    }
+
+    /// Whether the call's vault is on the Git backend with
+    /// `git.require_commit_message` set. The direct backend makes no
+    /// commits, so it never requires a message.
+    async fn active_vault_requires_commit_message(&self) -> bool {
+        self.call_vault_config()
             .await
             .map(|c| {
                 matches!(c.write_backend, WriteBackend::Git)
@@ -2112,11 +2124,7 @@ impl CoreToolHandler {
     /// of GWS.15 cutover or a follow-on (turbovault-8df remediation
     /// notes).
     async fn refuse_audit_on_git_backend(&self, tool_name: &str) -> McpResult<()> {
-        let cfg = self
-            .multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map_err(|e| McpError::internal(format!("No active vault config: {}", e)))?;
+        let cfg = self.call_vault_config().await?;
         if cfg.write_backend == WriteBackend::Git {
             return Err(McpError::unavailable(format!(
                 "{} is not wired for the git substrate (turbovault-8df). Use `git log` / `git revert` / `git show` from the vault directory directly — every substrate write is one commit with a clear subject. Audit ergonomics through MCP are a planned cutover deliverable; until then this tool returns nothing useful for write_backend=git.",
@@ -2126,7 +2134,7 @@ impl CoreToolHandler {
         Ok(())
     }
 
-    /// Compute a content-version token in the active vault's backend-native
+    /// Compute a content-version token in the call's vault's backend-native
     /// format. Returned by `read_note`'s `hash` field and accepted by
     /// `write_note`/`edit_note`/`delete_note`/`move_note`'s `expected_hash`
     /// param. The token a read RETURNS must be the token CAS ACCEPTS — that
@@ -2144,17 +2152,13 @@ impl CoreToolHandler {
         Self::hash_for_backend(self.active_backend().await?, content)
     }
 
-    /// The active vault's write backend.
+    /// The call's vault's write backend.
     ///
     /// Split out from [`Self::hash_for_active_backend`] so a caller hashing
     /// many notes resolves the backend once instead of re-reading the vault
     /// config per note.
     async fn active_backend(&self) -> McpResult<WriteBackend> {
-        self.multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map(|cfg| cfg.write_backend)
-            .map_err(|e| McpError::internal(format!("No active vault config: {}", e)))
+        Ok(self.call_vault_config().await?.write_backend)
     }
 
     /// Compute a content-version token in `backend`'s native format.
