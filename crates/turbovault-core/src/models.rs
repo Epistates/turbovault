@@ -55,12 +55,16 @@ impl SourcePosition {
     /// This is O(n) where n is the offset - suitable for single-use cases.
     /// For bulk operations, use `from_offset_indexed` with a pre-computed `LineIndex`.
     ///
-    /// Line numbers start at 1, column numbers start at 1.
+    /// Line numbers start at 1, column numbers start at 1. Any byte offset
+    /// is accepted, as it is by `from_offset_indexed`: one inside a
+    /// multi-byte character counts the bytes before it.
     pub fn from_offset(content: &str, offset: usize, length: usize) -> Self {
-        let before = &content[..offset.min(content.len())];
-        let line = before.matches('\n').count() + 1;
+        // Bytes, not a `str` slice, which panics off a character boundary.
+        let before = &content.as_bytes()[..offset.min(content.len())];
+        let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
         let column = before
-            .rfind('\n')
+            .iter()
+            .rposition(|&byte| byte == b'\n')
             .map(|pos| offset - pos)
             .unwrap_or(offset + 1);
 
@@ -1095,6 +1099,24 @@ mod tests {
         let pos = SourcePosition::from_offset(content, 0, 8);
         assert_eq!(pos.line, 1);
         assert_eq!(pos.column, 1);
+    }
+
+    /// The two forms agree at every byte offset, including one inside a
+    /// multi-byte character, where slicing the text used to panic.
+    #[test]
+    fn from_offset_agrees_with_the_indexed_form_at_every_offset() {
+        for content in ["ab\ncd\n", "é\nb", "日本\n😀 x\n\n"] {
+            let index = LineIndex::new(content);
+            for offset in 0..=content.len() + 1 {
+                assert_eq!(
+                    SourcePosition::from_offset(content, offset, 0),
+                    SourcePosition::from_offset_indexed(&index, offset, 0),
+                    "offset {offset} of {content:?}"
+                );
+            }
+        }
+        let inside = SourcePosition::from_offset("é\nb", 1, 0);
+        assert_eq!((inside.line, inside.column), (1, 2));
     }
 
     #[test]
