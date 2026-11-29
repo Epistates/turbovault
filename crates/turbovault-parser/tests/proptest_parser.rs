@@ -22,6 +22,8 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just("\\|".to_string()),
         Just("#".to_string()),
         Just("#^".to_string()),
+        Just(" #1984".to_string()),
+        Just(" #日本/🔥-x".to_string()),
         Just("[".to_string()),
         Just("]".to_string()),
         Just("](".to_string()),
@@ -92,8 +94,20 @@ fn check_note(text: &str) {
             "heading",
         );
     }
+    // A tag's span is its `#` and its name, and a name is never all digits.
     for tag in &file.tags {
         assert_span(text, tag.position.offset, tag.position.length, "tag");
+        let span = &text[tag.position.offset..tag.position.offset + tag.position.length];
+        assert_eq!(
+            span.strip_prefix('#'),
+            Some(tag.name.as_str()),
+            "in {text:?}"
+        );
+        assert!(
+            !tag.name.chars().all(char::is_numeric),
+            "the number {:?} was read as a tag in {text:?}",
+            tag.name
+        );
     }
     // A task is one line of the note, the line holds a checkbox with the
     // task's status, and tasks come in the order they are written.

@@ -39,9 +39,23 @@ static WIKILINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]]+)\]\
 /// Embed: ![[target]] or ![[target|display]]
 static EMBED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[\[([^\]]+)\]\]").unwrap());
 
-/// Tag: #tag or #parent/child (but not inside words or URLs)
-static TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[\s\[(])#([a-zA-Z0-9_][a-zA-Z0-9_\-/]*)").unwrap());
+/// Tag: `#tag` or `#parent/child`, at the start of the text or after
+/// whitespace, `[` or `(`, so not inside a word or a URL.
+///
+/// The name follows Obsidian's tag format (its help, Tags): letters and
+/// numbers of any script, `_`, `-`, `/` for nesting, and emoji and other
+/// symbols. ASCII punctuation and symbols end a tag, those three aside.
+/// A combining mark continues a name, so a decomposed `é` stays whole, and
+/// so does the joiner inside an emoji sequence. Neither can start one, and
+/// nor can `-` or `/`.
+static TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|[\s\[(])#",
+        r"([\p{L}\p{N}_[\p{S}--[\x00-\x7F]]]",
+        r"[\p{L}\p{N}\p{M}_\-/\u{200D}[\p{S}--[\x00-\x7F]]]*)",
+    ))
+    .unwrap()
+});
 
 /// Callout start: > [!TYPE] with optional fold marker and title
 static CALLOUT: LazyLock<Regex> =
@@ -1070,6 +1084,13 @@ impl<'a> ParseEngine<'a> {
             }
 
             let name = tag_name.as_str();
+
+            // "Tags must contain at least one non-numerical character":
+            // `#1984` is a number with a hash in front, as an issue
+            // reference is, and `#y1984` is a tag.
+            if name.chars().all(char::is_numeric) {
+                continue;
+            }
 
             result.tags.push(OFMTag {
                 name: name.to_string(),
@@ -2287,20 +2308,16 @@ Back to normal [[Valid]]
     // Tag regex and TaskStatus integration tests
     // =========================================================================
 
+    /// A tag can start with a digit, but it needs one character that is
+    /// not a digit: `#2024` is a number, not a tag.
     #[test]
     fn test_digit_first_tag() {
-        // Tags that start with a digit should be extracted; the regex allows [a-zA-Z0-9_]
-        // as the first character of the tag name.
-        let content = "#2024 is a year";
+        let content = "#2024 is a year and #2024-plan is a tag";
         let engine = ParseEngine::new(content);
         let result = engine.parse(&ParseOptions::all());
 
         let names: Vec<&str> = result.tags.iter().map(|t| t.name.as_str()).collect();
-        assert!(
-            names.contains(&"2024"),
-            "expected tag '2024' in {:?}",
-            names
-        );
+        assert_eq!(names, ["2024-plan"]);
     }
 
     #[test]
