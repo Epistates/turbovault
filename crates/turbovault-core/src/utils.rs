@@ -146,6 +146,37 @@ pub fn fold_link_name(name: &str) -> String {
     }
 }
 
+/// A file or folder name in the form a filesystem that ignores case finds
+/// it under, for comparing names that guard something.
+///
+/// The name is put in Unicode NFC, case-folded in full (so `ß` is `ss` and
+/// the long `ſ` is `s`), and has trailing dots and spaces dropped. The
+/// default macOS filesystem ignores case and Unicode form, and Windows also
+/// drops trailing dots and spaces, so `.Git`, `.ob\u{17f}idian` and `.git.`
+/// can each open the folder their folded name is. A check that compares
+/// names byte for byte lets them through.
+///
+/// ```
+/// use turbovault_core::fold_file_name;
+///
+/// assert_eq!(fold_file_name(".Git. "), ".git");
+/// assert_eq!(fold_file_name(".ob\u{17f}idian"), ".obsidian");
+/// assert_eq!(fold_file_name("Priv\u{e9}"), fold_file_name("Prive\u{301}"));
+/// ```
+pub fn fold_file_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    let composed: String = name.nfc().collect();
+    unicase::UniCase::unicode(composed)
+        .to_folded_case()
+        .nfc()
+        .collect()
+}
+
 /// The content hash TurboVault hands out for a note: lowercase hex SHA-256 of
 /// its Unicode NFC form. It is the `expected_hash` a Direct-backed write
 /// checks, the hash `read_note` reports, the before/after hash on an audit

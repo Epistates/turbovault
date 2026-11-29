@@ -25,7 +25,8 @@ use turbovault_core::prelude::*;
 // worth parsing as notes.
 use turbovault_core::is_note;
 use turbovault_core::{
-    Change, ChangePlan, PathValidator, Precondition, VaultGitConfig, WriteBackend, path_to_slash,
+    Change, ChangePlan, PathValidator, Precondition, VaultGitConfig, WriteBackend, fold_file_name,
+    path_to_slash,
 };
 use turbovault_git::{CommitHook, CommitLocks, Oid, VaultRepo};
 use turbovault_graph::LinkGraph;
@@ -344,7 +345,7 @@ impl VaultManager {
             .copied()
             .chain([VAULT_POLICY_FILE])
             .chain(config.excluded_paths.iter().map(String::as_str))
-            .map(str::to_lowercase)
+            .map(fold_file_name)
             .collect();
 
         Ok(Self {

@@ -181,20 +181,21 @@ impl VaultManager {
     /// directory, if any.
     ///
     /// Names are compared the way the filesystems vaults live on compare them,
-    /// not byte for byte. The default macOS and Windows filesystems ignore
-    /// case, so `.Git` is `.git` there, and Windows drops trailing dots and
-    /// spaces, so `.git.` is too. A byte comparison let every one of those
-    /// through to the directory it was meant to keep out. Refusing them on a
-    /// case-sensitive filesystem as well costs only the ability to name a
-    /// note folder `.GIT`.
+    /// not byte for byte ([`fold_file_name`]). The default macOS and Windows
+    /// filesystems ignore case, so `.Git` is `.git` there, macOS also ignores
+    /// Unicode form and folds `\u{17f}` to `s`, and Windows drops trailing
+    /// dots and spaces, so `.git.` is `.git` too. A byte comparison let every
+    /// one of those through to the directory it was meant to keep out.
+    /// Refusing them on a case-sensitive filesystem as well costs only the
+    /// ability to name a note folder `.GIT`. The scan skips by the same test
+    /// ([`ScanSpec`]), so nothing the tools refuse is indexed.
     pub(super) fn protected_component(&self, relative: &Path) -> Option<String> {
         relative.components().find_map(|component| {
             let std::path::Component::Normal(raw) = component else {
                 return None;
             };
             let name = raw.to_string_lossy();
-            let folded = name.trim_end_matches(['.', ' ']).to_lowercase();
-            let protected = self.protected_names.contains(&folded);
+            let protected = self.protected_names.contains(&fold_file_name(&name));
             protected.then(|| name.into_owned())
         })
     }
