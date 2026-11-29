@@ -36,7 +36,7 @@ A failed call returns an MCP error whose kind comes from the error's category, w
 | Category | MCP error | Examples |
 |---|---|---|
 | `not_found` | resource not found | A missing note (with up to 3 similarly named paths as `suggestions`) |
-| `invalid_input` | invalid params | Bad arguments, a path outside the vault, a file over the size limit, malformed frontmatter |
+| `invalid_input` | invalid params | Bad arguments, a path outside the vault, a `write_note` path with no extension, a file over the size limit, malformed frontmatter |
 | `conflict` | invalid params | A stale `expected_hash`, a rollback that would discard a later edit |
 | `permission_denied` | permission denied | A protected folder (`.obsidian`, `.git`, ...), a vault whose `allowed_operations` refuses the change |
 | `unavailable` | unavailable | No active vault, a feature the binary was built without |
