@@ -100,7 +100,7 @@ impl VaultRepo {
             .to_path_buf();
         let old_tree = old.map(|c| repo.find_commit(c)?.tree()).transpose()?;
         let new_tree = new.map(|c| repo.find_commit(c)?.tree()).transpose()?;
-        let mut index = repo.index()?;
+        let mut index = self.index_from_disk()?;
 
         for rel in paths {
             let old_entry = entry_at(old_tree.as_ref(), rel)?;
@@ -136,6 +136,22 @@ impl VaultRepo {
         index.write()?;
         Ok(())
     }
+
+    /// The repository's index as `.git/index` holds it now.
+    ///
+    /// libgit2 keeps the index it loaded on the repository handle and never
+    /// reads the file again by itself, so a handle kept for the life of the
+    /// process would go on seeing the index as it was at its first write. A
+    /// `git commit` or `git add` from another process since then would be
+    /// invisible: the staged check would refuse every write after an outside
+    /// commit, and writing the stale copy back would unstage what the user
+    /// staged. Call under the commit lock, right before using the index.
+    fn index_from_disk(&self) -> Result<git2::Index> {
+        let mut index = self.git().index()?;
+        index.read(true)?;
+        Ok(index)
+    }
+
     /// Refuse a commit when any touched working-tree path does not currently
     /// match the commit it is based on. This protects untracked files and
     /// unsaved/manual edits from being overwritten during materialization.
@@ -154,7 +170,8 @@ impl VaultRepo {
         // Comparing the two reads no working-tree file, so the check costs
         // the same however many notes the vault holds (a full status would
         // stat every file, and hash any whose stat the index lacks).
-        let staged = repo.diff_tree_to_index(tree.as_ref(), Some(&repo.index()?), None)?;
+        let index = self.index_from_disk()?;
+        let staged = repo.diff_tree_to_index(tree.as_ref(), Some(&index), None)?;
         if staged.deltas().len() > 0 {
             return Err(Error::concurrency(
                 "Git index contains staged changes; commit or unstage them before a TurboVault write",
@@ -215,7 +232,9 @@ impl VaultRepo {
             .ok_or_else(|| Error::other("bare repository has no working tree"))?
             .to_path_buf();
         let tree = repo.find_commit(commit)?.tree()?;
-        let mut index = repo.index()?;
+        // Read afresh, so the entries of paths this commit doesn't touch are
+        // written back as they are on disk now, staged or not.
+        let mut index = self.index_from_disk()?;
 
         for rel in paths {
             let target = workdir.join(rel);
