@@ -84,6 +84,9 @@ async fn work_in_an_open_fanout_survives_the_client_disconnecting() {
     // The next session finds it.
     let orphans = call(&server, "list_orphan_fanouts", serde_json::json!({})).await;
     assert_eq!(orphans["data"]["count"], 1, "{orphans}");
-    assert_eq!(orphans["data"]["orphans"][0]["wip_branch"], format!("wip/{fanout_id}"));
+    assert_eq!(
+        orphans["data"]["orphans"][0]["wip_branch"],
+        format!("wip/{fanout_id}")
+    );
     std::fs::remove_dir_all(&worktree).ok();
 }

@@ -123,7 +123,8 @@ impl VaultRepo {
             }
         }
 
-        let refname = self.head_ref()?; // errors if HEAD is detached
+        // Errors if HEAD is detached, or not on the configured branch.
+        let refname = self.commit_ref()?;
         let changed = plan.touched_paths();
 
         self.with_commit_lock(|| {

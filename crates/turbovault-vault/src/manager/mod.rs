@@ -267,7 +267,7 @@ impl VaultManager {
                 // gap #3 closed: open the repo ONCE with the hook + locks
                 // bound, and cache it (git-openability validated here — a
                 // non-git path fails at construction, design §11.12 fail-fast).
-                let repo = VaultRepo::open_with_locks_and_hook(
+                let mut repo = VaultRepo::open_with_locks_and_hook(
                     &vault_path,
                     Arc::clone(&commit_locks),
                     Arc::clone(&commit_hook),
@@ -278,6 +278,14 @@ impl VaultManager {
                         default_vault.name, vault_path, e
                     ))
                 })?;
+                if let Some(git) = &default_vault.git {
+                    if let Some(author) = &git.author {
+                        repo = repo.with_author(&author.name, &author.email);
+                    }
+                    if let Some(branch) = &git.branch {
+                        repo = repo.with_branch(branch);
+                    }
+                }
                 // Finish a write an earlier process landed but did not write
                 // out. If that fails now, the next write tries again.
                 if let Err(error) = repo.recover_interrupted_write() {

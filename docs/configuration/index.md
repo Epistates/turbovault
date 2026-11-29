@@ -33,9 +33,9 @@ TurboVault reads `~/.turbovault/config.yaml` when it exists; `--config <PATH>` (
 | `path` | | The vault folder (`~` and `$VAR` are expanded). It must exist: a missing folder stops startup rather than being created |
 | `is_default` | `false` | Make this the active vault at startup, unless the registry remembers another that is still registered. At most one vault may set it |
 | `write_backend` | `direct` | `direct` (atomic renames) or `git` (one commit per write) |
-| `git.branch` | current branch | Branch the Git backend commits to |
+| `git.branch` | current branch | Branch the Git backend commits to; a write is refused while another branch is checked out |
 | `git.merge_strategy` | `merge-commit` | How a fanout merges back: `merge-commit` or `fast-forward` |
-| `git.author` | repository config | `name` and `email` for commits |
+| `git.author` | `TurboVault <turbovault@localhost>` | `name` and `email` the commits are authored and committed as, fanouts and their merges included |
 | `git.include_ignored` | `true` | Write paths `.gitignore` matches; `false` refuses any write that touches one |
 | `git.require_commit_message` | `false` | Refuse writes that don't pass `commit_message` |
 | `max_file_size` | 10485760 | Largest file read, written or scanned, in bytes |

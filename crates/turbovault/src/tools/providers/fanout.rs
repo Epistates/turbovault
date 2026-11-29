@@ -249,10 +249,15 @@ impl FanoutProvider {
         };
 
         let fanout_vault = format!("{base_vault}-fanout-{fanout_id}");
-        let config = VaultConfig::builder(&fanout_vault, &scratch_path)
-            .write_backend(WriteBackend::Git)
-            .build()
-            .map_err(to_mcp_error)?;
+        let mut builder =
+            VaultConfig::builder(&fanout_vault, &scratch_path).write_backend(WriteBackend::Git);
+        // The fanout's commits are authored as the base vault's are. Its
+        // branch is its own `wip/<id>`, whatever the base vault's git.branch.
+        if let Some(author) = base_config.git.as_ref().and_then(|git| git.author.clone()) {
+            builder =
+                builder.git(turbovault_core::config::VaultGitConfig::default().with_author(author));
+        }
+        let config = builder.build().map_err(to_mcp_error)?;
         self.multi_vault_mgr
             .add_vault(config)
             .await
@@ -306,9 +311,13 @@ impl FanoutProvider {
         let path = base_config.path.clone();
         let info = record.info.clone();
         let worktree = info.worktree_path.clone();
+        let author = base_config.git.as_ref().and_then(|git| git.author.clone());
         let result = tokio::task::spawn_blocking(move || {
-            let repo = VaultRepo::open_with_locks(&path, locks)
+            let mut repo = VaultRepo::open_with_locks(&path, locks)
                 .map_err(|error| McpError::internal(error.to_string()))?;
+            if let Some(author) = author {
+                repo = repo.with_author(author.name, author.email);
+            }
             repo.merge_fanout_back(&info, strategy, commit_message.as_deref())
                 .map_err(|error| McpError::internal(error.to_string()))
         })

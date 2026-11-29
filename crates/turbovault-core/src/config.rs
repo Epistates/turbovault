@@ -78,9 +78,10 @@ pub enum GitMergeStrategy {
     FastForward,
 }
 
-/// Commit identity for git-backed writes. Optional in the config — when
-/// absent, the substrate falls back to the repo's `user.name`/`user.email`
-/// and then to a built-in TurboVault default.
+/// Commit identity for git-backed writes. Optional in the config; without
+/// it commits are authored `TurboVault <turbovault@localhost>`, never as the
+/// repository's `user.name`, so the agent's commits aren't taken for a
+/// person's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GitAuthor {
@@ -96,10 +97,11 @@ pub struct GitAuthor {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct VaultGitConfig {
-    /// Target branch for commits. `None` = use the repo's current HEAD branch.
+    /// The branch commits land on. A write is refused while another branch
+    /// is checked out. `None` = whichever branch HEAD is on.
     #[serde(default)]
     pub branch: Option<String>,
-    /// Commit author identity. `None` = repo's git config -> TurboVault default.
+    /// Commit author identity. `None` = `TurboVault <turbovault@localhost>`.
     #[serde(default)]
     pub author: Option<GitAuthor>,
     /// Default merge strategy for fan-out merge-back (`commit_transaction`).

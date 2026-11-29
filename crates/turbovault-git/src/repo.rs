@@ -39,6 +39,12 @@ pub struct VaultRepo {
     /// Optional post-commit hook fired inside the commit lock after the
     /// changeset is materialized. Plumbed for GWS.14 lazy GSU.
     pub(crate) commit_hook: Option<CommitHook>,
+    /// Who commits are authored and committed by: `(name, email)`, or
+    /// TurboVault's own identity when `None`.
+    pub(crate) author: Option<(String, String)>,
+    /// The branch commits must land on (its short name), when the vault's
+    /// configuration names one.
+    pub(crate) branch: Option<String>,
 }
 
 impl VaultRepo {
@@ -61,6 +67,8 @@ impl VaultRepo {
                 repo,
                 commit_locks,
                 commit_hook: None,
+                author: None,
+                branch: None,
             }),
             Err(e) if e.code() == git2::ErrorCode::NotFound => {
                 Err(Error::NotARepo(vault_root.to_path_buf()))
@@ -85,6 +93,38 @@ impl VaultRepo {
         let mut vr = Self::open_with_locks(vault_root, commit_locks)?;
         vr.commit_hook = Some(commit_hook);
         Ok(vr)
+    }
+
+    /// Author and commit as `name <email>` (a vault's `git.author`) instead
+    /// of `TurboVault <turbovault@localhost>`.
+    pub fn with_author(mut self, name: impl Into<String>, email: impl Into<String>) -> Self {
+        self.author = Some((name.into(), email.into()));
+        self
+    }
+
+    /// Commit only while `branch` (a short name, such as `main`: a vault's
+    /// `git.branch`) is checked out, and refuse to write otherwise.
+    pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
+        self.branch = Some(branch.into());
+        self
+    }
+
+    /// The branch ref a commit lands on: the one HEAD points at, which must
+    /// be the configured branch when there is one. Errors if HEAD is
+    /// detached, or on another branch than the configured one.
+    pub(crate) fn commit_ref(&self) -> Result<String> {
+        let refname = self.head_ref()?;
+        if let Some(branch) = &self.branch
+            && refname != format!("refs/heads/{branch}")
+        {
+            let checked_out = refname.strip_prefix("refs/heads/").unwrap_or(&refname);
+            return Err(Error::Core(turbovault_core::Error::config_error(format!(
+                "this vault commits to the branch `{branch}` (its git.branch setting), but \
+                 `{checked_out}` is checked out, so nothing was written. Check out `{branch}`, \
+                 or change git.branch, then write again"
+            ))));
+        }
+        Ok(refname)
     }
 
     /// Clone the shared commit-lock registry — handed to a scratch worktree's

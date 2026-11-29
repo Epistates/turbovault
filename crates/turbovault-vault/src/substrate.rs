@@ -702,19 +702,21 @@ fn run_plan(
     repo.commit_changeset(plan).map_err(git_err_to_core)
 }
 
-/// Translate a substrate error into the core error space. Ports
-/// `git_file_tools::git_err_to_core`: "changed underneath us" conflicts pass
-/// through as `ConcurrencyError` and a path that is not there as
-/// `FileNotFound`, so a caller can tell the two apart; everything else becomes
-/// a `ConfigError` describing the substrate failure.
+/// Translate a substrate error into the core error space. An error the
+/// caller can act on keeps its kind: "changed underneath us" as
+/// `ConcurrencyError`, a path that is not there as `FileNotFound`, a vault
+/// set up in a way the write can't go ahead in (the configured branch isn't
+/// checked out) as `ConfigError`, and a write the vault can't take (a path
+/// inside a submodule) as `ValidationError`. Everything else becomes an
+/// `Other` describing the substrate failure.
 fn git_err_to_core(e: turbovault_git::Error) -> Error {
     match e {
-        turbovault_git::Error::Core(turbovault_core::Error::ConcurrencyError { reason }) => {
-            Error::ConcurrencyError { reason }
-        }
-        turbovault_git::Error::Core(turbovault_core::Error::FileNotFound { path }) => {
-            Error::FileNotFound { path }
-        }
+        turbovault_git::Error::Core(
+            error @ (turbovault_core::Error::ConcurrencyError { .. }
+            | turbovault_core::Error::FileNotFound { .. }
+            | turbovault_core::Error::ConfigError { .. }
+            | turbovault_core::Error::ValidationError { .. }),
+        ) => error,
         other => Error::other(format!("git substrate error: {}", other)),
     }
 }

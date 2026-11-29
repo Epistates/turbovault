@@ -146,22 +146,17 @@ impl VaultRepo {
         Ok(self.git().find_blob(oid)?.content().to_vec())
     }
 
-    /// Author/committer signature.
-    ///
-    /// turbovault-ov7 / TV-004: defaults to the built-in
-    /// `TurboVault <turbovault@localhost>` identity so machine-authored
-    /// commits are visibly distinguishable from human commits in
-    /// `git log` / `git blame`. The previous behavior pulled the
-    /// operator's global `user.name` / `user.email` first, muddying
-    /// the audit trail and blocking "act only on bot commits"
-    /// automation.
-    ///
-    /// Per-vault override via `VaultGitConfig::author` is the
-    /// documented upgrade path (architecture §13.5); plumbing that
-    /// override into the substrate is a follow-up — until then this
-    /// is the single default.
-    fn author_signature(&self) -> Result<Signature<'static>> {
-        Ok(Signature::now("TurboVault", "turbovault@localhost")?)
+    /// Author/committer signature: the configured author
+    /// ([`VaultRepo::with_author`]), else `TurboVault <turbovault@localhost>`,
+    /// so machine-authored commits are told apart from a person's in
+    /// `git log` and `git blame`. The operator's own `user.name` is never
+    /// used: it made the agent's commits look like theirs.
+    pub(crate) fn author_signature(&self) -> Result<Signature<'static>> {
+        let (name, email) = match &self.author {
+            Some((name, email)) => (name.as_str(), email.as_str()),
+            None => ("TurboVault", "turbovault@localhost"),
+        };
+        Ok(Signature::now(name, email)?)
     }
 }
 
