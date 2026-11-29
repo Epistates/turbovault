@@ -728,6 +728,28 @@ impl LinkGraph {
         })
     }
 
+    /// Every note, in the order of [`Self::all_files`], and each link from
+    /// one note to another as their two positions in that list.
+    pub(crate) fn link_pairs(&self) -> (Vec<&PathBuf>, Vec<(u32, u32)>) {
+        let mut position = vec![u32::MAX; self.graph.node_bound()];
+        let mut paths = Vec::with_capacity(self.graph.node_count());
+        for idx in self.graph.node_indices() {
+            position[idx.index()] = paths.len() as u32;
+            paths.push(&self.graph[idx]);
+        }
+        let pairs = self
+            .graph
+            .edge_references()
+            .map(|edge| {
+                (
+                    position[edge.source().index()],
+                    position[edge.target().index()],
+                )
+            })
+            .collect();
+        (paths, pairs)
+    }
+
     /// Get all backlinks to a file (files that link to this file)
     pub fn backlinks(&self, path: &PathBuf) -> Result<Vec<(PathBuf, Vec<Link>)>> {
         if let Some(&target_idx) = self.path_index.get(path) {

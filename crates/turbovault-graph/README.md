@@ -13,6 +13,7 @@ The link graph of an Obsidian vault, and the health analysis built on it, for [T
 - **Attachments**: a link no note answers to may name a file that isn't a note. Give the graph the vault's listing of such files (`set_attachments`) and a link to one is valid when the file exists and broken when it doesn't; without a listing, a target with an attachment's extension is assumed to be there. The graph reads no files itself.
 - **Queries**: backlinks and forward links, related notes within N hops, orphans, cycles, connected components, degrees, and the broken links still waiting for a target.
 - **`HealthAnalyzer`** scores the graph from 0 to 100 and lists broken links (with suggested targets), orphans, dead ends, hubs and isolated clusters. Each list has its own cheap pass, so counting doesn't require the full analysis.
+- **Centrality**: `LinkGraph::centrality` measures betweenness (Brandes' algorithm), closeness (breadth-first search) and eigenvector centrality (power iteration) for every note, reading links in both directions. It is exact up to 2,000 notes; above that, betweenness and closeness are estimated from a fixed sample of notes and the result says so.
 
 ## Example
 

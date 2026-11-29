@@ -86,6 +86,12 @@ pub(crate) enum GraphReportKind {
 struct GraphReport {
     kind: GraphReportKind,
     items: GraphReportItems,
+    /// Present for `centrality` in a vault too large to measure exactly:
+    /// `betweenness` and `closeness` are then estimates, worked out from
+    /// this many sampled notes, the same ones on every call. Absent when
+    /// the figures are exact, and for every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampled_notes: Option<usize>,
 }
 
 /// The items of one report kind. `hubs` and `centrality` are ranked, most
@@ -106,14 +112,26 @@ enum GraphReportItems {
     BrokenLinks(Vec<BrokenLinkInfo>),
 }
 
+/// One note in the centrality ranking. Links count in both directions.
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct CentralityRank {
     rank: usize,
     file: String,
+    /// The three measures combined, each as a share of the vault's highest:
+    /// 0 to 1, and what the ranking is ordered by.
     score: f64,
+    /// The share of shortest paths between other notes that pass through
+    /// this one, 0 to 1. High for a note that joins groups of notes.
     betweenness: f64,
+    /// The share of other notes it can reach, over its average distance to
+    /// them in links, 0 to 1. High for a note few links from everything.
     closeness: f64,
+    /// How well linked the notes it is linked with are, 0 to 1, where the
+    /// vault's highest note has 1.
     eigenvector: f64,
+    /// `Central hub` (among the notes most often between others),
+    /// `Authority file` (linked with the best linked notes), `Highly
+    /// connected` (few links from everything) or `Peripheral`.
     interpretation: String,
 }
 
@@ -297,7 +315,7 @@ impl GraphProvider {
 
     /// One list about the vault's link graph.
     #[tool(
-        description = "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are (betweenness, closeness, eigenvector). `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
+        description = "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are, with each note's betweenness (how often it lies between other notes), closeness (how few links it is from the rest) and eigenvector centrality (how well linked its neighbors are); in a vault of more than 2,000 notes the first two are estimates from a sample, and `sampled_notes` says so. `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes or files that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
         title = "Graph Report",
         tags = ["read", "graph"],
         read_only = true,
@@ -329,6 +347,7 @@ impl GraphProvider {
         let request = PageRequest::new(offset, limit, default, MAX_REPORT_ITEMS);
         let mut warnings = Vec::new();
         let mut next_steps: Vec<&str> = Vec::new();
+        let mut sampled_notes = None;
 
         let (items, page) = match kind {
             GraphReportKind::Hubs => {
@@ -363,6 +382,15 @@ impl GraphProvider {
                     .transpose()
                     .map_err(|error| McpError::internal(error.to_string()))?
                     .unwrap_or_default();
+                sampled_notes = ranking
+                    .get("sampled_notes")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|sampled| sampled as usize);
+                if let Some(sampled) = sampled_notes {
+                    warnings.push(format!(
+                        "betweenness and closeness are estimates from {sampled} sampled notes: this vault is too large to measure them exactly"
+                    ));
+                }
                 let (rankings, page) = request.slice(rankings);
                 (GraphReportItems::Centrality(rankings), page)
             }
@@ -422,9 +450,13 @@ impl GraphProvider {
             }
         };
 
+        let report = GraphReport {
+            kind,
+            items,
+            sampled_notes,
+        };
         let mut response =
-            StandardResponse::new(vault_name, "graph_report", GraphReport { kind, items })
-                .with_next_steps(&next_steps);
+            StandardResponse::new(vault_name, "graph_report", report).with_next_steps(&next_steps);
         for warning in warnings {
             response = response.with_warning(warning);
         }

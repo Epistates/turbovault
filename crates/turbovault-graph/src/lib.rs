@@ -10,6 +10,7 @@
 //! - Orphan detection
 //! - Cycle detection
 //! - Graph statistics
+//! - Centrality (betweenness, closeness, eigenvector)
 //! - Vault health analysis
 //! - Broken link detection
 //!
@@ -53,6 +54,7 @@
 //! - **Forward Links**: Find all notes linked from a given note
 //! - **Related Notes**: Discover related notes through BFS traversal
 //! - **Orphans**: Find isolated notes with no links in or out
+//! - **Centrality**: [`LinkGraph::centrality`], see the [`centrality`] module
 //!
 //! ### Vault Health Metrics
 //!
@@ -100,6 +102,7 @@
 //!
 //! - [`graph`] - Main LinkGraph implementation
 //! - [`health`] - Vault health analysis
+//! - [`centrality`] - Betweenness, closeness and eigenvector centrality
 //!
 //! ## Performance Characteristics
 //!
@@ -111,17 +114,21 @@
 //! - Orphan detection: O(n)
 //! - Cycle detection: O(n + m)
 //! - Health analysis: O(n + m)
+//! - Centrality: O(n (n + m)) up to 2,000 notes, O(n + m) above
 
 #![warn(missing_docs, unreachable_pub)]
 
+pub mod centrality;
 pub mod graph;
 pub mod health;
 
+pub use centrality::{Centrality, EXACT_CENTRALITY_LIMIT, NoteCentrality};
 pub use graph::{GraphStats, LinkGraph};
 pub use health::{AnalysisConfig, BrokenLink, HealthAnalyzer, HealthCounts, HealthReport};
 
 /// The graph types, for a glob import.
 pub mod prelude {
+    pub use crate::centrality::{Centrality, NoteCentrality};
     pub use crate::graph::{GraphStats, LinkGraph};
     pub use crate::health::{
         AnalysisConfig, BrokenLink, HealthAnalyzer, HealthCounts, HealthReport,
