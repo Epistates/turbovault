@@ -10,9 +10,13 @@ impl VaultManager {
     /// The plan's paths stay claimed across the apply and the sync so a
     /// concurrent freshness sweep cannot catch this write half-applied and
     /// republish it as somebody else's ([`WriteClaim`]).
-    pub(super) async fn apply_through_substrate(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
+    pub(super) async fn apply_through_substrate(
+        &self,
+        plan: &ChangePlan,
+        moves: &[(String, String)],
+    ) -> Result<ApplyOutcome> {
         ensure_plain_relative_paths(plan)?;
-        self.check_allowed_operations(plan)?;
+        self.check_allowed_operations(plan, moves)?;
         let outcome = {
             let _claim = WriteClaim::new(&self.write_claims, plan.touched_paths());
             let outcome = self.substrate.apply(plan).await?;
@@ -32,12 +36,31 @@ impl VaultManager {
     /// move is: a remove whose bytes the plan writes under another path is
     /// one, and both halves need `move` rather than `write` and `delete`. The
     /// bytes are matched through the precondition every such move carries
-    /// for its source.
-    pub(super) fn check_allowed_operations(&self, plan: &ChangePlan) -> Result<()> {
+    /// for its source. A move that rewrites the note's own links writes
+    /// other bytes than it removes, so the caller names it in `moves`
+    /// ([`Self::apply_changes_with_moves`]).
+    pub(super) fn check_allowed_operations(
+        &self,
+        plan: &ChangePlan,
+        moves: &[(String, String)],
+    ) -> Result<()> {
         let vault = self.config.default_vault()?;
         if vault.allowed_operations.is_none() || vault.permits("all") {
             return Ok(());
         }
+
+        // A named move counts only if the plan holds both of its halves.
+        let changes_path = |wanted: &str, removes: bool| {
+            plan.changes.iter().any(|change| match change {
+                Change::Upsert { path, .. } => !removes && path == wanted,
+                Change::Remove { path } => removes && path == wanted,
+                Change::Rename { .. } => false,
+            })
+        };
+        let moves: Vec<&(String, String)> = moves
+            .iter()
+            .filter(|(from, to)| changes_path(from, true) && changes_path(to, false))
+            .collect();
 
         // The bytes each removed path is held to, and the bytes each upsert
         // writes. A remove and an upsert with the same bytes are one move.
@@ -69,6 +92,8 @@ impl VaultManager {
         let mut needed = std::collections::BTreeSet::new();
         for change in &plan.changes {
             needed.insert(match change {
+                Change::Upsert { path, .. } if moves.iter().any(|(_, to)| to == path) => "move",
+                Change::Remove { path } if moves.iter().any(|(from, _)| from == path) => "move",
                 Change::Upsert { content, .. }
                     if !removed_tokens.is_empty()
                         && removed_tokens.contains(self.hash_bytes(content)?.as_str()) =>
@@ -210,7 +235,7 @@ impl VaultManager {
     /// Claiming the paths, indexing, and firing the change-listener all live
     /// in [`Self::apply_through_substrate`], which every mutation shares.
     pub(super) async fn apply_one(&self, plan: &ChangePlan) -> Result<()> {
-        let outcome = self.apply_through_substrate(plan).await?;
+        let outcome = self.apply_through_substrate(plan, &[]).await?;
         outcome.into_result().map(|_| ())
     }
 
@@ -233,11 +258,36 @@ impl VaultManager {
     /// batch reports the partial per-operation instead. A whole-plan abort
     /// (a stale precondition, or any git failure) is still a hard `Err` with
     /// nothing written.
-    #[instrument(skip(self, plan), fields(changes = plan.changes.len()), name = "vault_apply_changes")]
     pub async fn apply_changes(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
+        self.apply_changes_with_moves(plan, &[]).await
+    }
+
+    /// [`Self::apply_changes`] for a plan that moves notes by writing each
+    /// at its new path and removing it from its old one. A move that
+    /// rewrites the note's own links has to be written that way, since the
+    /// bytes change on the way. `moves` names each such pair as
+    /// `(from, to)`, and where the plan holds both halves of one, they need
+    /// the `move` operation, as a rename does, rather than `write` and
+    /// `delete`. It changes nothing else about how the plan is applied.
+    #[instrument(skip(self, plan, moves), fields(changes = plan.changes.len()), name = "vault_apply_changes")]
+    pub async fn apply_changes_with_moves(
+        &self,
+        plan: &ChangePlan,
+        moves: &[(String, String)],
+    ) -> Result<ApplyOutcome> {
+        let resolve = |path: &String| -> Result<String> {
+            Ok(self.relative_path(&self.resolve_path(Path::new(path))?))
+        };
+        let mut resolved_moves = Vec::with_capacity(moves.len());
+        for (from, to) in moves {
+            resolved_moves.push((resolve(from)?, resolve(to)?));
+        }
         match self.resolved_plan(plan)? {
-            Some(resolved) => self.apply_through_substrate(&resolved).await,
-            None => self.apply_through_substrate(plan).await,
+            Some(resolved) => {
+                self.apply_through_substrate(&resolved, &resolved_moves)
+                    .await
+            }
+            None => self.apply_through_substrate(plan, &resolved_moves).await,
         }
     }
 

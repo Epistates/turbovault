@@ -309,7 +309,7 @@ async fn the_substrate_entry_refuses_paths_that_are_not_plain() {
 
     for path in ["../x.md", "./x.md", "a/../x.md", "/abs.md", ""] {
         let plan = ChangePlan::new("raw").upsert(path, "x");
-        let refused = manager.apply_through_substrate(&plan).await;
+        let refused = manager.apply_through_substrate(&plan, &[]).await;
         assert!(
             matches!(refused, Err(Error::InvalidPath { .. })),
             "{path:?}: {refused:?}"
@@ -320,7 +320,7 @@ async fn the_substrate_entry_refuses_paths_that_are_not_plain() {
         .expect_absent("../x.md");
     assert!(
         manager
-            .apply_through_substrate(&precondition)
+            .apply_through_substrate(&precondition, &[])
             .await
             .is_err()
     );
@@ -706,6 +706,59 @@ async fn allowed_operations_is_checked_per_kind_of_change() {
         .remove("other.md");
     assert!(manager.apply_changes(&move_and_delete).await.is_err());
     assert!(temp_dir.path().join("other.md").exists());
+}
+
+/// A move that changes the note on the way (its own links are rewritten)
+/// writes other bytes than it removes, so the bytes can't show it is a move.
+/// The caller names it, and it then needs `move`, not `write` and `delete`.
+/// A name without both halves in the plan allows nothing.
+#[tokio::test]
+async fn a_named_move_needs_the_move_operation() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("a.md"), "See [[a]].\n").unwrap();
+    std::fs::write(temp_dir.path().join("other.md"), "# Other\n").unwrap();
+    let manager = manager_with_vault(temp_dir.path(), |vault| {
+        vault.allowed_operations = Some(["read".to_string(), "move".to_string()].into());
+    });
+    manager.initialize().await.unwrap();
+    let token = manager.hash_bytes(b"See [[a]].\n").unwrap();
+    let moved = ChangePlan::new("move")
+        .upsert("b.md", b"See [[b]].\n".to_vec())
+        .expect_blob("a.md", token)
+        .remove("a.md");
+    let pair = [("a.md".to_string(), "b.md".to_string())];
+
+    // Unnamed, it reads as a write and a delete.
+    assert!(manager.apply_changes(&moved).await.is_err());
+    assert!(temp_dir.path().join("a.md").exists());
+
+    // Naming a move doesn't cover a delete or a write that isn't its half.
+    let delete = ChangePlan::new("rm").remove("other.md");
+    assert!(
+        manager
+            .apply_changes_with_moves(&delete, &[("other.md".to_string(), "gone.md".to_string())])
+            .await
+            .is_err()
+    );
+    let write = ChangePlan::new("add").upsert("b.md", b"# B\n".to_vec());
+    assert!(
+        manager
+            .apply_changes_with_moves(&write, &pair)
+            .await
+            .is_err()
+    );
+
+    manager
+        .apply_changes_with_moves(&moved, &pair)
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+    assert!(!temp_dir.path().join("a.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("b.md")).unwrap(),
+        "See [[b]].\n"
+    );
 }
 
 /// A vault's own `max_file_size` and `excluded_paths` apply to it, and

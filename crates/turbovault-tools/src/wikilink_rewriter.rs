@@ -226,6 +226,159 @@ pub(crate) fn rewrite_links_to_moved(
     })
 }
 
+/// What [`rewrite_own_links`] asks about the links a moved note holds
+/// itself. The answers are the link graph's and the vault's, which the
+/// rewriter doesn't hold.
+pub(crate) struct OwnLinks<'a> {
+    /// The move. [`Moved::name_reaches_it`] is for the note's new name
+    /// written in the note itself.
+    pub moved: Moved<'a>,
+    /// The vault path of the note a link target written in the moved note
+    /// resolved to before the move, read from where the note was.
+    pub before: &'a dyn Fn(&str) -> Option<String>,
+    /// The same once the note has moved, read from where it is now.
+    pub after: &'a dyn Fn(&str) -> Option<String>,
+    /// Whether a vault path names a file that is there. Asked only about
+    /// the paths [`folder_relative_candidates`] lists.
+    pub exists: &'a dyn Fn(&str) -> bool,
+}
+
+/// The content of a moved note with its own links brought along:
+///
+/// - a link to the note itself, by its old name or path, takes the new one
+///   (`[[old#Part]]` in `old.md` would name nothing once it is `new.md`);
+/// - a link written as a path from the note's folder (`./sib.md`,
+///   `../top.md`, or `sub/deep.md` where that names a file from the folder)
+///   is written from the new folder, so it names the same file;
+/// - a link by name that would mean another note from the new place (the
+///   name is shared, and which note it means can depend on where the link
+///   is) takes the vault path of the note it meant.
+///
+/// Everything else is left as written: a name that is one note's alone, or
+/// a path from the vault root, means the same wherever the note is.
+pub(crate) fn rewrite_own_links(content: &str, own: &OwnLinks) -> String {
+    let old_parts = parts_of(own.moved.old);
+    let new_path = strip_md(own.moved.new);
+    let old_dir = folder_of(own.moved.old);
+    let new_dir = folder_of(own.moved.new);
+    let links = links_in(content);
+    repath(content, &links, |written| {
+        let target = written.path;
+        let before = (own.before)(target);
+        if before.as_deref() == Some(own.moved.old) {
+            return moved_path_between(
+                written,
+                Some(&old_dir),
+                Some(&new_dir),
+                &old_parts,
+                &new_path,
+                own.moved.name_reaches_it,
+            );
+        }
+        if old_dir != new_dir
+            && let Some(rebased) = rebased_path(written, &old_dir, &new_dir, own.exists)
+        {
+            return (rebased != target).then_some(rebased);
+        }
+        // A link by name, to another note.
+        let before = before?;
+        if (own.after)(target).as_deref() == Some(before.as_str()) {
+            return None;
+        }
+        let extension = if has_md_extension(target.trim_end()) {
+            ".md"
+        } else {
+            ""
+        };
+        Some(format!("{}{extension}", strip_md(&before)))
+    })
+}
+
+/// The vault paths the Markdown links in the note at `vault_path` name if
+/// read as paths from the note's own folder: `sub/deep.md` in `wiki/old.md`
+/// names `wiki/sub/deep.md`. Such a link is a path from the folder only if
+/// that file exists; otherwise it is a path from the vault root, or a name.
+/// The caller checks which, and answers [`OwnLinks::exists`] with it.
+pub(crate) fn folder_relative_candidates(content: &str, vault_path: &str) -> Vec<String> {
+    let dir = folder_of(vault_path);
+    links_in(content)
+        .iter()
+        .filter(|link| !is_wikilink(content, link))
+        .filter_map(|link| {
+            let path = link.target.split('#').next().unwrap_or_default();
+            let path = unescape_link_path(path);
+            (names_folders(&path) && !is_dotted(&path) && !path.starts_with('/'))
+                .then(|| from_folder(&dir, &path))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Where a link written as a path from the folder `old_dir` points when it
+/// is written from `new_dir` instead. `None` for a link that isn't such a
+/// path: a name, a path from the vault root, or a path with folders in it
+/// that names no file from `old_dir`.
+fn rebased_path(
+    written: &Written,
+    old_dir: &[&str],
+    new_dir: &[&str],
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let path = if written.markdown {
+        unescape_link_path(written.path)
+    } else {
+        std::borrow::Cow::Borrowed(written.path)
+    };
+    if path.starts_with('/') {
+        return None;
+    }
+    let named = from_folder(old_dir, &path)?;
+    if !is_dotted(&path) && !(written.markdown && names_folders(&path) && exists(&named)) {
+        return None;
+    }
+    let relative = relative_path(new_dir, &named);
+    Some(if path.starts_with("./") && !relative.starts_with("../") {
+        format!("./{relative}")
+    } else {
+        relative
+    })
+}
+
+/// Whether a link path is written relative to its note's folder in so many
+/// words.
+fn is_dotted(path: &str) -> bool {
+    path.starts_with("./") || path.starts_with("../")
+}
+
+/// Whether a link path has a folder in it, rather than being a name alone.
+fn names_folders(path: &str) -> bool {
+    path.trim_matches('/').contains('/')
+}
+
+/// The vault path `path` names when read from the folder `dir`, or `None`
+/// when its `..` climb out of the vault.
+fn from_folder(dir: &[&str], path: &str) -> Option<String> {
+    let mut named: Vec<&str> = dir.to_vec();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                named.pop()?;
+            }
+            segment => named.push(segment),
+        }
+    }
+    Some(named.join("/"))
+}
+
+/// Whether `link` is written as a wikilink or embed, `[[x]]` or `![[x]]`.
+fn is_wikilink(content: &str, link: &Link) -> bool {
+    let end = link.position.offset + link.position.length;
+    content
+        .get(link.position.offset..end)
+        .is_some_and(|span| open_bracket(span).is_some())
+}
+
 /// The folders a vault path's file is in, outermost first.
 fn folder_of(vault_path: &str) -> Vec<&str> {
     let mut folder: Vec<&str> = vault_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -483,6 +636,27 @@ fn moved_path(
     new_path: &str,
     name_reaches_it: bool,
 ) -> Option<String> {
+    moved_path_between(
+        written,
+        source_dir,
+        source_dir,
+        old_parts,
+        new_path,
+        name_reaches_it,
+    )
+}
+
+/// [`moved_path`] for a link in a note that is itself moving: the link was
+/// written to be read from `read_dir`, and is rewritten to be read from
+/// `write_dir`. For every other note the two are the same folder.
+fn moved_path_between(
+    written: &Written,
+    read_dir: Option<&[&str]>,
+    write_dir: Option<&[&str]>,
+    old_parts: &[String],
+    new_path: &str,
+    name_reaches_it: bool,
+) -> Option<String> {
     let path = written.path;
     let parts = normalize_link_target(path)?;
     let names_old = if parts.len() == 1 {
@@ -514,11 +688,11 @@ fn moved_path(
     }
 
     let dotted = path.starts_with("./") || path.starts_with("../");
-    let from_source = source_dir.is_some_and(|dir| resolve_from(dir, path) == old_parts);
+    let from_source = read_dir.is_some_and(|dir| resolve_from(dir, path) == old_parts);
     Some(if path.starts_with('/') {
         format!("/{new_path}{extension}")
     } else if dotted || (parts.len() > 1 && from_source) {
-        let relative = relative_path(source_dir?, &format!("{new_path}{extension}"));
+        let relative = relative_path(write_dir?, &format!("{new_path}{extension}"));
         if path.starts_with("./") && !relative.starts_with("../") {
             format!("./{relative}")
         } else {
@@ -1008,6 +1182,105 @@ mod tests {
         assert_eq!(
             rewrite_links_to_moved("index.md", content, &links, &moved(false)),
             "[[Projects/B/README]] [[Projects/B/README#Part|shown]] ![[Projects/B/README.md]] [n](Projects/B/README.md) [p](Projects/B/README.md) [[Projects/B/README]]"
+        );
+    }
+
+    // ==================== A moved note's own links ====================
+
+    /// `rewrite_own_links` for a vault of `notes` (vault paths), where a
+    /// name means the note of that name and a path the note at that path.
+    fn own_links(content: &str, old: &str, new: &str, notes: &[&str]) -> String {
+        let resolve = |from: &str, moved_to: Option<&str>, target: &str| -> Option<String> {
+            let path = target.trim_start_matches('/');
+            let dotted = is_dotted(path);
+            let wanted = if dotted {
+                from_folder(&folder_of(from), path)?
+            } else {
+                path.to_string()
+            };
+            let wanted = strip_md(&wanted).to_lowercase();
+            notes
+                .iter()
+                .map(|note| match moved_to {
+                    Some(to) if *note == old => to,
+                    _ => note,
+                })
+                .find(|note| {
+                    let note = strip_md(note).to_lowercase();
+                    if dotted || wanted.contains('/') {
+                        note == wanted
+                    } else {
+                        basename(&note) == wanted
+                    }
+                })
+                .map(|note| note.to_string())
+        };
+        rewrite_own_links(
+            content,
+            &OwnLinks {
+                moved: Moved {
+                    old,
+                    new,
+                    name_reaches_it: true,
+                },
+                before: &|target| resolve(old, None, target),
+                after: &|target| resolve(new, Some(new), target),
+                exists: &|path| notes.contains(&path),
+            },
+        )
+    }
+
+    #[test]
+    fn a_moved_notes_links_to_itself_take_its_new_name() {
+        let content =
+            "See [[old#Part]], [[wiki/old|me]], [above](old.md#Part) and [here](./old.md).";
+        assert_eq!(
+            own_links(content, "wiki/old.md", "wiki/new.md", &["wiki/old.md"]),
+            "See [[new#Part]], [[wiki/new|me]], [above](new.md#Part) and [here](./new.md)."
+        );
+        assert_eq!(
+            own_links(
+                content,
+                "wiki/old.md",
+                "archive/2024/new.md",
+                &["wiki/old.md"]
+            ),
+            "See [[new#Part]], [[archive/2024/new|me]], [above](new.md#Part) and [here](./new.md)."
+        );
+    }
+
+    #[test]
+    fn a_moved_notes_relative_links_are_written_from_its_new_folder() {
+        let notes = [
+            "wiki/old.md",
+            "wiki/sib.md",
+            "top.md",
+            "wiki/sub/deep.md",
+            "other/far.md",
+        ];
+        let content = "[s](./sib.md) [p](../top.md) [c](sub/deep.md#Part) [v](other/far.md) [n](sib.md) [[sib]] [[../top]]";
+        assert_eq!(
+            own_links(content, "wiki/old.md", "archive/2024/new.md", &notes),
+            "[s](../../wiki/sib.md) [p](../../top.md) [c](../../wiki/sub/deep.md#Part) [v](other/far.md) [n](sib.md) [[sib]] [[../../top]]"
+        );
+        // Up a folder: the paths get shorter, and `./` stays where it was.
+        assert_eq!(
+            own_links(content, "wiki/old.md", "new.md", &notes),
+            "[s](./wiki/sib.md) [p](top.md) [c](wiki/sub/deep.md#Part) [v](other/far.md) [n](sib.md) [[sib]] [[top]]"
+        );
+        // A rename in place moves no relative link.
+        assert_eq!(
+            own_links(content, "wiki/old.md", "wiki/new.md", &notes),
+            content
+        );
+    }
+
+    #[test]
+    fn folder_relative_candidates_are_markdown_paths_with_folders() {
+        let content = "[a](sub/deep.md#Part) [b](My%20Dir/x.md) [c](./sib.md) [d](sib.md) [[sub/wiki]] [e](/root/x.md)";
+        assert_eq!(
+            folder_relative_candidates(content, "wiki/old.md"),
+            ["wiki/sub/deep.md", "wiki/My Dir/x.md"]
         );
     }
 

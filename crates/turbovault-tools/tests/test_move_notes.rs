@@ -603,3 +603,198 @@ async fn a_link_by_name_stays_a_name_when_the_name_is_the_notes_alone() {
 
     assert_eq!(read(&dir, "index.md"), "See [[new]] and [o](new.md).\n");
 }
+
+// ==================== The moved note's own links ====================
+
+/// Vault-relative paths of the notes `path` links to, sorted.
+async fn forward_links(manager: &VaultManager, path: &str) -> Vec<String> {
+    let mut targets: Vec<String> = manager
+        .get_forward_links(Path::new(path))
+        .await
+        .unwrap()
+        .iter()
+        .map(|target| manager.relative_path(target))
+        .collect();
+    targets.sort();
+    targets
+}
+
+/// `[[old#Part]]` and `[above](old.md#Part)` inside `old.md` name nothing
+/// once the note is `new.md`. They follow the rename like any other link to
+/// it.
+#[tokio::test]
+async fn a_moved_notes_links_to_itself_follow_it() {
+    let (dir, manager) = vault(&[(
+        "wiki/old.md",
+        "# Old\n\n## Part\n\nSee [[old#Part]] and [above](old.md#Part).\n",
+    )])
+    .await;
+    assert!(broken_links(&manager).await.is_empty());
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("wiki/old.md", "wiki/new.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read(&dir, "wiki/new.md"),
+        "# Old\n\n## Part\n\nSee [[new#Part]] and [above](new.md#Part).\n"
+    );
+    assert!(broken_links(&manager).await.is_empty());
+}
+
+/// A link written as a path from the note's folder is written from the new
+/// folder, so it names the same file. Left as written, `./sib.md` and
+/// `../top.md` named other files from the new place, or none.
+#[tokio::test]
+async fn a_moved_notes_relative_links_are_rebased() {
+    let (dir, manager) = vault(&[
+        (
+            "wiki/old.md",
+            "[sibling](./sib.md), [parent](../top.md), [child](sub/deep.md), [image](./img/a.png)\n",
+        ),
+        ("wiki/sib.md", "# sib\n"),
+        ("top.md", "# top\n"),
+        ("wiki/sub/deep.md", "# deep\n"),
+        ("wiki/img/a.png", "not really a picture"),
+    ])
+    .await;
+    let before = forward_links(&manager, "wiki/old.md").await;
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("wiki/old.md", "archive/2024/new.md", None, None, "move")
+        .await
+        .unwrap();
+
+    let moved = read(&dir, "archive/2024/new.md");
+    assert_eq!(
+        moved,
+        "[sibling](../../wiki/sib.md), [parent](../../top.md), [child](../../wiki/sub/deep.md), [image](../../wiki/img/a.png)\n"
+    );
+    // Plain path arithmetic, as any Markdown reader does it: each
+    // destination names a file from the note's new folder.
+    for link in turbovault_parser::parse_markdown_links(&moved) {
+        let named = dir.path().join("archive/2024").join(&link.target);
+        assert!(named.exists(), "{} names no file", link.target);
+    }
+    assert_eq!(forward_links(&manager, "archive/2024/new.md").await, before);
+}
+
+/// The link graph reads `../x/notes.md` from the folder of the note it is
+/// in. Carried to another folder as written, it named another note.
+#[tokio::test]
+async fn a_moved_note_still_links_to_the_same_notes() {
+    let (dir, manager) = vault(&[
+        ("projects/x/notes.md", "# The project's notes\n"),
+        ("x/notes.md", "# Some other notes\n"),
+        ("projects/y/src.md", "See [the notes](../x/notes.md).\n"),
+    ])
+    .await;
+    assert_eq!(
+        forward_links(&manager, "projects/y/src.md").await,
+        ["projects/x/notes.md"]
+    );
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("projects/y/src.md", "archive/src.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read(&dir, "archive/src.md"),
+        "See [the notes](../projects/x/notes.md).\n"
+    );
+    assert_eq!(
+        forward_links(&manager, "archive/src.md").await,
+        ["projects/x/notes.md"]
+    );
+}
+
+/// A link by name in the moved note means the note it meant before, even
+/// when the move gives the moved note that very name in a place the name
+/// alone would now resolve to.
+#[tokio::test]
+async fn a_moved_notes_link_by_name_keeps_meaning_the_same_note() {
+    let (dir, manager) = vault(&[
+        ("docs/README.md", "# Docs\n"),
+        (
+            "z/notes.md",
+            "Start with [[README]] and [the readme](README.md).\n",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        forward_links(&manager, "z/notes.md").await,
+        ["docs/README.md"]
+    );
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("z/notes.md", "README.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        forward_links(&manager, "README.md").await,
+        ["docs/README.md"],
+        "{}",
+        read(&dir, "README.md")
+    );
+}
+
+/// A move that rewrites the note's own links writes other bytes than it
+/// removes. It is still a move, and needs the `move` operation, not `delete`.
+#[tokio::test]
+async fn a_move_that_rewrites_the_notes_own_links_needs_only_move_and_write() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("old.md"), "See [[old#Part]].\n").unwrap();
+    let mut config = ConfigProfile::Development.create_config();
+    let mut vault = VaultConfig::builder("test", dir.path()).build().unwrap();
+    vault.allowed_operations = Some(["read".to_string(), "move".to_string()].into());
+    config.vaults.push(vault);
+    let manager = VaultManager::new(config).unwrap();
+    manager.initialize().await.unwrap();
+
+    BatchTools::new(Arc::new(manager))
+        .move_file_with_link_updates("old.md", "new.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(read(&dir, "new.md"), "See [[new#Part]].\n");
+    assert!(!dir.path().join("old.md").exists());
+}
+
+/// On a Git vault the note's own links change in the same commit as the
+/// move.
+#[tokio::test]
+async fn a_git_move_carries_the_notes_own_links_in_one_commit() {
+    let (dir, manager) = vault_on(
+        WriteBackend::Git,
+        &[
+            ("wiki/old.md", "See [[old#Part]] and [s](./sib.md).\n"),
+            ("wiki/sib.md", "# sib\n"),
+        ],
+    )
+    .await;
+
+    BatchTools::new(manager)
+        .move_file_with_link_updates("wiki/old.md", "archive/new.md", None, None, "move old")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read(&dir, "archive/new.md"),
+        "See [[new#Part]] and [s](../wiki/sib.md).\n"
+    );
+    let repo = git2::Repository::open(dir.path()).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.message().ok(), Some("move old"));
+    assert_eq!(head.parent_count(), 1);
+    let tree = head.tree().unwrap();
+    let committed = tree.get_path(Path::new("archive/new.md")).unwrap();
+    let blob = repo.find_blob(committed.id()).unwrap();
+    assert_eq!(
+        std::str::from_utf8(blob.content()).unwrap(),
+        "See [[new#Part]] and [s](../wiki/sib.md).\n"
+    );
+    assert!(tree.get_path(Path::new("wiki/old.md")).is_err());
+}

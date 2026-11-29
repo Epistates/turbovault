@@ -78,12 +78,16 @@ impl BatchTools {
         // envelope — NOT propagated as a hard error — preserving the pre-M4d
         // wire shape (R10): the batch tool call itself succeeds and the caller
         // inspects `success`/`errors`.
-        let (mut plan, op_spans) = match self.plan_with_op_spans(&operations).await {
+        let Planned {
+            mut plan,
+            spans: op_spans,
+            moves,
+        } = match self.plan_with_op_spans(&operations).await {
             Ok(planned) => planned,
             Err(e) => return Ok(failed_batch(total, e, transaction_id, started)),
         };
         plan.message = message.to_string();
-        let outcome = match self.manager.apply_changes(&plan).await {
+        let outcome = match self.manager.apply_changes_with_moves(&plan, &moves).await {
             Ok(outcome) => outcome,
             Err(e) => return Ok(failed_batch(total, e, transaction_id, started)),
         };
@@ -159,7 +163,7 @@ impl BatchTools {
     /// (turbovault-0g4.5): a path may be mutated by at most one operation
     /// per batch.
     pub async fn plan(&self, operations: &[BatchOperation]) -> Result<ChangePlan> {
-        Ok(self.plan_with_op_spans(operations).await?.0)
+        Ok(self.plan_with_op_spans(operations).await?.plan)
     }
 
     /// [`Self::plan`] plus, per operation, the half-open range of
@@ -170,17 +174,15 @@ impl BatchTools {
     /// the plan actually touches, including the link-rewrite upserts a
     /// `MoveNote`/`DeleteNote` discovers from the link graph and never
     /// declares itself — TV-016).
-    async fn plan_with_op_spans(
-        &self,
-        operations: &[BatchOperation],
-    ) -> Result<(ChangePlan, Vec<Range<usize>>)> {
+    async fn plan_with_op_spans(&self, operations: &[BatchOperation]) -> Result<Planned> {
         let mut plan = ChangePlan::new(format!("batch_execute ({} ops)", operations.len()));
         let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut op_spans = Vec::with_capacity(operations.len());
+        let mut moves = Vec::new();
 
         for (idx, op) in operations.iter().enumerate() {
             let before_changes = plan.changes.len();
-            plan = self.translate_op(plan, op).await?;
+            plan = self.translate_op(plan, op, &mut moves).await?;
             op_spans.push(before_changes..plan.changes.len());
             // Every operation is planned from the notes as they are before
             // the batch, so two that change one file would each overwrite
@@ -205,7 +207,11 @@ impl BatchTools {
             seen_paths.extend(own);
         }
 
-        Ok((plan, op_spans))
+        Ok(Planned {
+            plan,
+            spans: op_spans,
+            moves,
+        })
     }
 
     /// Atomic move + inbound-wikilink rewrite, as a plan. Ports
@@ -222,8 +228,14 @@ impl BatchTools {
         let plan = ChangePlan::new(message.to_string());
         // `None` dest precondition = expect_absent (this builder's existing
         // clobber-guard behavior; qae.6.4 adds the dest axis at the batch op only).
+        let request = MoveRequest {
+            from,
+            to,
+            expected_hash,
+            dest_expected_hash: None,
+        };
         let (plan, _link_sources_updated) = self
-            .fold_move_with_links(plan, from, to, expected_hash, None)
+            .fold_move_with_links(plan, &request, &mut Vec::new())
             .await?;
         Ok(plan)
     }
@@ -263,19 +275,20 @@ impl BatchTools {
         message: &str,
     ) -> Result<Vec<String>> {
         self.manager.ensure_fresh_now().await;
+        let mut moves = Vec::new();
+        let request = MoveRequest {
+            from,
+            to,
+            expected_hash,
+            dest_expected_hash,
+        };
         let (plan, updated) = self
-            .fold_move_with_links(
-                ChangePlan::new(message.to_string()),
-                from,
-                to,
-                expected_hash,
-                dest_expected_hash,
-            )
+            .fold_move_with_links(ChangePlan::new(message.to_string()), &request, &mut moves)
             .await?;
         // A best-effort direct apply that stopped mid-plan comes back as `Ok`
         // carrying its error (M5 S2), so re-raise it rather than reporting a
         // half-rewritten move as a success.
-        let outcome = self.manager.apply_changes(&plan).await?;
+        let outcome = self.manager.apply_changes_with_moves(&plan, &moves).await?;
         stopped_partway(outcome, &format!("move of {from} to {to}"))?;
         Ok(updated)
     }
@@ -302,7 +315,14 @@ impl BatchTools {
 
     // -------- internals (ported from git_file_tools.rs) --------
 
-    async fn translate_op(&self, plan: ChangePlan, op: &BatchOperation) -> Result<ChangePlan> {
+    /// Fold `op` onto `plan`. A move that copies its note to the new path
+    /// and removes the old one is added to `moves` (see [`Planned::moves`]).
+    async fn translate_op(
+        &self,
+        plan: ChangePlan,
+        op: &BatchOperation,
+        moves: &mut Vec<(String, String)>,
+    ) -> Result<ChangePlan> {
         Ok(match op {
             BatchOperation::CreateNote {
                 path,
@@ -363,15 +383,14 @@ impl BatchTools {
                 dest_expected_hash,
                 update_backlinks,
             } => {
-                self.fold_move_note(
-                    plan,
+                let request = MoveRequest {
                     from,
                     to,
-                    expected_hash.as_deref(),
-                    dest_expected_hash.as_deref(),
-                    *update_backlinks,
-                )
-                .await?
+                    expected_hash: expected_hash.as_deref(),
+                    dest_expected_hash: dest_expected_hash.as_deref(),
+                };
+                self.fold_move_note(plan, &request, *update_backlinks, moves)
+                    .await?
             }
             BatchOperation::UpdateLinks {
                 file,
@@ -487,17 +506,12 @@ impl BatchTools {
     async fn fold_move_note(
         &self,
         plan: ChangePlan,
-        from: &str,
-        to: &str,
-        expected_hash: Option<&str>,
-        dest_expected_hash: Option<&str>,
+        request: &MoveRequest<'_>,
         update_backlinks: Option<bool>,
+        moves: &mut Vec<(String, String)>,
     ) -> Result<ChangePlan> {
         if update_backlinks.unwrap_or(true) {
-            Ok(self
-                .fold_move_with_links(plan, from, to, expected_hash, dest_expected_hash)
-                .await?
-                .0)
+            Ok(self.fold_move_with_links(plan, request, moves).await?.0)
         } else {
             // Rename-only: the links to the note are left as they are. One
             // rename, as `move_note` makes without link updates: the note is
@@ -505,14 +519,14 @@ impl BatchTools {
             // moves as it is rather than as it was when this was planned.
             // It is still held to the content read here, like every other
             // operation in a batch.
-            let content = self.read_file(from).await?;
-            let ends = self.move_ends(from, to)?;
-            let read = self.version_read(&ends.from, content.as_bytes(), expected_hash)?;
+            let content = self.read_file(request.from).await?;
+            let ends = self.move_ends(request.from, request.to)?;
+            let read = self.version_read(&ends.from, content.as_bytes(), request.expected_hash)?;
             let plan = rename_in_place(plan, &ends).expect_blob(ends.from.clone(), read);
             Ok(if ends.same_file {
                 plan
             } else {
-                apply_dest_precondition(plan, &ends.to, dest_expected_hash)
+                apply_dest_precondition(plan, &ends.to, request.dest_expected_hash)
             })
         }
     }
@@ -633,21 +647,28 @@ impl BatchTools {
     async fn fold_move_with_links(
         &self,
         plan: ChangePlan,
-        from: &str,
-        to: &str,
-        expected_from: Option<&str>,
-        dest_expected_hash: Option<&str>,
+        request: &MoveRequest<'_>,
+        moves: &mut Vec<(String, String)>,
     ) -> Result<(ChangePlan, Vec<String>)> {
-        use crate::wikilink_rewriter::{Moved, rewrite_links_to_moved};
+        use crate::wikilink_rewriter::{Moved, links_in, rewrite_links_to_moved};
 
-        let content = self.read_file(from).await?;
-        let ends = self.move_ends(from, to)?;
+        let content = self.read_file(request.from).await?;
+        let ends = self.move_ends(request.from, request.to)?;
         let (from, to, from_full) = (ends.from.as_str(), ends.to.as_str(), &ends.from_full);
-        // What the note's new name will mean once it is there, to each note
-        // that links to it.
-        let new_name =
-            turbovault_core::path_to_slash(Path::new(ends.to_full.file_stem().unwrap_or_default()));
-        let after = self.after_move(&ends, [new_name.as_str()]).await?;
+        // What names will mean once the note is at its new path: its own
+        // new name, to each note that links to it, and the targets of its
+        // own links, read from where it will be.
+        let new_name = ends.new_name();
+        let own_links = links_in(&content);
+        let after = self
+            .after_move(
+                &ends,
+                own_links
+                    .iter()
+                    .map(|link| link.target.as_str())
+                    .chain([new_name.as_str()]),
+            )
+            .await?;
 
         let backlink_paths = {
             let lg = self.manager.link_graph_flushed().await;
@@ -696,16 +717,20 @@ impl BatchTools {
         // The source is held to the content this move read, unless the caller
         // pinned it already: an edit that lands while the backlinks are being
         // read would otherwise be deleted with it.
-        let from_token = self.version_read(from, content.as_bytes(), expected_from)?;
+        let from_token = self.version_read(from, content.as_bytes(), request.expected_hash)?;
         // A rename by case is one file under a new name. Written as a copy
         // and a remove, it would write the note and then delete it.
         let mut plan = if ends.same_file {
+            // Its own links by name still reach it: names are matched
+            // without regard to case. They keep the old spelling.
             rename_in_place(plan, &ends).expect_blob(from, from_token)
         } else {
+            let moved = self.with_own_links_moved(&ends, &content, &after).await;
+            moves.push((from.to_string(), to.to_string()));
             let plan = plan
-                .upsert(to, content.into_bytes())
+                .upsert(to, moved.into_bytes())
                 .expect_blob(from, from_token);
-            apply_dest_precondition(plan, to, dest_expected_hash)
+            apply_dest_precondition(plan, to, request.dest_expected_hash)
         };
         for (rel_path, rewritten, hash) in &link_updates {
             plan = plan
@@ -872,6 +897,64 @@ impl BatchTools {
         })
     }
 
+    /// `content`, the note the move in `ends` carries, with its own links
+    /// brought along: links to itself, links written as paths from its old
+    /// folder, and links by name that would mean another note from its new
+    /// place. See [`crate::wikilink_rewriter::rewrite_own_links`].
+    async fn with_own_links_moved(
+        &self,
+        ends: &MoveEnds,
+        content: &str,
+        after: &AfterMove,
+    ) -> String {
+        use crate::wikilink_rewriter::{
+            Moved, OwnLinks, folder_relative_candidates, rewrite_own_links,
+        };
+
+        // A path with folders in it is a path from the note's folder only
+        // if it names a file from there, with or without the `.md` a link
+        // may leave off.
+        let mut from_its_folder = std::collections::HashSet::new();
+        for candidate in folder_relative_candidates(content, &ends.from) {
+            for path in [candidate.clone(), format!("{candidate}.md")] {
+                let there = match self.manager.resolve_path(Path::new(&path)) {
+                    Ok(resolved) => tokio::fs::metadata(&resolved)
+                        .await
+                        .is_ok_and(|metadata| metadata.is_file()),
+                    Err(_) => false,
+                };
+                if there {
+                    from_its_folder.insert(candidate.clone());
+                }
+            }
+        }
+
+        let lg = self.manager.link_graph_flushed().await;
+        let graph = lg.read().await;
+        rewrite_own_links(
+            content,
+            &OwnLinks {
+                moved: Moved {
+                    old: &ends.from,
+                    new: &ends.to,
+                    name_reaches_it: after.reaches_moved(&ends.to_full, &ends.new_name()),
+                },
+                before: &|target| {
+                    graph
+                        .resolve_from(&ends.from_full, target)
+                        .map(|note| self.manager.relative_path(note))
+                },
+                after: &|target| {
+                    after
+                        .graph
+                        .resolve_from(&ends.to_full, target)
+                        .map(|note| self.manager.relative_path(note))
+                },
+                exists: &|path| from_its_folder.contains(path),
+            },
+        )
+    }
+
     /// What link targets will resolve to once the move in `ends` has
     /// happened, for the targets in `texts`.
     ///
@@ -1019,6 +1102,30 @@ impl BatchTools {
     }
 }
 
+/// A move as its caller asks for it.
+struct MoveRequest<'a> {
+    /// Path of the file to move, as the caller wrote it.
+    from: &'a str,
+    /// Path to move it to, as the caller wrote it.
+    to: &'a str,
+    /// The source's `expected_hash`, a hash or a sentinel.
+    expected_hash: Option<&'a str>,
+    /// The destination's guard, decoded by [`apply_dest_precondition`].
+    dest_expected_hash: Option<&'a str>,
+}
+
+/// A batch, planned: see [`BatchTools::plan_with_op_spans`].
+struct Planned {
+    plan: ChangePlan,
+    /// Per operation, the range of `plan.changes` it contributed.
+    spans: Vec<Range<usize>>,
+    /// The notes the plan moves by writing each at its new path and
+    /// removing it from the old one, as `(from, to)`. The manager is told,
+    /// so that such a move needs the `move` operation and not `write` and
+    /// `delete` ([`VaultManager::apply_changes_with_moves`]).
+    moves: Vec<(String, String)>,
+}
+
 /// The two ends of a move, resolved by [`BatchTools::move_ends`].
 struct MoveEnds {
     /// Vault-relative path of the source, as stored.
@@ -1032,6 +1139,17 @@ struct MoveEnds {
     /// The destination is the source's own file under a new spelling of its
     /// name: a rename by case on a filesystem that folds names.
     same_file: bool,
+}
+
+impl MoveEnds {
+    /// The moved file's name at its new path, without its extension: what a
+    /// link by name alone writes.
+    fn new_name(&self) -> String {
+        self.to_full
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
 }
 
 /// The vault's names once a move has happened: see
