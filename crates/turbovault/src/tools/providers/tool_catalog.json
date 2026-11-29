@@ -841,7 +841,7 @@
       "additionalProperties": false,
       "properties": {
         "commit_message": {
-          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path.",
+          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message, except on a dry run; otherwise derived from the path.",
           "type": [
             "string",
             "null"

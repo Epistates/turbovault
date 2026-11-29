@@ -327,15 +327,20 @@ impl FileProvider {
         )]
         dry_run: Option<bool>,
         #[description(
-            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
+            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message, except on a dry run; otherwise derived from the path."
         )]
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let dry_run = dry_run.unwrap_or(false);
-        let message = self
-            .resolve_commit_message(commit_message, || format!("edit_note {path}"))
-            .await?;
+        // A dry run commits nothing, so a vault that requires a commit
+        // message doesn't require one for it.
+        let message = if dry_run {
+            format!("edit_note {path}")
+        } else {
+            self.resolve_commit_message(commit_message, || format!("edit_note {path}"))
+                .await?
+        };
         let result = FileTools::new(manager)
             .edit_file(
                 &path,

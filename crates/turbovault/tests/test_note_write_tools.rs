@@ -400,7 +400,7 @@ async fn each_write_returns_the_hash_for_the_next(server: &ObsidianMcpServer, me
     });
     let mut dry_run = edit.clone();
     dry_run["dry_run"] = json!(true);
-    let preview = call(server, "edit_note", with_message(dry_run, "edit_note")).await;
+    let preview = call(server, "edit_note", dry_run).await;
     assert_eq!(
         preview["data"]["hash"], appended["data"]["hash"],
         "a dry run leaves the note, and its hash, as they were"
@@ -538,7 +538,8 @@ async fn git_vault_requiring_commit_messages() -> (TempDir, ObsidianMcpServer) {
 }
 
 /// A vault that requires a commit message needs one for a commit. A call
-/// that changes nothing commits nothing, so it is answered without one.
+/// that changes nothing, or an edit_note dry run, commits nothing, so it is
+/// answered without one.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_call_that_changes_nothing_needs_no_commit_message() {
@@ -558,6 +559,33 @@ async fn a_call_that_changes_nothing_needs_no_commit_message() {
     )
     .await;
     assert_eq!(unchanged["data"]["status"], "unchanged");
+
+    // A dry run commits nothing either, and leaves the note as it was.
+    let preview = call(
+        &server,
+        "edit_note",
+        json!({
+            "path": "plan.md",
+            "edits": block("status: draft", "status: done"),
+            "dry_run": true,
+        }),
+    )
+    .await;
+    assert!(
+        preview["data"]["diff_preview"]
+            .as_str()
+            .unwrap()
+            .contains("+status: done"),
+        "{preview}"
+    );
+    assert_eq!(read(&temp, "plan.md"), PLAN);
+    let (text, _) = call_failure(
+        &server,
+        "edit_note",
+        json!({"path": "plan.md", "edits": block("status: draft", "status: done")}),
+    )
+    .await;
+    assert!(text.contains("commit message"), "{text}");
 
     let done = PLAN.replace("status: draft", "status: done");
     let tagged = done.replace("tags: [work, home]", "tags: [work, home, urgent]");
