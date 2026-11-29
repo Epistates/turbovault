@@ -6234,7 +6234,7 @@
       "readOnlyHint": true,
       "title": "Diff Notes"
     },
-    "description": "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. Versions aren't available on Git-backed vaults, whose history is in Git. compare_notes gives a similarity verdict without the diff.",
+    "description": "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. On a Git-backed vault the operation is a commit id from audit_log. compare_notes gives a similarity verdict without the diff.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -6244,7 +6244,7 @@
           "type": "string"
         },
         "operation_id": {
-          "description": "The `id` of an audit_log entry that changed `left`: diff its current content against how it was before that operation. Give this or right.",
+          "description": "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. Give this or right.",
           "type": [
             "string",
             "null"
@@ -8789,7 +8789,7 @@
       "readOnlyHint": true,
       "title": "Audit Log"
     },
-    "description": "List the changes TurboVault made to the vault, newest first: each operation's id, type, path, time and content hashes. Use an id with diff_notes (operation_id), rollback_preview or rollback_note. With `summary: true`, return the trail's statistics instead: operations of each type, snapshot storage used, the time span covered and whether the entries' hash chain is intact. Not available on Git-backed vaults, whose history is in Git.",
+    "description": "List the changes made to the vault, newest first, to find one to inspect or undo. On a plain-folder vault: TurboVault's operations, each with its id, type, path, time and content hashes. On a Git-backed vault: the commits on its branch, each with its id, message, author, time and the files it changed. Use an id with diff_notes (operation_id), rollback_preview or rollback_note. With `summary: true`, return statistics instead: on a plain-folder vault, operations of each type, snapshot storage used, the time span covered and whether the entries' hash chain is intact; on a Git vault, how many commits and the span they cover.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -8813,7 +8813,7 @@
           ]
         },
         "operation": {
-          "description": "Only operations of this type: `CREATE`, `UPDATE`, `DELETE`, `MOVE` or `ROLLBACK`.",
+          "description": "Only operations of this type: `CREATE`, `UPDATE`, `DELETE`, `MOVE` or `ROLLBACK`. On a Git vault, a commit that added, modified or deleted a file, did both of the first and last, or was a rollback.",
           "type": [
             "string",
             "null"
@@ -8827,7 +8827,7 @@
           ]
         },
         "summary": {
-          "description": "Return the trail's statistics instead of its entries. Default false; the filters and paging don't apply to it.",
+          "description": "Return statistics instead of entries. Default false; the filters and paging don't apply to it.",
           "type": [
             "boolean",
             "null"
@@ -8958,6 +8958,15 @@
             },
             {
               "$ref": "#/$defs/AuditStats"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/GitHistoryEntry"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/GitHistorySummary"
             }
           ]
         },
@@ -9017,6 +9026,80 @@
           "required": [
             "entries",
             "unchained"
+          ],
+          "type": "object"
+        },
+        "GitFileChange": {
+          "properties": {
+            "change": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "change"
+          ],
+          "type": "object"
+        },
+        "GitHistoryEntry": {
+          "properties": {
+            "author": {
+              "type": "string"
+            },
+            "files": {
+              "items": {
+                "$ref": "#/$defs/GitFileChange"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "timestamp": {
+              "type": "string"
+            },
+            "transaction_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "timestamp",
+            "message",
+            "author",
+            "files"
+          ],
+          "type": "object"
+        },
+        "GitHistorySummary": {
+          "properties": {
+            "commits": {
+              "type": "integer"
+            },
+            "newest_entry": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "oldest_entry": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "commits"
           ],
           "type": "object"
         },
@@ -9095,13 +9178,13 @@
       "readOnlyHint": true,
       "title": "Preview Rollback"
     },
-    "description": "Show what rollback_note would do for an operation, without doing it: the diff between the note now and the content it would be restored to, and any warnings. Not available on Git-backed vaults.",
+    "description": "Show what rollback_note would do for an operation, without doing it: the diff between each note now and the content it would be restored to, and any warnings. On a Git-backed vault the operation is a commit, and the preview covers every file it changed.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "operation_id": {
-          "description": "The `id` of the audit_log entry to undo.",
+          "description": "The `id` of the audit_log entry to undo; on a Git vault, a commit id or a batch's `transaction_id`.",
           "type": "string"
         },
         "vault": {
@@ -9117,6 +9200,64 @@
     "name": "rollback_preview",
     "outputSchema": {
       "$defs": {
+        "GitRollbackFile": {
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "change": {
+              "type": "string"
+            },
+            "changed_since": {
+              "type": "boolean"
+            },
+            "diff_preview": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "change",
+            "action",
+            "changed_since"
+          ],
+          "type": "object"
+        },
+        "GitRollbackPreview": {
+          "properties": {
+            "files": {
+              "items": {
+                "$ref": "#/$defs/GitRollbackFile"
+              },
+              "type": "array"
+            },
+            "message": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "warnings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "operation_id",
+            "message",
+            "files",
+            "warnings"
+          ],
+          "type": "object"
+        },
         "OperationType": {
           "enum": [
             "CREATE",
@@ -9186,6 +9327,16 @@
             "warnings"
           ],
           "type": "object"
+        },
+        "RollbackPreviewPayload": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RollbackPreview"
+            },
+            {
+              "$ref": "#/$defs/GitRollbackPreview"
+            }
+          ]
         }
       },
       "properties": {
@@ -9196,7 +9347,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/RollbackPreview"
+          "$ref": "#/$defs/RollbackPreviewPayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -9252,20 +9403,20 @@
       "readOnlyHint": false,
       "title": "Roll Back Note"
     },
-    "description": "Undo one operation from the audit trail: restore the note to its content before it, or remove a note it created. Refuses if the note changed since that operation, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back. Not available on Git-backed vaults.",
+    "description": "Undo one operation from the audit trail: restore the note to its content before it, or remove a note it created. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "force": {
-          "description": "Roll back even though the note changed since that operation, discarding the later change. Default false.",
+          "description": "Roll back even though a note changed since that operation, discarding the later change. Default false.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "operation_id": {
-          "description": "The `id` of the audit_log entry to undo.",
+          "description": "The `id` of the audit_log entry to undo; on a Git vault, a commit id.",
           "type": "string"
         },
         "vault": {
@@ -9281,6 +9432,44 @@
     "name": "rollback_note",
     "outputSchema": {
       "$defs": {
+        "GitRollbackResult": {
+          "properties": {
+            "action_taken": {
+              "type": "string"
+            },
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "operation_id",
+            "paths",
+            "action_taken"
+          ],
+          "type": "object"
+        },
+        "RollbackPayload": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RollbackResult"
+            },
+            {
+              "$ref": "#/$defs/GitRollbackResult"
+            }
+          ]
+        },
         "RollbackResult": {
           "properties": {
             "action_taken": {
@@ -9317,7 +9506,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/RollbackResult"
+          "$ref": "#/$defs/RollbackPayload"
         },
         "meta": {
           "additionalProperties": true,

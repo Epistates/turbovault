@@ -140,7 +140,7 @@ impl AnalysisProvider {
     // ─── DIFF ────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. Versions aren't available on Git-backed vaults, whose history is in Git. compare_notes gives a similarity verdict without the diff.",
+        description = "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. On a Git-backed vault the operation is a commit id from audit_log. compare_notes gives a similarity verdict without the diff.",
         title = "Diff Notes",
         tags = ["read"],
         read_only = true,
@@ -160,7 +160,7 @@ impl AnalysisProvider {
         )]
         right: Option<String>,
         #[description(
-            "The `id` of an audit_log entry that changed `left`: diff its current content against how it was before that operation. Give this or right."
+            "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. Give this or right."
         )]
         operation_id: Option<String>,
     ) -> McpResult<serde_json::Value> {
@@ -171,9 +171,30 @@ impl AnalysisProvider {
                 .diff_notes(&left, &right)
                 .await
                 .map_err(to_mcp_error)?,
+            (None, Some(operation_id)) if manager.is_git_backed() => {
+                // On a Git vault the operation is a commit: diff the note as
+                // it was before it against the note now.
+                let before = GitHistoryTools::new(Arc::clone(&manager))
+                    .content_before(&operation_id, &left)
+                    .await
+                    .map_err(to_mcp_error)?
+                    .unwrap_or_default();
+                let current_content = manager
+                    .read_file(&std::path::PathBuf::from(&left))
+                    .await
+                    .map_err(to_mcp_error)?;
+                DiffTools::diff_content(
+                    &before,
+                    &current_content,
+                    &format!(
+                        "{} (before {})",
+                        left,
+                        &operation_id[..8.min(operation_id.len())]
+                    ),
+                    &format!("{} (current)", left),
+                )
+            }
             (None, Some(operation_id)) => {
-                self.refuse_audit_on_git_backend("diff_notes with operation_id")
-                    .await?;
                 let audit_tools = self.get_audit_tools().await?;
                 let entry = audit_tools
                     .audit_log()

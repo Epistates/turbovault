@@ -487,6 +487,31 @@ async fn every_tool_result_matches_its_output_schema() {
         .await;
     checked.call("fanout", json!({"action": "commit"})).await;
 
+    // ---- Undo on a Git-backed vault ----
+    checked
+        .call("set_active_vault", json!({"name": "git"}))
+        .await;
+    checked.call("audit_log", json!({"summary": true})).await;
+    let log = checked
+        .call("audit_log", json!({"path": "fan.md", "limit": 1}))
+        .await;
+    let commit = log["data"][0]["id"]
+        .as_str()
+        .expect("a commit that wrote fan.md")
+        .to_string();
+    checked
+        .call(
+            "diff_notes",
+            json!({"left": "fan.md", "operation_id": commit}),
+        )
+        .await;
+    checked
+        .call("rollback_preview", json!({"operation_id": commit}))
+        .await;
+    checked
+        .call("rollback_note", json!({"operation_id": commit}))
+        .await;
+
     // Every tool was called and matched.
     let mut missing: Vec<String> = server
         .list_tools()

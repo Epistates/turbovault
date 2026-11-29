@@ -14,10 +14,11 @@ use turbovault_core::events::{VaultChange, VaultEventSink, WriteAttribution};
 use turbovault_core::prelude::MultiVaultManager;
 use turbovault_tools::{
     AnalysisTools, AuditTools, BatchOperation, BatchTools, CommitLocks, DiffTools, DuplicateTools,
-    ExportTools, FanoutInfo, FileTools, GitMergeStrategy, GraphTools, GroundingTools,
-    MetadataTools, OkfTools, QualityTools, RelationshipTools, SearchEngine, SearchQuery,
-    SearchTools, SimilarityEngine, SliceResult, SliceSpec, TemplateEngine, VaultLifecycleTools,
-    VaultRepo, VaultRootPolicy, ViewerTools, WriteMode, obsidian_uri, slice_content,
+    ExportTools, FanoutInfo, FileTools, GitHistoryTools, GitMergeStrategy, GraphTools,
+    GroundingTools, MetadataTools, OkfTools, QualityTools, RelationshipTools, SearchEngine,
+    SearchQuery, SearchTools, SimilarityEngine, SliceResult, SliceSpec, TemplateEngine,
+    VaultLifecycleTools, VaultRepo, VaultRootPolicy, ViewerTools, WriteMode, obsidian_uri,
+    slice_content,
 };
 use turbovault_vault::{ChangeListener, CommitOrigin, VaultManager};
 
@@ -2209,24 +2210,6 @@ impl CoreToolHandler {
     /// Used by turbovault-1ne cleanup.
     pub(crate) async fn clear_active_fanout_test(&self, base_vault: &str) {
         self.active_fanouts.write().await.remove(base_vault);
-    }
-
-    /// The audit tools (audit_log, audit_stats, rollback_preview,
-    /// rollback_note) read the audit trail, which a Git-backed vault doesn't
-    /// write: its history is its commits. On such a vault they would return
-    /// empty or inert results, which looks like "nothing happened" though
-    /// the writes did happen, so they refuse instead, naming where the
-    /// history is.
-    async fn refuse_audit_on_git_backend(&self, tool_name: &str) -> McpResult<()> {
-        let cfg = self.call_vault_config().await?;
-        if cfg.write_backend == WriteBackend::Git {
-            return Err(McpError::unavailable(format!(
-                "{tool_name} isn't available on a Git-backed vault: its history is its commits, \
-                 not the audit trail. Use git log, git show and git revert in the vault folder; \
-                 every write is one commit with a clear subject"
-            )));
-        }
-        Ok(())
     }
 
     /// Compute a content-version token in the call's vault's backend-native
