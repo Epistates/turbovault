@@ -4659,7 +4659,7 @@
       "readOnlyHint": false,
       "title": "Fanout"
     },
-    "description": "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it (the worktree is removed even if the merge fails). `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
+    "description": "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it; if the merge can't land (a conflict, a base vault with uncommitted changes in the way, or `fast-forward` after the base moved), the fanout stays open with its work, to retry or abandon. `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -4843,7 +4843,7 @@
       "readOnlyHint": true,
       "title": "List Orphan Fanouts"
     },
-    "description": "List fanout worktrees left behind by a server session that ended before committing or abandoning them.",
+    "description": "List fanout worktrees left behind by a server session that ended before committing or abandoning them. Their work is kept on the `wip/<id>` branch each one names; a person can merge it with `git merge`, or remove it with `git worktree remove` and `git branch -D`.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

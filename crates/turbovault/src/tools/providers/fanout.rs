@@ -144,7 +144,7 @@ enum FanoutOutcome {
 #[turbomcp::server(name = "obsidian-vault", version = env!("CARGO_PKG_VERSION"))]
 impl FanoutProvider {
     #[tool(
-        description = "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it (the worktree is removed even if the merge fails). `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
+        description = "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it; if the merge can't land (a conflict, a base vault with uncommitted changes in the way, or `fast-forward` after the base moved), the fanout stays open with its work, to retry or abandon. `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
         title = "Fanout",
         tags = ["write", "git"],
         read_only = false,
@@ -173,7 +173,7 @@ impl FanoutProvider {
     }
 
     #[tool(
-        description = "List fanout worktrees left behind by a server session that ended before committing or abandoning them.",
+        description = "List fanout worktrees left behind by a server session that ended before committing or abandoning them. Their work is kept on the `wip/<id>` branch each one names; a person can merge it with `git merge`, or remove it with `git worktree remove` and `git branch -D`.",
         title = "List Orphan Fanouts",
         tags = ["read", "git"],
         read_only = true,
@@ -314,8 +314,9 @@ impl FanoutProvider {
         })
         .await
         .map_err(|error| McpError::internal(error.to_string()))??;
-        // merge_fanout_back removes the worktree whether or not the merge
-        // landed; its private directory goes with it.
+        // The merge landed and merge_fanout_back removed the worktree; its
+        // private directory goes with it. A merge that didn't land returned
+        // above and keeps the fanout open.
         Self::remove_scratch_dir(&worktree);
 
         let _ = self

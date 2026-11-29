@@ -8,6 +8,8 @@
 //!
 //! When the fan-out is done, `commit_fanout` merges the wip branch back into
 //! main (configurable strategy) and cleans up the scratch worktree + branch.
+//! A merge that doesn't land (a conflict, a refused fast-forward, uncommitted
+//! work in the way) keeps both, so the fan-out can be retried or resolved.
 //! `abandon_fanout` discards the fan-out (no commits land on main).
 //!
 //! The fan-out's worktree gets a separate per-worktree commit mutex (it's a
@@ -97,8 +99,8 @@ impl<'a> FanoutWorktree<'a> {
     }
 
     /// Merge the fan-out back into main and clean up the scratch worktree.
-    /// On any error the fan-out artifacts may be left behind; call
-    /// `abandon_fanout` to clean up explicitly.
+    /// A merge that doesn't land leaves the worktree and its branch as they
+    /// were: retry, resolve the conflict by hand, or `abandon_fanout`.
     #[instrument(
         skip(self),
         fields(
@@ -253,8 +255,11 @@ impl VaultRepo {
 
     /// Stateless merge-back. Mirrors [`FanoutWorktree::commit_fanout`] but
     /// takes the info handle instead of consuming a borrowed `FanoutWorktree`.
-    /// Holds main's commit lock for the critical section and ALWAYS attempts
-    /// cleanup (worktree + wip branch) — even on merge error.
+    /// Holds main's commit lock for the critical section. The worktree and
+    /// the wip branch are removed once main reaches the fan-out's work: after
+    /// a merge that landed (even one whose writing out failed and is finished
+    /// later) or a fan-out with nothing to merge. A merge that didn't land
+    /// keeps both, since the branch is the only ref reaching the work.
     #[instrument(
         skip(self, info),
         fields(
@@ -271,13 +276,28 @@ impl VaultRepo {
         message: Option<&str>,
     ) -> Result<MergeBackResult> {
         let result = self.with_commit_lock(|| merge_inner(self, info, strategy, message));
-        let _ = cleanup_inner(
-            self,
-            &info.wip_branch,
-            &info.worktree_name,
-            &info.worktree_path,
-        );
+        if result.is_ok() || self.main_reaches_fanout(info) {
+            let _ = cleanup_inner(
+                self,
+                &info.wip_branch,
+                &info.worktree_name,
+                &info.worktree_path,
+            );
+        }
         result
+    }
+
+    /// Whether main's branch holds the fan-out's commits, so deleting the wip
+    /// branch loses nothing.
+    fn main_reaches_fanout(&self, info: &FanoutInfo) -> bool {
+        let repo = self.git();
+        let (Ok(main), Ok(wip)) = (
+            repo.refname_to_id(&info.main_branch),
+            repo.refname_to_id(&format!("refs/heads/{}", info.wip_branch)),
+        ) else {
+            return false;
+        };
+        main == wip || repo.graph_descendant_of(main, wip).unwrap_or(false)
     }
 
     /// Stateless abandon — cleanup the worktree + wip branch without

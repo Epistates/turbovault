@@ -1302,64 +1302,23 @@ impl CoreToolHandler {
         Ok(out)
     }
 
-    /// turbovault-84k: best-effort `abandon_fanout_by_info` over every
-    /// entry in `active_fanouts`. Called from the SIGTERM/SIGINT handler.
-    /// Logs each result, then clears the registry. Survives individual
-    /// failures so a slow vault can't block shutdown.
+    /// Let go of every fanout this process opened, at shutdown. The fanouts
+    /// themselves are kept: a session ends when its client closes stdin, so
+    /// abandoning them here deleted the work of every fanout open at the end
+    /// of a conversation. Each one's worktree and `wip/<id>` branch stay on
+    /// disk, `list_orphan_fanouts` lists them in the next session, and the
+    /// transient vaults that named them are unregistered.
     pub(crate) async fn shutdown_fanouts_best_effort(&self) {
-        let snapshot: Vec<(String, ActiveFanoutRecord)> = {
-            let guard = self.active_fanouts.read().await;
-            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
-        if snapshot.is_empty() {
-            return;
-        }
-        tracing::info!("shutdown: abandoning {} active fanout(s)", snapshot.len());
-        let vaults = match self.multi_vault_mgr.list_vaults().await {
-            Ok(list) => list,
-            Err(e) => {
-                tracing::warn!("shutdown: list_vaults: {}", e);
-                return;
-            }
-        };
-        for (base_vault, record) in snapshot {
-            let Some(base_cfg) = vaults
-                .iter()
-                .find(|v| v.config.name == base_vault)
-                .map(|v| v.config.clone())
-            else {
-                tracing::warn!(
-                    "shutdown: base vault {} disappeared, skipping abandon",
-                    base_vault
-                );
-                continue;
-            };
-            let locks = self.get_or_init_git_locks(&base_vault).await;
-            let info = record.info.clone();
-            let path = base_cfg.path.clone();
-            let join = tokio::task::spawn_blocking(move || -> Result<()> {
-                let repo = VaultRepo::open_with_locks(&path, locks)
-                    .map_err(|e| anyhow::anyhow!("open base vault: {}", e))?;
-                repo.abandon_fanout_by_info(&info)
-                    .map_err(|e| anyhow::anyhow!("abandon_fanout_by_info: {}", e))
-            })
-            .await;
-            match join {
-                Ok(Ok(())) => tracing::info!(
-                    "shutdown: abandoned fanout fanout_id={} on base vault {}",
-                    record.fanout_id,
-                    base_vault
-                ),
-                Ok(Err(e)) => tracing::warn!(
-                    "shutdown: failed to abandon fanout fanout_id={} on {}: {}",
-                    record.fanout_id,
-                    base_vault,
-                    e
-                ),
-                Err(e) => {
-                    tracing::warn!("shutdown: abandon task panicked for {}: {}", base_vault, e)
-                }
-            }
+        let records: Vec<(String, ActiveFanoutRecord)> =
+            self.active_fanouts.write().await.drain().collect();
+        for (base_vault, record) in records {
+            tracing::info!(
+                "shutdown: keeping fanout fanout_id={} of vault {} (branch {}, worktree {})",
+                record.fanout_id,
+                base_vault,
+                record.info.wip_branch,
+                record.info.worktree_path.display()
+            );
             if let Err(e) = self
                 .multi_vault_mgr
                 .remove_vault(&record.fanout_vault_name)
@@ -1372,7 +1331,6 @@ impl CoreToolHandler {
                 );
             }
         }
-        self.active_fanouts.write().await.clear();
     }
 
     /// turbovault-84k: startup hook — scan + log a warning per orphan

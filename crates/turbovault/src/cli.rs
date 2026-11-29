@@ -526,9 +526,9 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Run [`ObsidianMcpServer::shutdown`] when the process is asked to terminate,
-/// then exit. Without this, an interrupted session leaks every fanout worktree
-/// it registered (the startup scan reports them as orphans on the next run) and
-/// plugin hook subscribers never observe the bus closing.
+/// then exit. Without this, plugin hook subscribers never observe the bus
+/// closing. Open fanouts are kept either way; the startup scan reports them
+/// as orphans on the next run.
 fn spawn_shutdown_signal_handler(server: ObsidianMcpServer) {
     tokio::spawn(async move {
         wait_for_termination_signal().await;
