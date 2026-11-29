@@ -12,6 +12,8 @@
 //!   cloud-storage folders vaults sync through, and `AppData` on Windows), and
 //!   system directories such as `/etc` and `/usr`. The temporary directory is
 //!   exempt, since it holds nothing the server could not already read.
+//! - Nor is a `.git`, `.obsidian`, `.turbovault` or `node_modules` folder, or
+//!   anything inside one, wherever it is, the temporary directory included.
 //! - [`VaultRootPolicy::anywhere`] allows any other directory.
 //! - [`VaultRootPolicy::within`] allows only directories inside the operator's
 //!   allowed roots.
@@ -159,10 +161,28 @@ impl Places {
     }
 }
 
+/// Folders a vault keeps away from the note tools, because what is in them
+/// is run or trusted: Git hooks, Obsidian plugins, TurboVault's own audit
+/// trail, installed packages. Registered as a vault, each would be open to
+/// them.
+const PROTECTED_FOLDERS: [&str; 4] = [".git", ".obsidian", ".turbovault", "node_modules"];
+
 /// Why `path` (resolved) is never registrable at runtime, or `None`.
 fn refusal(path: &Path, places: &Places) -> Option<&'static str> {
     if path.parent().is_none() {
         return Some("it is a filesystem root");
+    }
+    let in_protected_folder = path.components().any(|component| match component {
+        Component::Normal(name) => name
+            .to_str()
+            .is_some_and(|name| PROTECTED_FOLDERS.contains(&crate::fold_file_name(name).as_str())),
+        _ => false,
+    });
+    if in_protected_folder {
+        return Some(
+            "it is or is inside a .git, .obsidian, .turbovault or node_modules folder, \
+             which the note tools keep out of reach",
+        );
     }
     if let Some(temp) = &places.temp
         && path.starts_with(temp)
@@ -273,6 +293,23 @@ mod tests {
             temp: Some(PathBuf::from("/tmp")),
             system: vec![PathBuf::from("/etc"), PathBuf::from("/usr")],
         }
+    }
+
+    #[test]
+    fn refuses_protected_folders_wherever_they_are() {
+        let places = places(Path::new("/home/me"));
+        for path in [
+            "/srv/notes/.git",
+            "/srv/notes/.git/hooks",
+            "/srv/notes/.Obsidian",
+            "/srv/notes/.turbovault",
+            "/srv/app/node_modules/pkg",
+            "/tmp/vault/.ob\u{17f}idian",
+        ] {
+            assert!(refusal(Path::new(path), &places).is_some(), "{path}");
+        }
+        assert_eq!(refusal(Path::new("/srv/notes/git"), &places), None);
+        assert_eq!(refusal(Path::new("/srv/notes/.github"), &places), None);
     }
 
     #[test]

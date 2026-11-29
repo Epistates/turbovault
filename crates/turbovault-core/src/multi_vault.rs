@@ -36,6 +36,11 @@ pub struct VaultInfo {
     pub config: VaultConfig,
 }
 
+/// Where `path` really is, through symlinks, as far as it exists.
+fn real_path(path: &std::path::Path) -> std::path::PathBuf {
+    soft_canonicalize::soft_canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Multi-vault manager coordinating multiple vaults
 pub struct MultiVaultManager {
     /// All registered vaults
@@ -100,7 +105,15 @@ impl MultiVaultManager {
     /// Add a new vault to the manager
     pub async fn add_vault(&self, vault_config: VaultConfig) -> Result<()> {
         let mut vaults = self.vaults.write().await;
+        Self::insert_vault(&mut vaults, &self.default_vault, vault_config).await
+    }
 
+    /// Register `vault_config` in `vaults`, which the caller holds locked.
+    async fn insert_vault(
+        vaults: &mut HashMap<String, VaultConfig>,
+        default_vault: &RwLock<String>,
+        vault_config: VaultConfig,
+    ) -> Result<()> {
         if vaults.len() >= Self::MAX_VAULTS {
             return Err(Error::config_error(format!(
                 "Maximum vault limit ({}) reached. Remove a vault before adding a new one.",
@@ -123,9 +136,57 @@ impl MultiVaultManager {
         // order every other method takes them in: released first, a removal
         // could run in between and leave a removed vault active.
         if is_first_vault {
-            *self.default_vault.write().await = vault_config.name;
+            *default_vault.write().await = vault_config.name;
         }
 
+        Ok(())
+    }
+
+    /// Add a vault whose folder is apart from every registered vault's: not
+    /// the same folder, not inside one and not holding one. Folders are
+    /// compared where they really are, through symlinks.
+    ///
+    /// Runtime registration goes through this. A second registration of a
+    /// vault's folder, or of a folder inside it, would carry none of that
+    /// vault's settings, so its `allowed_operations` and `excluded_paths`
+    /// would not hold there. [`Self::add_vault`] stays as it was for the
+    /// vaults an operator configures, who may want overlapping ones.
+    pub async fn add_separate_vault(&self, vault_config: VaultConfig) -> Result<()> {
+        let mut vaults = self.vaults.write().await;
+        Self::ensure_apart(&vaults, &vault_config.path)?;
+        Self::insert_vault(&mut vaults, &self.default_vault, vault_config).await
+    }
+
+    /// Check that `path` could be registered with [`Self::add_separate_vault`]
+    /// now: it is not a registered vault's folder, inside one or holding one.
+    /// For checking before anything is created there; the add checks again.
+    pub async fn ensure_separate(&self, path: &std::path::Path) -> Result<()> {
+        Self::ensure_apart(&*self.vaults.read().await, path)
+    }
+
+    fn ensure_apart(vaults: &HashMap<String, VaultConfig>, path: &std::path::Path) -> Result<()> {
+        let wanted = real_path(path);
+        // Sorted so the vault named in a refusal doesn't depend on map order.
+        let mut registered: Vec<&VaultConfig> = vaults.values().collect();
+        registered.sort_by(|a, b| a.name.cmp(&b.name));
+        for existing in registered {
+            let theirs = real_path(&existing.path);
+            let relation = if theirs == wanted {
+                "is the folder of"
+            } else if wanted.starts_with(&theirs) {
+                "is inside"
+            } else if theirs.starts_with(&wanted) {
+                "holds"
+            } else {
+                continue;
+            };
+            return Err(Error::invalid_path(format!(
+                "{} {relation} the vault '{}', so it can't be registered as another vault. \
+                 Use that vault, naming it in the `vault` argument.",
+                path.display(),
+                existing.name
+            )));
+        }
         Ok(())
     }
 

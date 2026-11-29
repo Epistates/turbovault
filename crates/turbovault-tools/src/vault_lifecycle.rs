@@ -135,7 +135,7 @@ impl VaultLifecycleTools {
             .is_some()
         {
             return Err(Error::validation_error(format!(
-                "{} already exists and isn't empty. `create` makes a new vault;                  to use an existing folder as a vault, register it without `create`.",
+                "{} already exists and isn't empty. `create` makes a new vault; to use an existing folder as a vault, register it without `create`.",
                 path.display()
             )));
         }
@@ -147,7 +147,7 @@ impl VaultLifecycleTools {
             .map_err(|e| Error::Other(format!("vault creation task failed: {e}")))??;
 
         // Register with multi-vault manager
-        self.multi_manager.add_vault(config).await?;
+        self.multi_manager.add_separate_vault(config).await?;
 
         // Return vault info
         self.get_vault_info(name).await
@@ -187,7 +187,7 @@ impl VaultLifecycleTools {
         let config = Self::build_config(name, &expanded_path, write_backend, backend_opts)?;
 
         // Register with multi-vault manager
-        self.multi_manager.add_vault(config).await?;
+        self.multi_manager.add_separate_vault(config).await?;
 
         // Return vault info
         self.get_vault_info(name).await
@@ -249,6 +249,9 @@ impl VaultLifecycleTools {
         // the root policy first, so a refused path's existence isn't revealed
         // either.
         let expanded_path = self.root_policy.check(&Self::expand_path(path)?)?;
+        // A folder that is, holds or lies inside a registered vault would be
+        // a second way into its notes, without its settings.
+        self.multi_manager.ensure_separate(&expanded_path).await?;
 
         if expanded_path.exists() && !expanded_path.is_dir() {
             return Err(Error::invalid_path(format!(
@@ -616,6 +619,7 @@ mod tests {
         assert_eq!(info.path, requested.canonicalize().unwrap());
 
         // And an existing one registers as itself too.
+        tools.remove_vault("probe").await.unwrap();
         let info = tools
             .add_vault_from_path("again", &requested, WriteBackend::Direct, None)
             .await
