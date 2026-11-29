@@ -357,12 +357,12 @@ impl DirectSubstrate {
                         Ok(())
                     } else {
                         Err(Error::concurrency_error(format!(
-                            "File modified since last read. Expected hash: {expected}, actual: {actual}. Re-read the file and retry."
+                            "File modified since last read: '{path}'. Expected hash: {expected}, actual: {actual}. Re-read the file and retry."
                         )))
                     }
                 }
                 None => Err(Error::concurrency_error(format!(
-                    "File does not exist but expected_hash '{expected}' was provided. The file may have been deleted."
+                    "File does not exist at '{path}', but expected_hash '{expected}' was provided. The file may have been deleted."
                 ))),
             },
         }
