@@ -1,9 +1,10 @@
 //! Unified parsing engine - single source of truth for OFM parsing.
 //!
 //! This module provides a consolidated parsing engine that:
-//! - Uses pulldown-cmark for CommonMark foundation (headings, links, tasks, code blocks)
+//! - Uses pulldown-cmark for what Markdown's structure decides (headings,
+//!   links, list items and so tasks, block quotes and so callouts, code blocks)
 //! - Tracks code block/inline code ranges to exclude from OFM regex parsing
-//! - Uses regex only for Obsidian-specific syntax (wikilinks, embeds, tags, callouts)
+//! - Uses regex only for Obsidian's inline syntax (wikilinks, embeds, tags)
 //! - Builds LineIndex once and reuses for all position calculations
 //!
 //! All public parsing APIs delegate to this engine internally.
@@ -22,7 +23,8 @@ use turbovault_core::{
 use crate::ParseOptions;
 use crate::blocks::slugify;
 use crate::frontmatter::{
-    BYTE_ORDER_MARK, FrontmatterBlock, FrontmatterFormat, frontmatter_block, lone_cr_to_lf,
+    BYTE_ORDER_MARK, FrontmatterBlock, FrontmatterFormat, front_matter_comments, frontmatter_block,
+    lone_cr_to_lf,
 };
 use crate::parsers::link_utils::{
     classify_url, classify_wikilink, link_destination_end, markdown_link_target, split_wikilink,
@@ -33,28 +35,36 @@ use crate::parsers::link_utils::{
 // Only for Obsidian-specific syntax not handled by pulldown-cmark
 // ============================================================================
 
-/// Wikilink: [[target]] or [[target|display]]
-static WIKILINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]]+)\]\]").unwrap());
+/// Wikilink: `[[target]]` or `[[target|display]]`.
+///
+/// A link sits on one line and holds no bracket, so a `[[` that is never
+/// closed is text and does not swallow what follows it: in
+/// `[[ and then [[Real]]` the link is `Real`.
+static WIKILINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\[\]\n]+)\]\]").unwrap());
 
-/// Embed: ![[target]] or ![[target|display]]
-static EMBED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[\[([^\]]+)\]\]").unwrap());
+/// Embed: `![[target]]` or `![[target|display]]`, under the rule for
+/// [`WIKILINK`].
+static EMBED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[\[([^\[\]\n]+)\]\]").unwrap());
 
-/// Tag: #tag or #parent/child (but not inside words or URLs)
-static TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[\s\[(])#([a-zA-Z0-9_][a-zA-Z0-9_\-/]*)").unwrap());
+/// A wikilink or embed at the very start of the text.
+static OPENS_WITH_WIKILINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^!?\[\[[^\[\]\n]+\]\]").unwrap());
 
-/// Callout start: > [!TYPE] with optional fold marker and title
-static CALLOUT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*>\s*\[!(\w+)\]([+-]?)\s*(.*?)$").unwrap());
-
-/// Callout continuation: > content
-static CALLOUT_CONT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*>\s*(.*)$").unwrap());
-
-/// Non-CommonMark Obsidian task states not emitted by pulldown-cmark.
-static EXTENDED_TASK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?P<indent>[ \t]*)(?P<bullet>[-*+])[ \t]+\[(?P<marker>[/\-])\][ \t]*(?P<content>.*)$",
-    )
+/// Tag: `#tag` or `#parent/child`, at the start of the text or after
+/// whitespace, `[` or `(`, so not inside a word or a URL.
+///
+/// The name follows Obsidian's tag format (its help, Tags): letters and
+/// numbers of any script, `_`, `-`, `/` for nesting, and emoji and other
+/// symbols. ASCII punctuation and symbols end a tag, those three aside.
+/// A combining mark continues a name, so a decomposed `é` stays whole, and
+/// so does the joiner inside an emoji sequence. Neither can start one, and
+/// nor can `-` or `/`.
+static TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|[\s\[(])#",
+        r"([\p{L}\p{N}_[\p{S}--[\x00-\x7F]]]",
+        r"[\p{L}\p{N}\p{M}_\-/\u{200D}[\p{S}--[\x00-\x7F]]]*)",
+    ))
     .unwrap()
 });
 
@@ -75,11 +85,6 @@ fn has_tag(content: &str) -> bool {
 #[inline]
 fn has_callout(content: &str) -> bool {
     content.contains("[!")
-}
-
-#[inline]
-fn has_extended_task(content: &str) -> bool {
-    content.contains("[/]") || content.contains("[-]")
 }
 
 // ============================================================================
@@ -261,13 +266,20 @@ fn is_reference(link_type: CmLinkType) -> bool {
 
 /// The CommonMark extensions the engine reads a document's body with.
 ///
+/// Footnotes are on because Obsidian has them. Without them a definition
+/// whose text is one word, `[^1]: Ibid.`, is a CommonMark reference
+/// definition, and every `[^1]` in the note is a link to that word.
+///
 /// Front matter and heading attributes are read here rather than by
 /// pulldown-cmark, whose versions of both take too much: a metadata block
 /// anywhere in the document, so two rules around a line of text mid-note
 /// became the note's frontmatter, and any trailing `{...}` on a heading, so
 /// `## GET /users/{id}` lost its `{id}`.
 fn markdown_options() -> Options {
-    Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES
+    Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
 }
 
 /// How a document divides into front matter and body.
@@ -422,8 +434,9 @@ fn attribute_block_id(inside: &str) -> Option<Option<String>> {
 /// Unified parsing engine that handles all OFM element extraction.
 ///
 /// Uses a two-phase approach:
-/// 1. pulldown-cmark pass: Extract CommonMark elements + code block ranges
-/// 2. Regex pass: Extract OFM-specific elements, skipping excluded ranges
+/// 1. pulldown-cmark pass: Extract CommonMark elements, tasks and callouts,
+///    and the code block ranges
+/// 2. Regex pass: Extract wikilinks, embeds and tags, skipping excluded ranges
 pub(crate) struct ParseEngine<'a> {
     /// The document, with a lone `\r` read as the line ending it is. The
     /// swap keeps every byte where it was, so offsets index the caller's
@@ -477,33 +490,32 @@ impl<'a> ParseEngine<'a> {
             // Area: "[[Hub]]" and Links: ["[[Doc A]]", "[[Doc B]]"].
             // These are invisible to the body-only regex pass, so we scan them here.
             let frontmatter_text = &self.content[..block.range.end];
-            if options.parse_wikilinks {
-                self.parse_frontmatter_wikilinks(frontmatter_text, &mut result);
-            }
-            if options.parse_markdown_links {
-                self.parse_frontmatter_markdown_links(frontmatter_text, &mut result);
+            if options.parse_wikilinks || options.parse_markdown_links {
+                let comments = ExcludedRanges {
+                    ranges: front_matter_comments(frontmatter_text),
+                };
+                if options.parse_wikilinks {
+                    self.parse_frontmatter_wikilinks(frontmatter_text, &comments, &mut result);
+                }
+                if options.parse_markdown_links {
+                    self.parse_frontmatter_markdown_links(frontmatter_text, &comments, &mut result);
+                }
             }
         }
 
         // Phase 2: OFM-specific regex pass (respecting excluded ranges)
         let body = &self.content[body_start..];
 
-        if options.parse_tasks {
-            self.parse_extended_tasks(body, body_start, &excluded, &mut result);
-        }
-
         if options.parse_wikilinks {
             self.parse_wikilinks(body, body_start, &excluded, &mut result);
             self.parse_embeds(body, body_start, &excluded, &mut result);
+            // Markdown-style embeds were found by the pass above, the
+            // `![[...]]` ones just now. They are reported as written.
+            result.embeds.sort_by_key(|embed| embed.position.offset);
         }
 
         if options.parse_tags {
             self.parse_tags(body, body_start, &excluded, &mut result);
-        }
-
-        // Callouts are line-based and need special handling
-        if options.parse_callouts {
-            self.parse_callouts(body, body_start, &excluded, options, &mut result);
         }
 
         result
@@ -551,17 +563,71 @@ impl<'a> ParseEngine<'a> {
         let mut heading_text = String::new();
         let mut heading_start: usize = 0;
 
-        let mut in_task_item: bool = false;
-        let mut task_builder: TaskBuilder = TaskBuilder::default();
+        // One entry per open list item, innermost last: the task the item
+        // is, when it opens with a checkbox. A stack, because an item can
+        // hold a list of its own, and each item is its own task.
+        let mut open_items: Vec<Option<OpenTask>> = Vec::new();
+        let mut tasks: Vec<(usize, TaskItem)> = Vec::new();
 
         let mut current_link: Option<(String, CmLinkType)> = None;
         let mut link_text = String::new();
         let mut link_start: usize = 0;
         let mut markdown_link_range_start: Option<usize> = None;
-        let mut markdown_image_range_start: Option<usize> = None;
+        // The Markdown images being read, innermost last: an image's alt
+        // text can hold another image. `None` stands for one that is not
+        // read as an image, so every end still closes its own start.
+        let mut open_images: Vec<Option<OpenImage>> = Vec::new();
+
+        let find_callouts = options.parse_callouts && has_callout(&self.content[body_start..]);
+        // How many quotes are open, and the one that opened with the last
+        // event. A callout is a quote whose first line is `[!type]`, so it
+        // shows in the event after the quote opens: its first paragraph.
+        let mut quote_depth = 0usize;
+        let mut opened_quote: Option<Range<usize>> = None;
 
         for (event, range) in parser {
+            // A task's text is its item's first block. What the item holds
+            // after that, a sub-list or a second paragraph, is not part of
+            // it.
+            if let Some(Some(task)) = open_items.last_mut()
+                && matches!(
+                    event,
+                    Event::End(TagEnd::Paragraph | TagEnd::Heading(_))
+                        | Event::Start(
+                            Tag::List(_)
+                                | Tag::BlockQuote(_)
+                                | Tag::CodeBlock(_)
+                                | Tag::HtmlBlock
+                                | Tag::Table(_)
+                        )
+                        | Event::Rule
+                )
+            {
+                task.reading = false;
+            }
+
+            let quote_just_opened = opened_quote.take();
+
             match event {
+                // === Callouts ===
+                Event::Start(Tag::BlockQuote(_)) => {
+                    quote_depth += 1;
+                    if find_callouts {
+                        opened_quote = Some(range.clone());
+                    }
+                }
+                Event::End(TagEnd::BlockQuote(_)) => {
+                    quote_depth = quote_depth.saturating_sub(1);
+                }
+                Event::Start(Tag::Paragraph) => {
+                    if let Some(quote) = quote_just_opened
+                        && let Some(callout) =
+                            self.callout_at(&quote, range.start, quote_depth, options.full_callouts)
+                    {
+                        result.callouts.push(callout);
+                    }
+                }
+
                 // === Code blocks (fenced and indented) ===
                 Event::Start(Tag::CodeBlock(_)) => {
                     in_code_block = true;
@@ -573,13 +639,21 @@ impl<'a> ParseEngine<'a> {
                 }
 
                 // === Inline code ===
-                Event::Code(text) if current_heading.is_some() => {
+                // Code is text of whatever holds it: a heading, a task, a
+                // link's label.
+                Event::Code(text) => {
                     if in_heading_text(&current_heading, &range) {
                         heading_text.push_str(&text);
                     }
-                    excluded.add(range.clone());
-                }
-                Event::Code(_) => {
+                    if let Some(task) = task_reading(&mut open_items, &range) {
+                        task.text.push_str(&text);
+                    }
+                    if current_link.is_some() {
+                        link_text.push_str(&text);
+                    }
+                    for image in open_images.iter_mut().flatten() {
+                        image.alt.push_str(&text);
+                    }
                     excluded.add(range.clone());
                 }
 
@@ -630,62 +704,74 @@ impl<'a> ParseEngine<'a> {
                         });
                     }
                 }
-                // A heading's text is what it renders as, the label the block
-                // parser gives it too: an image's alt is not part of it, so
-                // `# Title ![a](a.png)` is `Title`, not `Title a` with an
-                // anchor of `title-a` (#78, which 2.2.0 fixed in the block
-                // parser only).
-                Event::Text(text)
-                    if current_heading.is_some() && markdown_image_range_start.is_none() =>
-                {
-                    let text_end = current_heading.as_ref().map_or(range.end, |h| h.2);
-                    if range.end <= text_end {
-                        heading_text.push_str(&text);
-                    } else if range.start < text_end {
-                        // The text runs into the attribute block. Plain text
-                        // is its source byte for byte, so it cuts where the
-                        // block starts.
-                        let kept = text_end - range.start;
-                        if text.len() == range.len() && text.is_char_boundary(kept) {
-                            heading_text.push_str(&text[..kept]);
+
+                // === Text ===
+                // One piece of text can belong to a heading, a task and a
+                // link at once, as in `- [ ] read [the docs](docs.md)`, so
+                // each of them takes it. Routing it to the first one that
+                // wanted it left such a link with an empty label.
+                Event::Text(text) => {
+                    // A heading's text is what it renders as, the label the
+                    // block parser gives it too: an image's alt is not part
+                    // of it, so `# Title ![a](a.png)` is `Title`, not
+                    // `Title a` with an anchor of `title-a` (#78, which 2.2.0
+                    // fixed in the block parser only).
+                    if let Some((_, _, text_end)) = current_heading
+                        && open_images.is_empty()
+                    {
+                        if range.end <= text_end {
+                            heading_text.push_str(&text);
+                        } else if range.start < text_end {
+                            // The text runs into the attribute block. Plain
+                            // text is its source byte for byte, so it cuts
+                            // where the block starts.
+                            let kept = text_end - range.start;
+                            if text.len() == range.len() && text.is_char_boundary(kept) {
+                                heading_text.push_str(&text[..kept]);
+                            }
                         }
                     }
+                    if let Some(task) = task_reading(&mut open_items, &range) {
+                        task.text.push_str(&text);
+                    }
+                    if current_link.is_some() {
+                        link_text.push_str(&text);
+                    }
+                    for image in open_images.iter_mut().flatten() {
+                        image.alt.push_str(&text);
+                    }
                 }
-                // A setext heading can span lines; its lines are one heading.
-                Event::SoftBreak | Event::HardBreak if current_heading.is_some() => {
+                // A line break inside a heading, a task or a label separates
+                // two words. A setext heading can span lines, and so can a
+                // wrapped task.
+                Event::SoftBreak | Event::HardBreak => {
                     if in_heading_text(&current_heading, &range) {
                         heading_text.push(' ');
+                    }
+                    if let Some(task) = task_reading(&mut open_items, &range) {
+                        task.text.push(' ');
+                    }
+                    if current_link.is_some() {
+                        link_text.push(' ');
+                    }
+                    for image in open_images.iter_mut().flatten() {
+                        image.alt.push(' ');
                     }
                 }
 
                 // === Tasks ===
-                Event::TaskListMarker(_checked) if options.parse_tasks => {
-                    in_task_item = true;
-                    // Read raw marker byte to detect extended states [/] [-]
-                    let raw_marker = self
-                        .content
-                        .get(range.start + 1..)
-                        .and_then(|rest| rest.chars().next())
-                        .unwrap_or(' ');
-                    task_builder.is_completed =
-                        crate::models::TaskStatus::from_marker(raw_marker).is_completed();
-                    task_builder.status = Some(raw_marker);
-                    task_builder.position = SourcePosition::from_offset_indexed(
-                        &self.index,
-                        task_line_start_for_marker(&self.content, &self.index, range.start),
-                        task_line_length_for_marker(&self.content, &self.index, range.start),
-                    );
+                // The checkbox is read from the item's source, the one way
+                // for every status. pulldown-cmark reports a marker only for
+                // `[ ]` and `[x]`; Obsidian takes any character.
+                Event::Start(Tag::Item) if options.parse_tasks => {
+                    open_items.push(self.task_at(range.start));
                 }
-
-                Event::End(TagEnd::Item) if in_task_item => {
-                    in_task_item = false;
-                    if !task_builder.content.is_empty() {
-                        result.tasks.push(task_builder.build());
+                Event::End(TagEnd::Item) if options.parse_tasks => {
+                    if let Some(Some(task)) = open_items.pop()
+                        && !task.text.trim().is_empty()
+                    {
+                        tasks.push((range.start, task.build()));
                     }
-                }
-
-                Event::Text(text) if in_task_item => {
-                    task_builder.content.push_str(&text);
                 }
 
                 // === Markdown Links ===
@@ -697,6 +783,20 @@ impl<'a> ParseEngine<'a> {
                     if is_reference(link_type)
                         && self.content[..range.start].ends_with('[')
                         && self.content[range.end..].starts_with(']') => {}
+                // `[[Smith]](2020)` is the wikilink `Smith` and then a
+                // parenthesis, as Obsidian reads it. CommonMark reads a link
+                // to `2020` whose text is `[Smith]`, which hid the wikilink
+                // and reported a note called `2020`.
+                Event::Start(Tag::Link { .. })
+                    if OPENS_WITH_WIKILINK.is_match(&self.content[range.clone()]) => {}
+                // `- [a] text` is a task even when the note defines
+                // `[a]: ...`, which has CommonMark read the checkbox as a
+                // shortcut reference.
+                Event::Start(Tag::Link { .. })
+                    if matches!(
+                        open_items.last(),
+                        Some(Some(task)) if range.end <= task.text_start
+                    ) => {}
                 Event::Start(Tag::Link {
                     link_type,
                     dest_url,
@@ -710,21 +810,22 @@ impl<'a> ParseEngine<'a> {
                     }
                 }
                 Event::End(TagEnd::Link) => {
-                    // A collapsed reference, `[Note][]`, is reported without
-                    // its empty label; the link is all of it.
                     let end = match current_link {
-                        Some((_, CmLinkType::Collapsed))
-                            if self.content[range.end..].starts_with("[]") =>
-                        {
-                            range.end + 2
-                        }
-                        _ => range.end,
+                        Some((_, written_as)) => self.link_end(written_as, range.end),
+                        None => range.end,
                     };
                     if let Some(start) = markdown_link_range_start.take() {
                         excluded.add(start..end);
                     }
-                    if let Some((url, _)) = current_link.take() {
-                        let link_type = classify_url(&url);
+                    if let Some((url, written_as)) = current_link.take() {
+                        // An email autolink, `<someone@example.com>`, has no
+                        // scheme to mark it external, but it is an address,
+                        // not a file in the vault.
+                        let (link_type, target) = if written_as == CmLinkType::Email {
+                            (LinkType::ExternalLink, url)
+                        } else {
+                            (classify_url(&url), markdown_link_target(&url))
+                        };
 
                         result.markdown_links.push(Link {
                             type_: link_type,
@@ -732,7 +833,7 @@ impl<'a> ParseEngine<'a> {
                                 .source_file
                                 .map(|p| p.to_path_buf())
                                 .unwrap_or_default(),
-                            target: markdown_link_target(&url),
+                            target,
                             display_text: Some(link_text.trim().to_string()),
                             position: SourcePosition::from_offset_indexed(
                                 &self.index,
@@ -745,17 +846,59 @@ impl<'a> ParseEngine<'a> {
                     }
                     link_text.clear();
                 }
-                Event::Text(text) if current_link.is_some() => {
-                    link_text.push_str(&text);
-                }
 
-                // Markdown image alt text and destinations should not leak OFM tags.
-                Event::Start(Tag::Image { .. }) if !in_code_block => {
-                    markdown_image_range_start = Some(range.start);
+                // === Markdown images ===
+                // `![[photo.png]](caption)` is an embed and then a
+                // parenthesis, as a wikilink before one is a wikilink.
+                Event::Start(Tag::Image { .. })
+                    if OPENS_WITH_WIKILINK.is_match(&self.content[range.clone()]) =>
+                {
+                    open_images.push(None);
+                }
+                Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                }) => {
+                    open_images.push(Some(OpenImage {
+                        start: range.start,
+                        written_as: link_type,
+                        destination: dest_url.to_string(),
+                        alt: String::new(),
+                    }));
                 }
                 Event::End(TagEnd::Image) => {
-                    if let Some(start) = markdown_image_range_start.take() {
-                        excluded.add(start..range.end);
+                    if let Some(Some(image)) = open_images.pop() {
+                        let end = self.link_end(image.written_as, range.end);
+                        // Alt text and destinations should not leak OFM tags.
+                        excluded.add(image.start..end);
+
+                        // `![Other](Other.md)` embeds a file of the vault, as
+                        // `![[Other]]` does, so it is a link to that file: a
+                        // backlink for it, and a span a move rewrites. An
+                        // image at a URL is not a link to anything here.
+                        if options.parse_wikilinks
+                            && !image.destination.is_empty()
+                            && classify_url(&image.destination) != LinkType::ExternalLink
+                        {
+                            let alt = image.alt.trim();
+                            result.embeds.push(Link {
+                                type_: LinkType::Embed,
+                                source_file: self
+                                    .source_file
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_default(),
+                                target: markdown_link_target(&image.destination),
+                                display_text: (!alt.is_empty()).then(|| alt.to_string()),
+                                position: SourcePosition::from_offset_indexed(
+                                    &self.index,
+                                    image.start,
+                                    end - image.start,
+                                ),
+                                resolved_target: None,
+                                is_valid: true,
+                            });
+                        }
                     }
                 }
 
@@ -763,8 +906,100 @@ impl<'a> ParseEngine<'a> {
             }
         }
 
+        // An item closes after the items nested in it, so tasks were
+        // collected innermost first. They are reported as written.
+        tasks.sort_by_key(|(item_start, _)| *item_start);
+        result.tasks.extend(tasks.into_iter().map(|(_, task)| task));
+
         excluded.optimize();
         excluded
+    }
+
+    /// Where a link or image that pulldown-cmark ends at `end` ends in the
+    /// source. A collapsed reference, `[Note][]`, is reported without its
+    /// empty label; the link is all of it.
+    fn link_end(&self, written_as: CmLinkType, end: usize) -> usize {
+        if written_as == CmLinkType::Collapsed && self.content[end..].starts_with("[]") {
+            end + 2
+        } else {
+            end
+        }
+    }
+
+    /// The callout the quote at `quote` is, when the paragraph it opens
+    /// with, at `text_start`, starts with `[!type]`. `depth` is how many
+    /// quotes the callout sits in, itself included.
+    ///
+    /// This is Obsidian's rule: "add `[!info]` to the first line of a
+    /// blockquote". Reading it off the quote, rather than off any line that
+    /// looks like one, is what makes a marker on a later line the quote's
+    /// text, a marker in a code block code, and a callout inside a callout
+    /// a callout.
+    fn callout_at(
+        &self,
+        quote: &Range<usize>,
+        text_start: usize,
+        depth: usize,
+        full: bool,
+    ) -> Option<Callout> {
+        // The first line, not the first paragraph: a quote that opens with
+        // an empty `>` line has its text further down.
+        if self.content[quote.start..text_start].contains('\n') {
+            return None;
+        }
+        let header_end = line_end_without_line_ending(&self.content, text_start);
+        let header = CalloutHeader::of(&self.content[text_start..header_end])?;
+
+        // The callout's first line, from the start of the line when the
+        // quote opens it, which it does unless the callout is inside another
+        // quote or a list item.
+        let (line, _) = self.index.line_col(quote.start);
+        let line_start = self.index.line_start(line).unwrap_or(quote.start);
+        let start = if self.content[line_start..quote.start].trim().is_empty() {
+            line_start
+        } else {
+            quote.start
+        };
+
+        let content = if full {
+            // The quote's lines after the first, without their markers.
+            let mut lines: Vec<&str> = self.content[header_end..quote.end]
+                .lines()
+                .skip(1)
+                .map(|line| without_quote_markers(line, depth))
+                .collect();
+            while lines.last().is_some_and(|line| line.trim().is_empty()) {
+                lines.pop();
+            }
+            lines.join("\n")
+        } else {
+            String::new()
+        };
+
+        Some(Callout {
+            type_: parse_callout_type(header.type_),
+            title: (!header.title.is_empty()).then(|| header.title.to_string()),
+            content,
+            position: SourcePosition::from_offset_indexed(&self.index, start, header_end - start),
+            is_foldable: header.foldable,
+        })
+    }
+
+    /// The task the list item at `item_start` is, when it opens with a
+    /// checkbox.
+    fn task_at(&self, item_start: usize) -> Option<OpenTask> {
+        let (status, checkbox_len) = checkbox(&self.content[item_start..])?;
+        Some(OpenTask {
+            status,
+            text_start: item_start + checkbox_len,
+            position: SourcePosition::from_offset_indexed(
+                &self.index,
+                task_line_start_for_marker(&self.content, &self.index, item_start),
+                task_line_length_for_marker(&self.content, &self.index, item_start),
+            ),
+            text: String::new(),
+            reading: true,
+        })
     }
 
     /// Parse wikilinks, respecting excluded ranges.
@@ -877,7 +1112,16 @@ impl<'a> ParseEngine<'a> {
     ///
     /// The body parser skips frontmatter entirely, so these links would be
     /// invisible to the link graph without this dedicated extraction pass.
-    fn parse_frontmatter_wikilinks(&self, frontmatter_text: &str, result: &mut ParseResult) {
+    ///
+    /// A value is scanned whether or not it is quoted. Obsidian asks for
+    /// quotes, but people write `up: [[Note]]` too and mean the same link.
+    /// A comment is not a value, so a link in one is not a link.
+    fn parse_frontmatter_wikilinks(
+        &self,
+        frontmatter_text: &str,
+        comments: &ExcludedRanges,
+        result: &mut ParseResult,
+    ) {
         if !has_wikilink(frontmatter_text) {
             return;
         }
@@ -897,8 +1141,17 @@ impl<'a> ParseEngine<'a> {
             {
                 continue;
             }
+            if comments.contains(global_start) {
+                continue;
+            }
 
             let raw_target = caps.get(1).unwrap().as_str();
+            // Unquoted, `coords: [[10, 20]]` is YAML for a list of two
+            // numbers, and nobody names a note `10, 20`.
+            let quoted = frontmatter_text[..global_start].ends_with(['"', '\'']);
+            if !quoted && is_number_list(raw_target) {
+                continue;
+            }
             let (target, display_text) = split_wikilink(raw_target);
             let link_type = classify_wikilink(&target);
 
@@ -921,6 +1174,9 @@ impl<'a> ParseEngine<'a> {
         for caps in EMBED.captures_iter(frontmatter_text) {
             let full_match = caps.get(0).unwrap();
             let global_start = full_match.start();
+            if comments.contains(global_start) {
+                continue;
+            }
 
             let raw_target = caps.get(1).unwrap().as_str();
             let (target, display_text) = split_wikilink(raw_target);
@@ -948,7 +1204,12 @@ impl<'a> ParseEngine<'a> {
     /// like any in the body. Each line is parsed on its own, without its
     /// indentation: YAML nests with indentation that CommonMark would read
     /// as a code block, and a property value never spans a link across lines.
-    fn parse_frontmatter_markdown_links(&self, frontmatter_text: &str, result: &mut ParseResult) {
+    fn parse_frontmatter_markdown_links(
+        &self,
+        frontmatter_text: &str,
+        comments: &ExcludedRanges,
+        result: &mut ParseResult,
+    ) {
         let source = self
             .source_file
             .map(|p| p.to_path_buf())
@@ -968,7 +1229,9 @@ impl<'a> ParseEngine<'a> {
             let mut text = String::new();
             for (event, range) in Parser::new(value).into_offset_iter() {
                 match event {
-                    Event::Start(Tag::Link { dest_url, .. }) => {
+                    Event::Start(Tag::Link { dest_url, .. })
+                        if !comments.contains(value_start + range.start) =>
+                    {
                         current = Some((dest_url.to_string(), range.start));
                         text.clear();
                     }
@@ -1028,6 +1291,13 @@ impl<'a> ParseEngine<'a> {
 
             let name = tag_name.as_str();
 
+            // "Tags must contain at least one non-numerical character":
+            // `#1984` is a number with a hash in front, as an issue
+            // reference is, and `#y1984` is a tag.
+            if name.chars().all(char::is_numeric) {
+                continue;
+            }
+
             result.tags.push(OFMTag {
                 name: name.to_string(),
                 position: SourcePosition::from_offset_indexed(
@@ -1037,207 +1307,6 @@ impl<'a> ParseEngine<'a> {
                 ),
                 is_nested: name.contains('/'),
             });
-        }
-    }
-
-    /// Parse Obsidian task states that pulldown-cmark's GFM task parser ignores.
-    fn parse_extended_tasks(
-        &self,
-        body: &str,
-        body_offset: usize,
-        excluded: &ExcludedRanges,
-        result: &mut ParseResult,
-    ) {
-        if !has_extended_task(body) {
-            return;
-        }
-
-        let mut offset = 0;
-
-        for line in body.lines() {
-            let line_start = offset;
-            let global_line_start = body_offset + line_start;
-            let line_end_size = line_ending_size_at(body, line_start + line.len());
-            offset += line.len() + line_end_size;
-
-            if excluded.contains(global_line_start) {
-                continue;
-            }
-
-            let Some(caps) = EXTENDED_TASK.captures(line) else {
-                continue;
-            };
-
-            let content = caps.name("content").map(|m| m.as_str()).unwrap_or("");
-            if content.is_empty() {
-                continue;
-            }
-
-            let indent = caps.name("indent").map(|m| m.as_str()).unwrap_or("");
-            let marker = caps
-                .name("marker")
-                .and_then(|m| m.as_str().chars().next())
-                .unwrap_or(' ');
-            let task_start = global_line_start + indent.len();
-            let mut task_builder = TaskBuilder {
-                content: content.to_string(),
-                is_completed: crate::models::TaskStatus::from_marker(marker).is_completed(),
-                status: Some(marker),
-                position: SourcePosition::from_offset_indexed(
-                    &self.index,
-                    task_start,
-                    line.len() - indent.len(),
-                ),
-            };
-
-            result.tasks.push(task_builder.build());
-        }
-    }
-
-    /// Parse callouts (line-based, with excluded range awareness).
-    fn parse_callouts(
-        &self,
-        body: &str,
-        body_offset: usize,
-        excluded: &ExcludedRanges,
-        options: &ParseOptions,
-        result: &mut ParseResult,
-    ) {
-        if !has_callout(body) {
-            return;
-        }
-
-        let lines: Vec<&str> = body.lines().collect();
-        let mut offset = 0;
-        let mut i = 0;
-
-        while i < lines.len() {
-            let line = lines[i];
-            let line_start = offset;
-            let global_line_start = body_offset + line_start;
-            let line_end_size = line_ending_size_at(body, offset + line.len());
-            offset += line.len() + line_end_size;
-
-            // Skip if this line is in an excluded range
-            if excluded.contains(global_line_start) {
-                i += 1;
-                continue;
-            }
-
-            if let Some(caps) = CALLOUT.captures(line) {
-                let callout = if options.full_callouts {
-                    self.parse_callout_full(
-                        &lines,
-                        body,
-                        &mut i,
-                        global_line_start,
-                        &caps,
-                        excluded,
-                        body_offset,
-                        &mut offset,
-                    )
-                } else {
-                    i += 1;
-                    self.parse_callout_simple(line, global_line_start, &caps)
-                };
-                result.callouts.push(callout);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    /// Parse simple callout (header only).
-    fn parse_callout_simple(
-        &self,
-        line: &str,
-        global_offset: usize,
-        caps: &regex::Captures,
-    ) -> Callout {
-        let type_str = caps.get(1).unwrap().as_str();
-        let fold_marker = caps.get(2).unwrap().as_str();
-        let title_text = caps.get(3).unwrap().as_str();
-
-        Callout {
-            type_: parse_callout_type(type_str),
-            title: if title_text.is_empty() {
-                None
-            } else {
-                Some(title_text.to_string())
-            },
-            content: String::new(),
-            position: SourcePosition::from_offset_indexed(&self.index, global_offset, line.len()),
-            is_foldable: !fold_marker.is_empty(),
-        }
-    }
-
-    /// Parse callout with full multi-line content.
-    #[allow(clippy::too_many_arguments)]
-    fn parse_callout_full(
-        &self,
-        lines: &[&str],
-        body: &str,
-        i: &mut usize,
-        global_line_start: usize,
-        caps: &regex::Captures,
-        excluded: &ExcludedRanges,
-        body_offset: usize,
-        offset: &mut usize,
-    ) -> Callout {
-        let start_line_idx = *i;
-        let first_line = lines[start_line_idx];
-        let type_str = caps.get(1).unwrap().as_str();
-        let fold_marker = caps.get(2).unwrap().as_str();
-        let title_text = caps.get(3).unwrap().as_str();
-
-        // Collect continuation lines
-        let mut callout_content = String::new();
-        *i += 1;
-
-        while *i < lines.len() {
-            let line = lines[*i];
-            let line_global_start = body_offset + *offset;
-
-            // Skip excluded ranges
-            if excluded.contains(line_global_start) {
-                *offset += line.len() + line_ending_size_at(body, *offset + line.len());
-                *i += 1;
-                continue;
-            }
-
-            // Check if this is a new callout (stop)
-            if CALLOUT.is_match(line) {
-                break;
-            }
-
-            // Check if continuation line
-            if let Some(cont_caps) = CALLOUT_CONT.captures(line) {
-                let content_part = cont_caps.get(1).unwrap().as_str();
-                if !callout_content.is_empty() {
-                    callout_content.push('\n');
-                }
-                callout_content.push_str(content_part);
-                *offset += line.len() + line_ending_size_at(body, *offset + line.len());
-                *i += 1;
-            } else {
-                break;
-            }
-        }
-
-        Callout {
-            type_: parse_callout_type(type_str),
-            title: if title_text.is_empty() {
-                None
-            } else {
-                Some(title_text.to_string())
-            },
-            content: callout_content,
-            position: SourcePosition::from_offset_indexed(
-                &self.index,
-                global_line_start,
-                first_line.len(),
-            ),
-            is_foldable: !fold_marker.is_empty(),
         }
     }
 }
@@ -1264,6 +1333,148 @@ fn add_wikilink_exclusions(body: &str, body_offset: usize, excluded: &mut Exclud
     }
 }
 
+/// The first line of a callout: `[!type]`, a fold marker, a title.
+struct CalloutHeader<'a> {
+    /// The type identifier, as written.
+    type_: &'a str,
+    /// Whether a `+` or `-` follows the type.
+    foldable: bool,
+    /// The text after that, without the space around it. Empty when the
+    /// callout has no title.
+    title: &'a str,
+}
+
+impl<'a> CalloutHeader<'a> {
+    /// The header `line` is, if it opens with `[!type]`.
+    ///
+    /// A type identifier is whatever the brackets hold, so a custom type
+    /// such as `[!custom-question-type]` is one. What follows a `|` in it is
+    /// metadata for a theme (`[!note|right]`), not part of the type. A
+    /// bracket is not: `[![badge](b.svg)](x)` is a linked image.
+    fn of(line: &'a str) -> Option<Self> {
+        let inside = line.strip_prefix("[!")?;
+        let close = inside.find(']')?;
+        let (identifier, rest) = (&inside[..close], &inside[close + 1..]);
+        let type_ = identifier.split('|').next().unwrap_or_default().trim();
+        if type_.is_empty() || identifier.contains('[') {
+            return None;
+        }
+        let (foldable, rest) = match rest.strip_prefix(['+', '-']) {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        Some(Self {
+            type_,
+            foldable,
+            title: rest.trim(),
+        })
+    }
+}
+
+/// `line` without the `>` markers of the `depth` quotes it sits in, and the
+/// one space after each. A line that continues a quote without a marker
+/// (CommonMark's lazy continuation) is returned as it is.
+fn without_quote_markers(line: &str, depth: usize) -> &str {
+    let mut rest = line;
+    for _ in 0..depth {
+        let Some(quoted) = rest.trim_start_matches([' ', '\t']).strip_prefix('>') else {
+            break;
+        };
+        rest = quoted.strip_prefix(' ').unwrap_or(quoted);
+    }
+    rest
+}
+
+/// A Markdown image being read: `![alt](destination)`.
+struct OpenImage {
+    /// Where the image starts, at its `!`.
+    start: usize,
+    /// The form it is written in: inline, or one of the reference forms.
+    written_as: CmLinkType,
+    /// Its destination, as written.
+    destination: String,
+    /// Its alt text so far.
+    alt: String,
+}
+
+/// A task whose list item is still open.
+struct OpenTask {
+    /// The character in the checkbox.
+    status: char,
+    /// Where the checkbox ends. Inline events before this are the checkbox
+    /// itself, which pulldown-cmark reports as text unless it is `[ ]` or
+    /// `[x]`.
+    text_start: usize,
+    /// The task's line.
+    position: SourcePosition,
+    /// The task's text so far.
+    text: String,
+    /// Whether the item's first block, which is the task's text, is still
+    /// being read.
+    reading: bool,
+}
+
+impl OpenTask {
+    fn build(self) -> TaskItem {
+        TaskBuilder {
+            content: self.text.trim().to_string(),
+            is_completed: crate::models::TaskStatus::from_marker(self.status).is_completed(),
+            status: Some(self.status),
+            position: self.position,
+        }
+        .build()
+    }
+}
+
+/// The task an inline at `range` is text of: the innermost open item's,
+/// while its first block is being read.
+fn task_reading<'a>(
+    open_items: &'a mut [Option<OpenTask>],
+    range: &Range<usize>,
+) -> Option<&'a mut OpenTask> {
+    open_items
+        .last_mut()?
+        .as_mut()
+        .filter(|task| task.reading && range.start >= task.text_start)
+}
+
+/// The checkbox a list item opens with, given the item's source from its
+/// marker on: the character between the brackets, and the length of the
+/// item up to the end of the checkbox.
+///
+/// A checkbox follows the list marker (a bullet, or a number and its `.` or
+/// `)`), holds exactly one character, and is followed by whitespace or the
+/// end of the line, as GFM asks of `[ ]` and `[x]`. Obsidian takes any
+/// character as the status: `- [/] started`, `1. [?] unsure`.
+fn checkbox(item: &str) -> Option<(char, usize)> {
+    let after_marker = item.strip_prefix(['-', '*', '+']).or_else(|| {
+        let after_number = item.trim_start_matches(|c: char| c.is_ascii_digit());
+        (after_number.len() < item.len())
+            .then(|| after_number.strip_prefix(['.', ')']))
+            .flatten()
+    })?;
+    let mut inside = after_marker
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('[')?
+        .chars();
+    let status = inside.next().filter(|c| !matches!(c, '\n' | '\r'))?;
+    let after = inside.as_str().strip_prefix(']')?;
+    after
+        .chars()
+        .next()
+        .is_none_or(char::is_whitespace)
+        .then_some((status, item.len() - after.len()))
+}
+
+/// Whether `inner` is two or more numbers with commas between them, the
+/// inside of a YAML list such as `[10, 20]`.
+fn is_number_list(inner: &str) -> bool {
+    inner.contains(',')
+        && inner
+            .split(',')
+            .all(|part| part.trim().parse::<f64>().is_ok())
+}
+
 /// Whether an inline at `range` is part of the text of the heading being
 /// read, rather than of the attribute block that ends it.
 fn in_heading_text(
@@ -1273,20 +1484,6 @@ fn in_heading_text(
     heading
         .as_ref()
         .is_some_and(|(_, _, text_end)| range.start < *text_end)
-}
-
-fn line_ending_size_at(content: &str, offset: usize) -> usize {
-    let Some(remaining) = content.get(offset..) else {
-        return 0;
-    };
-
-    if remaining.starts_with("\r\n") {
-        2
-    } else if remaining.starts_with('\n') {
-        1
-    } else {
-        0
-    }
 }
 
 fn task_line_start_for_marker(content: &str, index: &LineIndex, marker_offset: usize) -> usize {
@@ -1323,17 +1520,24 @@ fn leading_ascii_whitespace_len(s: &str) -> usize {
         .count()
 }
 
-/// Parse callout type string into enum.
+/// The callout type a type identifier names, by Obsidian's list of
+/// supported types and their aliases (its help, Callouts). The identifier
+/// is case-insensitive, and "any unsupported type defaults to the `note`
+/// type", which is where a custom type lands.
+///
+/// Obsidian lists `important` as an alias of `tip`. It keeps its own
+/// variant here, as GitHub's `[!IMPORTANT]` alert is a type of its own.
 fn parse_callout_type(type_str: &str) -> CalloutType {
     match type_str.to_lowercase().as_str() {
         "note" => CalloutType::Note,
-        "tip" => CalloutType::Tip,
+        "abstract" | "summary" | "tldr" => CalloutType::Abstract,
+        "tip" | "hint" => CalloutType::Tip,
         "info" => CalloutType::Info,
         "todo" => CalloutType::Todo,
         "important" => CalloutType::Important,
-        "success" => CalloutType::Success,
-        "question" => CalloutType::Question,
-        "warning" => CalloutType::Warning,
+        "success" | "check" | "done" => CalloutType::Success,
+        "question" | "help" | "faq" => CalloutType::Question,
+        "warning" | "caution" | "attention" => CalloutType::Warning,
         "failure" | "fail" | "missing" => CalloutType::Failure,
         "danger" | "error" => CalloutType::Danger,
         "bug" => CalloutType::Bug,
@@ -1673,7 +1877,7 @@ mod tests {
 
     #[test]
     fn test_full_callout_crlf_offsets_next_callout() {
-        let content = "> [!NOTE] First\r\n> Line 1\r\n> [!WARNING] Second\r\n> Line 2";
+        let content = "> [!NOTE] First\r\n> Line 1\r\n\r\n> [!WARNING] Second\r\n> Line 2";
         let engine = ParseEngine::new(content);
         let result = engine.parse(&ParseOptions::all().with_full_callouts());
 
@@ -1681,7 +1885,7 @@ mod tests {
         assert_eq!(result.callouts[0].content, "Line 1");
         assert_eq!(result.callouts[1].title, Some("Second".to_string()));
         assert_eq!(result.callouts[1].content, "Line 2");
-        assert_eq!(result.callouts[1].position.line, 3);
+        assert_eq!(result.callouts[1].position.line, 4);
         assert_eq!(result.callouts[1].position.column, 1);
     }
 
@@ -2229,20 +2433,16 @@ Back to normal [[Valid]]
     // Tag regex and TaskStatus integration tests
     // =========================================================================
 
+    /// A tag can start with a digit, but it needs one character that is
+    /// not a digit: `#2024` is a number, not a tag.
     #[test]
     fn test_digit_first_tag() {
-        // Tags that start with a digit should be extracted; the regex allows [a-zA-Z0-9_]
-        // as the first character of the tag name.
-        let content = "#2024 is a year";
+        let content = "#2024 is a year and #2024-plan is a tag";
         let engine = ParseEngine::new(content);
         let result = engine.parse(&ParseOptions::all());
 
         let names: Vec<&str> = result.tags.iter().map(|t| t.name.as_str()).collect();
-        assert!(
-            names.contains(&"2024"),
-            "expected tag '2024' in {:?}",
-            names
-        );
+        assert_eq!(names, ["2024-plan"]);
     }
 
     #[test]

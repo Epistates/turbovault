@@ -219,6 +219,24 @@ fn the_fixture_still_covers_every_construct_that_has_broken() {
         ("a fence in a list item", "in_a_list_item()"),
         ("a details block", "<summary>A details block</summary>"),
         ("a table", "|:---------|:--------:|---------:|"),
+        ("a wikilink with parentheses", "[[Meeting (2024)]]"),
+        ("an alias with parentheses in its target", "[[Note (draft)|"),
+        ("an alias in a table cell", "[[cell-note\\|Cell Alias]]"),
+        ("an image in a table cell", "| ![img-in-cell](cell.png) |"),
+        ("an HTML block with text", "<div align=\"center\">"),
+        ("a details tag in inline code", "`<details>`"),
+        (
+            "a details tag in a fence",
+            "<summary>details-in-a-fence</summary>",
+        ),
+        (
+            "a details block in a details block",
+            "<summary>A nested details block</summary>",
+        ),
+        (
+            "a details block that is never closed",
+            "<summary>A details block that is never closed</summary>",
+        ),
     ] {
         assert!(
             FIXTURE.contains(needle),

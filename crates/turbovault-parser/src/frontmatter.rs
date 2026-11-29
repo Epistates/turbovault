@@ -248,6 +248,89 @@ pub(crate) fn lone_cr_to_lf(content: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(normalized).unwrap_or_else(|_| content.to_string()))
 }
 
+/// The comments in front matter, as byte ranges of `text`, in order.
+///
+/// A `#` starts a comment at the start of a line or after a space, and the
+/// comment runs to the end of the line. A `#` inside a quoted value is
+/// text (`"[[Note #1]]"`), and so is every line of a block scalar
+/// (`summary: |`). TOML front matter is read by the same rule.
+///
+/// This is a scan of lines, not a YAML parse: it has to answer for front
+/// matter that does not parse, and a parser would not say where its
+/// comments were.
+pub(crate) fn front_matter_comments(text: &str) -> Vec<Range<usize>> {
+    let mut comments = Vec::new();
+    // The indentation of the key a block scalar belongs to. The scalar's
+    // lines are the ones indented further, and blank ones.
+    let mut block_scalar: Option<usize> = None;
+    let mut line_start = 0;
+    for line in text.split_inclusive('\n') {
+        let start = line_start;
+        line_start += line.len();
+
+        let line = line.trim_end_matches(['\n', '\r']);
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if let Some(key_indent) = block_scalar {
+            if indent == line.len() || indent > key_indent {
+                continue;
+            }
+            block_scalar = None;
+        }
+
+        let comment = comment_start(line);
+        if let Some(at) = comment {
+            comments.push(start + at..start + line.len());
+        }
+        if opens_block_scalar(&line[..comment.unwrap_or(line.len())]) {
+            block_scalar = Some(indent);
+        }
+    }
+    comments
+}
+
+/// Where the comment on `line` starts, if it has one.
+fn comment_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    // The quote a quoted scalar opened with, while inside one.
+    let mut quote: Option<u8> = None;
+    // The last byte that was not a space, outside quotes.
+    let mut before = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match quote {
+            Some(b'"') if byte == b'\\' => at += 1,
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'#' if at == 0 || matches!(bytes[at - 1], b' ' | b'\t') => return Some(at),
+                // A quote opens a scalar only where a value can start. An
+                // apostrophe in `title: Don't panic` is text.
+                b'"' | b'\''
+                    if matches!(before, None | Some(b':' | b'-' | b'[' | b'{' | b',' | b'=')) =>
+                {
+                    quote = Some(byte);
+                }
+                b' ' | b'\t' => {}
+                _ => before = Some(byte),
+            },
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether `line`, without its comment, ends with a block scalar header:
+/// `key: |`, `- >-`, `key: |2+`.
+fn opens_block_scalar(line: &str) -> bool {
+    let header = line
+        .trim_end()
+        .trim_end_matches(|c: char| c == '+' || c == '-' || c.is_ascii_digit());
+    header
+        .strip_suffix(['|', '>'])
+        .is_some_and(|key| key.ends_with([' ', '\t']) && key.trim_end().ends_with([':', '-']))
+}
+
 /// The deepest `[` / `{` nesting in `yaml`, counting brackets everywhere,
 /// quoted text included. Tracking quotes would let an apostrophe in a plain
 /// scalar hide real nesting from this scan; counting everything can only
@@ -425,6 +508,56 @@ mod tests {
     fn a_lone_carriage_return_becomes_a_line_feed_in_place() {
         assert!(matches!(lone_cr_to_lf("a\r\nb\n"), Cow::Borrowed(_)));
         assert_eq!(lone_cr_to_lf("a\rb\r\nc\r"), "a\nb\r\nc\n");
+    }
+
+    /// The text of each comment `front_matter_comments` finds.
+    fn comments(text: &str) -> Vec<&str> {
+        front_matter_comments(text)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
+    }
+
+    #[test]
+    fn a_hash_after_a_space_starts_a_comment() {
+        assert_eq!(
+            comments("---\n# top\nkey: value # trailing\n  # indented\nlist: [a, b] #c\n---"),
+            ["# top", "# trailing", "# indented", "#c"]
+        );
+    }
+
+    #[test]
+    fn a_hash_in_a_value_is_not_a_comment() {
+        // Inside a word, and inside either kind of quotes.
+        assert_eq!(
+            comments("up: [[Note#Heading]]\ncolor: a#b\nx: \"[[Note #1]]\"\ny: '[[Note #2]]'\n"),
+            Vec::<&str>::new()
+        );
+        // A quote closes, and an escaped one does not close it.
+        assert_eq!(
+            comments("x: \"a \\\" # b\" # real\ny: 'it''s # in' # real too\n"),
+            ["# real", "# real too"]
+        );
+        // An apostrophe in a plain value opens nothing.
+        assert_eq!(comments("title: Don't panic # note\n"), ["# note"]);
+        assert_eq!(
+            comments("links: [\"[[A #1]]\", '[[B #2]]'] # two\n"),
+            ["# two"]
+        );
+    }
+
+    #[test]
+    fn a_block_scalars_lines_are_text() {
+        assert_eq!(
+            comments("summary: |\n  # a heading [[Link]]\n\n  more # text\nnext: 1 # yes\n"),
+            ["# yes"]
+        );
+        assert_eq!(
+            comments("- >-\n    # folded\n- b # yes\nkey: |2+ # header\n   # text\n"),
+            ["# yes", "# header"]
+        );
+        // A value that only ends with a bar is not a block scalar.
+        assert_eq!(comments("path: a |\n  # comment\n"), ["# comment"]);
     }
 
     #[test]

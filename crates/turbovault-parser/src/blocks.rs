@@ -14,26 +14,82 @@ use pulldown_cmark::{
     Alignment as CmarkAlignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
 };
 use regex::Regex;
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::LazyLock;
 use turbovault_core::{ContentBlock, InlineElement, ListItem, TableAlignment};
+
+use crate::parsers::link_utils::split_wikilink;
 
 // ============================================================================
 // Wikilink preprocessing (converts [[x]] to [x](wikilink:x) for pulldown-cmark)
 // ============================================================================
 
-/// Regex for wikilinks: [[target]] or [[target|alias]]
+/// Regex for wikilinks: `[[target]]` or `[[target|alias]]`, on one line and
+/// with no bracket inside, as the engine reads them.
 static WIKILINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]").unwrap());
+    LazyLock::new(|| Regex::new(r"\[\[([^\[\]\n]+)\]\]").unwrap());
 
 /// Preprocess wikilinks to standard markdown links with wikilink: prefix.
 /// This allows pulldown-cmark to parse them as regular links.
+///
+/// The target and alias are split the way the engine splits them, so the
+/// escaped pipe a table needs, `[[Note\|Alias]]`, is read as the pipe it
+/// is. The destination is written so that any target survives: a note
+/// called `Meeting (2024)` used to come back cut at its first `)`.
 fn preprocess_wikilinks(markdown: &str) -> String {
     replace_outside_code(markdown, &WIKILINK_RE, |caps| {
-        let target = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-        let alias = caps.get(2).map(|m| m.as_str().trim());
-        let display_text = alias.unwrap_or(target);
-        format!("[{}](wikilink:{})", display_text, target)
+        let (target, alias) = split_wikilink(&caps[1]);
+        let target = target.trim();
+        if target.is_empty() {
+            return caps[0].to_string();
+        }
+        let display_text = alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+            .unwrap_or(target);
+        format!(
+            "[{display_text}]({})",
+            link_destination(&format!("wikilink:{target}"))
+        )
     })
+}
+
+/// A link destination as Markdown writes it: as it is when a bare
+/// destination can hold it, otherwise in angle brackets, which can hold
+/// spaces and unbalanced parentheses.
+fn link_destination(destination: &str) -> String {
+    let mut open_parentheses = 0usize;
+    let bare = !destination.is_empty()
+        && destination.chars().all(|c| match c {
+            '(' => {
+                open_parentheses += 1;
+                true
+            }
+            ')' => {
+                let balanced = open_parentheses > 0;
+                open_parentheses = open_parentheses.saturating_sub(1);
+                balanced
+            }
+            '<' | '>' => false,
+            c => !c.is_whitespace(),
+        })
+        && open_parentheses == 0;
+    if bare {
+        return destination.to_string();
+    }
+
+    let mut bracketed = String::with_capacity(destination.len() + 2);
+    bracketed.push('<');
+    for c in destination.chars() {
+        if matches!(c, '<' | '>' | '\\') {
+            bracketed.push('\\');
+        }
+        bracketed.push(c);
+    }
+    bracketed.push('>');
+    bracketed
 }
 
 /// The CommonMark extensions blocks are parsed with.
@@ -52,19 +108,7 @@ fn replace_outside_code(
     if !re.is_match(markdown) {
         return markdown.to_string();
     }
-    // In document order and disjoint, so a binary search finds the one that
-    // could hold a match.
-    let code: Vec<std::ops::Range<usize>> = Parser::new_ext(markdown, block_options())
-        .into_offset_iter()
-        .filter_map(|(event, range)| match event {
-            Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => Some(range),
-            _ => None,
-        })
-        .collect();
-    let in_code = |offset: usize| {
-        let after = code.partition_point(|range| range.start <= offset);
-        after > 0 && offset < code[after - 1].end
-    };
+    let code = code_ranges(markdown);
 
     let mut out = String::with_capacity(markdown.len());
     let mut copied = 0;
@@ -72,7 +116,7 @@ fn replace_outside_code(
         let Some(whole) = caps.get(0) else {
             continue;
         };
-        if in_code(whole.start()) {
+        if in_code(&code, whole.start()) {
             continue;
         }
         out.push_str(&markdown[copied..whole.start()]);
@@ -83,9 +127,36 @@ fn replace_outside_code(
     out
 }
 
-/// Regex for links with spaces in URL (not valid CommonMark but common in wikis)
-static LINK_WITH_SPACES_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)<>]+\s[^)<>]*)\)").unwrap());
+/// The byte ranges of `markdown` that are code: fenced and indented blocks
+/// and inline code. In document order and disjoint, so a binary search
+/// finds the one that could hold an offset.
+fn code_ranges(markdown: &str) -> Vec<Range<usize>> {
+    Parser::new_ext(markdown, block_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => Some(range),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `offset` lies in one of the ranges [`code_ranges`] returned.
+fn in_code(code: &[Range<usize>], offset: usize) -> bool {
+    let after = code.partition_point(|range| range.start <= offset);
+    after > 0 && offset < code[after - 1].end
+}
+
+/// Regex for links with spaces in URL (not valid CommonMark but common in
+/// wikis). The URL may hold parentheses that pair up, as CommonMark allows
+/// in any destination, so `[x](My File (1).md)` is taken whole.
+static LINK_WITH_SPACES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\[([^\]]+)\]\(",
+        r"((?:[^()<>\s]|\([^()<>]*\))*\s(?:[^()<>]|\([^()<>]*\))*)",
+        r"\)",
+    ))
+    .unwrap()
+});
 
 /// Render an image back to its markdown spelling.
 ///
@@ -116,9 +187,8 @@ fn format_image(alt: &str, src: &str, title: Option<&str>) -> String {
 /// destination containing a space. The returned title keeps its quotes, so a
 /// caller can re-emit it verbatim.
 ///
-/// Only `"` and `'` are recognised. CommonMark also allows a `(…)` title, but
-/// [`LINK_WITH_SPACES_RE`] cannot capture one because its target class
-/// excludes `)`.
+/// Only `"` and `'` are recognised. CommonMark also allows a `(…)` title,
+/// which [`LINK_WITH_SPACES_RE`] reads as part of the destination.
 fn split_link_title(target: &str) -> (&str, Option<&str>) {
     let trimmed = target.trim_end();
     let quote = match trimmed.chars().last() {
@@ -167,71 +237,148 @@ fn preprocess_links_with_spaces(markdown: &str) -> String {
 // Details block extraction (HTML <details><summary>)
 // ============================================================================
 
-/// Extract HTML <details> blocks and replace with placeholders.
-fn extract_details_blocks(markdown: &str) -> (String, Vec<ContentBlock>) {
-    let mut details_blocks = Vec::new();
-    let mut result = String::new();
-    let mut current_pos = 0;
+/// Deepest a `<details>` block nests inside another in the blocks
+/// [`parse_blocks`] returns. A block nested deeper is left as the HTML it
+/// is, and its text is still read.
+///
+/// This is a bound on cost, as [`MAX_LIST_DEPTH`] is. What a block holds is
+/// parsed again as a document of its own, once per level, so without a
+/// limit a note of nothing but nested blocks costs its size times its
+/// depth, and recurses as deep. Nobody nests sixteen by hand.
+pub const MAX_DETAILS_DEPTH: usize = 16;
 
-    while current_pos < markdown.len() {
-        if markdown[current_pos..].starts_with("<details")
-            && let Some(tag_end) = markdown[current_pos..].find('>')
-            && let details_start = current_pos + tag_end + 1
-            && let Some(details_end_pos) = markdown[details_start..].find("</details>")
-        {
-            let details_end = details_start + details_end_pos;
-            let details_content = &markdown[details_start..details_end];
+/// A `<details>` block in the text: its opening tag through its closing one.
+struct DetailsSpan {
+    /// Where the opening tag starts.
+    start: usize,
+    /// The text between the tags.
+    inner: Range<usize>,
+    /// Where the block ends, past `</details>`.
+    end: usize,
+}
 
-            // Extract summary
-            let summary = extract_summary(details_content);
+/// The `<details>` blocks in `markdown` that are inside no other, in order.
+///
+/// One pass over the tags, pairing each closing tag with the nearest
+/// opening one still open, the way HTML nests. A tag inside code is code.
+/// An opening tag that is never closed is left as text, and so costs
+/// nothing: looking for its closing tag from every one of them is what made
+/// a note of unclosed tags take time quadratic in its size.
+fn details_spans(markdown: &str) -> Vec<DetailsSpan> {
+    const OPENING: &str = "<details";
+    const CLOSING: &str = "</details>";
 
-            // Extract content after </summary>
-            let content_start = if let Some(summary_end_pos) = details_content.find("</summary>") {
-                let summary_tag_end = summary_end_pos + "</summary>".len();
-                &details_content[summary_tag_end..]
-            } else {
-                details_content
-            };
+    let code = code_ranges(markdown);
+    // The opening tags not closed yet: where each starts, and where the
+    // text after it does.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut spans: Vec<DetailsSpan> = Vec::new();
+    let mut searched = 0;
+    while let Some(found) = markdown[searched..].find('<') {
+        let tag = searched + found;
+        searched = tag + 1;
+        let rest = &markdown[tag..];
 
-            let content_trimmed = content_start.trim();
-
-            // Parse nested content
-            let nested_blocks = if !content_trimmed.is_empty() {
-                parse_blocks(content_trimmed)
-            } else {
-                Vec::new()
-            };
-
-            details_blocks.push(ContentBlock::Details {
-                summary,
-                content: content_trimmed.to_string(),
-                blocks: nested_blocks,
-            });
-
-            let consumed_end = details_end + "</details>".len();
-            let placeholder = format!("\n[DETAILS_BLOCK_{}]\n", details_blocks.len() - 1);
-            // Pad back to the height the block occupied. The placeholder is
-            // shorter than what it replaces, so without this every line after a
-            // `<details>` block reports a number from higher up the document.
-            let consumed_lines = markdown[current_pos..consumed_end].matches('\n').count();
-            let placeholder_lines = placeholder.matches('\n').count();
-            result.push_str(&placeholder);
-            for _ in 0..consumed_lines.saturating_sub(placeholder_lines) {
-                result.push('\n');
+        if let Some(after) = rest.strip_prefix(OPENING) {
+            // `<details>` or `<details open>`, closed before any other tag
+            // opens. Stopping at the next `<` keeps the scan to one pass.
+            let closes = after
+                .find(['>', '<'])
+                .filter(|&at| after.as_bytes()[at] == b'>');
+            let named = after.starts_with(|c: char| c == '>' || c.is_whitespace());
+            if let Some(closes) = closes
+                && named
+                && !in_code(&code, tag)
+            {
+                open.push((tag, tag + OPENING.len() + closes + 1));
             }
-            current_pos = consumed_end;
-            continue;
-        }
-
-        if let Some(ch) = markdown[current_pos..].chars().next() {
-            result.push(ch);
-            current_pos += ch.len_utf8();
-        } else {
-            break;
+        } else if rest.starts_with(CLOSING)
+            && !in_code(&code, tag)
+            && let Some((start, inner_start)) = open.pop()
+        {
+            // The blocks that closed since this one opened are inside it.
+            while spans.last().is_some_and(|span| span.start > start) {
+                spans.pop();
+            }
+            spans.push(DetailsSpan {
+                start,
+                inner: inner_start..tag,
+                end: tag + CLOSING.len(),
+            });
         }
     }
+    spans
+}
 
-    (result, details_blocks)
+/// Extract HTML `<details>` blocks and replace them with placeholders.
+///
+/// What a block holds is parsed as Markdown, in the same `context` one
+/// level of `<details>` deeper.
+fn extract_details_blocks(markdown: &str, context: Context) -> (Cow<'_, str>, Vec<ContentBlock>) {
+    if context.details_depth >= MAX_DETAILS_DEPTH || !markdown.contains("<details") {
+        return (Cow::Borrowed(markdown), Vec::new());
+    }
+    let spans = details_spans(markdown);
+    if spans.is_empty() {
+        return (Cow::Borrowed(markdown), Vec::new());
+    }
+
+    let mut details_blocks = Vec::with_capacity(spans.len());
+    let mut result = String::with_capacity(markdown.len());
+    let mut copied = 0;
+    for span in spans {
+        result.push_str(&markdown[copied..span.start]);
+        let details_content = &markdown[span.inner];
+
+        let summary = extract_summary(details_content);
+        let content = match details_content.find("</summary>") {
+            Some(summary_end) => &details_content[summary_end + "</summary>".len()..],
+            None => details_content,
+        }
+        .trim();
+        let nested_blocks = if content.is_empty() {
+            Vec::new()
+        } else {
+            parse_fragment(
+                content,
+                Context {
+                    start_line: 1,
+                    outer_item_line: None,
+                    details_depth: context.details_depth + 1,
+                    ..context
+                },
+            )
+        };
+        details_blocks.push(ContentBlock::Details {
+            summary,
+            content: content.to_string(),
+            blocks: nested_blocks,
+        });
+
+        let placeholder = format!("\n[DETAILS_BLOCK_{}]\n", details_blocks.len() - 1);
+        // Pad back to the height the block occupied. The placeholder is
+        // shorter than what it replaces, so without this every line after a
+        // `<details>` block reports a number from higher up the document.
+        let consumed_lines = markdown[span.start..span.end].matches('\n').count();
+        let placeholder_lines = placeholder.matches('\n').count();
+        // The placeholder has to be a paragraph of its own to be swapped
+        // for its block. A block written in the middle of a line would
+        // otherwise leave it in the text around it.
+        if !result.is_empty() && !result.ends_with('\n') {
+            result.push('\n');
+        }
+        result.push_str(&placeholder);
+        for _ in 0..consumed_lines.saturating_sub(placeholder_lines) {
+            result.push('\n');
+        }
+        if !markdown[span.end..].starts_with(['\n', '\r']) {
+            result.push('\n');
+        }
+        copied = span.end;
+    }
+    result.push_str(&markdown[copied..]);
+
+    (Cow::Owned(result), details_blocks)
 }
 
 /// Extract summary text from details content.
@@ -250,8 +397,124 @@ fn extract_summary(details_content: &str) -> String {
 }
 
 // ============================================================================
+// HTML blocks
+// ============================================================================
+
+/// The paragraph an HTML block reads as: its text, with the HTML as the
+/// paragraph's source. `None` for a block with nothing to read, such as a
+/// comment or a lone `<br>`.
+///
+/// Markdown has no block for HTML, and the text inside one is still text of
+/// the note. Dropping the block took `<div align="center">Roadmap</div>` out
+/// of search.
+fn html_paragraph(html: &str) -> Option<ContentBlock> {
+    let text = html_text(html);
+    (!text.is_empty()).then(|| ContentBlock::Paragraph {
+        content: html.trim().to_string(),
+        inline: vec![InlineElement::Text { value: text }],
+    })
+}
+
+/// The text a reader sees in `html`: what is outside its tags, with a space
+/// where each tag was so the words either side stay apart. A comment is not
+/// text, and neither is what `<script>` and `<style>` hold. Character
+/// references are left as written.
+///
+/// This serves search and word counts. It is one pass over the tags, not an
+/// HTML parser, and makes no promise for markup a browser would repair.
+fn html_text(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        text.push(' ');
+        let tag = &rest[open..];
+        rest = if let Some(comment) = tag.strip_prefix("<!--") {
+            comment.split_once("-->").map_or("", |(_, after)| after)
+        } else if let Some((name, after)) = tag[1..].split_once('>') {
+            match ["script", "style"]
+                .into_iter()
+                .find(|element| opens_element(name, element))
+            {
+                Some(element) => after_closing_tag(after, element),
+                None => after,
+            }
+        } else {
+            // A `<` that opens no tag is text.
+            text.push_str(tag);
+            ""
+        };
+    }
+    text.push_str(rest);
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `tag`, the inside of `<...>`, opens the element `name`.
+fn opens_element(tag: &str, name: &str) -> bool {
+    tag.get(..name.len())
+        .is_some_and(|found| found.eq_ignore_ascii_case(name))
+        && tag[name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '/')
+}
+
+/// `html` after the first closing tag of the element `name`, or nothing
+/// when the element is never closed.
+fn after_closing_tag<'a>(html: &'a str, name: &str) -> &'a str {
+    let mut rest = html;
+    while let Some(open) = rest.find("</") {
+        let tag = &rest[open + 2..];
+        if opens_element(tag.split('>').next().unwrap_or(tag), name) {
+            return tag.split_once('>').map_or("", |(_, after)| after);
+        }
+        rest = tag;
+    }
+    ""
+}
+
+// ============================================================================
 // Parser state machine
 // ============================================================================
+
+/// What a table cell holds in the blocks a parse returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cells {
+    /// The cell's Markdown, which is what [`parse_blocks`] has always
+    /// returned and what a consumer that renders the table wants: inline
+    /// code keeps its backticks and a link is `[text](url)`.
+    Markdown,
+    /// The text the cell renders as, for [`to_plain_text`]. A table has no
+    /// place for a cell's inline elements, so its text has to be taken
+    /// while the cell is being parsed.
+    Text,
+}
+
+/// What the parse of a fragment carries from the parse around it.
+#[derive(Debug, Clone, Copy)]
+struct Context {
+    /// Document line the fragment starts on, 1-based.
+    start_line: usize,
+    /// When the fragment is a blockquote inside a list item, the line the
+    /// outermost such item starts on.
+    outer_item_line: Option<usize>,
+    /// What table cells hold.
+    cells: Cells,
+    /// How many `<details>` blocks the fragment is inside.
+    details_depth: usize,
+}
+
+impl Context {
+    /// A whole document starting on `start_line`, parsed for its blocks.
+    fn document(start_line: usize) -> Self {
+        Self {
+            start_line,
+            outer_item_line: None,
+            cells: Cells::Markdown,
+            details_depth: 0,
+        }
+    }
+}
 
 /// Deepest a list nests inside another in the blocks [`parse_blocks`]
 /// returns, counted separately in the document and inside each blockquote.
@@ -314,6 +577,8 @@ struct ItemFrame {
 }
 
 struct BlockParserState {
+    /// What this parse was started with. A quote's re-parse inherits it.
+    context: Context,
     /// Document line the event being processed starts on, 1-based.
     current_line: usize,
     /// Document line the event being processed ends on. For a fenced block
@@ -323,11 +588,6 @@ struct BlockParserState {
     /// Document line the buffering blockquote started on, so the re-parse of
     /// its raw text can number its blocks from there instead of from zero.
     blockquote_start_line: usize,
-    /// When this parse is a blockquote's re-parse and that quote sits inside
-    /// a list item, the line the outermost such item starts on. Elements in
-    /// the quote measure their `line_offset` from it, so they agree with the
-    /// item's other elements.
-    outer_item_line: Option<usize>,
     paragraph_buffer: String,
     inline_buffer: Vec<InlineElement>,
     /// Lists open in the main document tree, outermost first.
@@ -340,6 +600,8 @@ struct BlockParserState {
     code_buffer: String,
     code_language: Option<String>,
     code_start_line: usize,
+    /// The lines of the HTML block being read.
+    html_buffer: String,
     /// The current image's title, held here rather than borrowing
     /// `paragraph_buffer`. Parking it there overwrote whatever the paragraph
     /// had accumulated, so `- item ![a](a.png)` lost its "item " prefix.
@@ -386,12 +648,13 @@ struct BlockParserState {
 }
 
 impl BlockParserState {
-    fn new(start_line: usize, outer_item_line: Option<usize>) -> Self {
+    fn new(context: Context) -> Self {
+        let start_line = context.start_line;
         Self {
+            context,
             current_line: start_line,
             current_end_line: start_line,
             blockquote_start_line: start_line,
-            outer_item_line,
             paragraph_buffer: String::new(),
             inline_buffer: Vec::new(),
             list_stack: Vec::new(),
@@ -400,6 +663,7 @@ impl BlockParserState {
             code_buffer: String::new(),
             code_language: None,
             code_start_line: 0,
+            html_buffer: String::new(),
             image_title: String::new(),
             blockquote_buffer: String::new(),
             blockquote_depth: 0,
@@ -523,8 +787,14 @@ impl BlockParserState {
         // item starts on, so a link inside the quote reports its
         // `line_offset` on the same scale as every other element the item
         // collects, rather than none at all.
-        let nested_blocks =
-            parse_blocks_anchored(&content, self.blockquote_start_line, self.item_anchor());
+        let nested_blocks = parse_fragment(
+            &content,
+            Context {
+                start_line: self.blockquote_start_line,
+                outer_item_line: self.item_anchor(),
+                ..self.context
+            },
+        );
         self.blockquote_buffer.clear();
         self.quoted_newlines = 0;
         self.quoted_scanned = 0;
@@ -719,11 +989,14 @@ impl BlockParserState {
 
     fn flush_table(&mut self, blocks: &mut Vec<ContentBlock>) {
         if self.in_table && !self.table_headers.is_empty() {
-            blocks.push(ContentBlock::Table {
-                headers: self.table_headers.clone(),
-                alignments: self.table_alignments.clone(),
-                rows: self.table_rows.clone(),
-            });
+            // A table in a list item is one of the item's blocks. Sent to
+            // the top level it landed ahead of the list it was written in.
+            let table = ContentBlock::Table {
+                headers: std::mem::take(&mut self.table_headers),
+                alignments: std::mem::take(&mut self.table_alignments),
+                rows: std::mem::take(&mut self.table_rows),
+            };
+            self.push_to_container(blocks, table);
             self.table_headers.clear();
             self.table_alignments.clear();
             self.table_rows.clear();
@@ -751,7 +1024,8 @@ impl BlockParserState {
     /// Source line of the outermost list item enclosing the current event,
     /// including one outside this parse when this is a blockquote's re-parse.
     fn item_anchor(&self) -> Option<usize> {
-        self.outer_item_line
+        self.context
+            .outer_item_line
             .or_else(|| self.item_stack.first().map(|frame| frame.start_line))
     }
 
@@ -920,6 +1194,30 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                 state.flush_code(blocks);
             }
         }
+        Event::Start(Tag::HtmlBlock) => {
+            state.html_buffer.clear();
+        }
+        Event::Html(html) => {
+            state.html_buffer.push_str(&html);
+        }
+        Event::End(TagEnd::HtmlBlock) => {
+            let html = std::mem::take(&mut state.html_buffer);
+            if state.in_blockquote {
+                // Written back for the quote's re-parse, like a fenced
+                // block: on its own line and at the open item's column.
+                state.open_quoted_block(state.current_line);
+                let indent = state.quoted_item_indent();
+                for (number, line) in html.lines().enumerate() {
+                    if number > 0 {
+                        state.blockquote_buffer.push_str(&indent);
+                    }
+                    state.blockquote_buffer.push_str(line);
+                    state.blockquote_buffer.push('\n');
+                }
+            } else if let Some(paragraph) = html_paragraph(&html) {
+                state.push_to_container(blocks, paragraph);
+            }
+        }
         // A list inside a blockquote is written back into the buffer as
         // markdown, the same as the fenced blocks above. Flushing it to
         // `blocks` instead put an item-less list ahead of the quote and left
@@ -1075,6 +1373,19 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             state.quoted_item_indents.clear();
         }
         Event::Start(Tag::Table(alignments)) => {
+            // A tight item's text is still pending when a table opens right
+            // under it, and the table's cells collect in the same buffer.
+            // It becomes the item's first block, where closing the item
+            // looks for its text.
+            if !state.in_blockquote
+                && !state.paragraph_buffer.is_empty()
+                && let Some(item) = state.item_stack.last_mut()
+            {
+                item.blocks.push(ContentBlock::Paragraph {
+                    content: std::mem::take(&mut state.paragraph_buffer),
+                    inline: std::mem::take(&mut state.inline_buffer),
+                });
+            }
             state.in_table = true;
             state.table_alignments = alignments
                 .iter()
@@ -1108,7 +1419,18 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             state.inline_buffer.clear();
         }
         Event::End(TagEnd::TableCell) => {
-            state.current_row.push(state.paragraph_buffer.clone());
+            // A table in a quote is written back out for the quote's
+            // re-parse, which needs the cell's Markdown whatever the cells
+            // of the result hold.
+            let cell = match state.context.cells {
+                Cells::Text if !state.in_blockquote => state
+                    .inline_buffer
+                    .iter()
+                    .map(InlineElement::to_plain_text)
+                    .collect(),
+                _ => state.paragraph_buffer.clone(),
+            };
+            state.current_row.push(cell);
             state.paragraph_buffer.clear();
             state.inline_buffer.clear();
         }
@@ -1146,6 +1468,9 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                 state.paragraph_buffer.push('`');
                 state.paragraph_buffer.push_str(&text);
                 state.paragraph_buffer.push('`');
+                state.inline_buffer.push(InlineElement::Code {
+                    value: text.to_string(),
+                });
             } else {
                 state.in_code_inline = true;
                 state.add_inline_text(&text);
@@ -1282,7 +1607,14 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             // top-level blocks, hoisted clean out of the list, while
             // `flush_paragraph` discarded the item's own text. An image in an
             // item belongs to the item whether or not the list is loose.
-            if state.in_heading || state.in_paragraph || !state.item_stack.is_empty() {
+            // A table cell has no Paragraph events either, and an image in
+            // one belongs to the cell: it used to land ahead of the table,
+            // leaving the cell empty.
+            if state.in_heading
+                || state.in_paragraph
+                || state.in_table
+                || !state.item_stack.is_empty()
+            {
                 let element = InlineElement::Image {
                     alt: state.link_text.clone(),
                     src: state.link_url.clone(),
@@ -1514,6 +1846,12 @@ fn collect_inline_elements(blocks: &[ContentBlock], output: &mut Vec<InlineEleme
 /// - HTML details block extraction
 /// - Full pulldown-cmark parsing with GFM extensions
 ///
+/// Code is literal: a wikilink or a `<details>` tag in a code block or in
+/// inline code is left as written. Any other HTML block with text in it
+/// comes back as a paragraph, its HTML as the paragraph's `content` and
+/// its text as the paragraph's one inline element. A table cell holds the
+/// cell's Markdown.
+///
 /// # Example
 ///
 /// ```
@@ -1552,17 +1890,14 @@ fn line_index_of(starts: &[usize], offset: usize) -> usize {
 ///
 /// Use this when you need accurate line numbers for nested content.
 pub fn parse_blocks_from_line(markdown: &str, start_line: usize) -> Vec<ContentBlock> {
-    parse_blocks_anchored(markdown, start_line, None)
+    parse_fragment(markdown, Context::document(start_line))
 }
 
-/// [`parse_blocks_from_line`], for a fragment that sits inside a list item
-/// starting on `outer_item_line`, so the fragment's inline elements report
-/// their `line_offset` relative to that item.
-fn parse_blocks_anchored(
-    markdown: &str,
-    start_line: usize,
-    outer_item_line: Option<usize>,
-) -> Vec<ContentBlock> {
+/// Parse `markdown` into blocks in `context`: a document, or a fragment of
+/// one (what a quote or a `<details>` block holds) that takes its line
+/// numbers and its settings from the parse around it.
+fn parse_fragment(markdown: &str, context: Context) -> Vec<ContentBlock> {
+    let start_line = context.start_line;
     // A byte order mark is not text, and a lone `\r` is a line ending:
     // left alone, the first hides a heading on the first line and the
     // second runs every line of the document into one. Neither changes
@@ -1579,7 +1914,7 @@ fn parse_blocks_anchored(
     let preprocessed = preprocess_links_with_spaces(&preprocessed);
 
     // Extract details blocks
-    let (processed_markdown, details_blocks) = extract_details_blocks(&preprocessed);
+    let (processed_markdown, details_blocks) = extract_details_blocks(&preprocessed, context);
 
     // `into_offset_iter` carries each event's source span, which is the only
     // way a block learns where it sits. `current_line` was previously set once
@@ -1589,7 +1924,7 @@ fn parse_blocks_anchored(
     let line_starts = line_start_offsets(&processed_markdown);
     let parser = Parser::new_ext(&processed_markdown, block_options()).into_offset_iter();
     let mut blocks = Vec::new();
-    let mut state = BlockParserState::new(start_line, outer_item_line);
+    let mut state = BlockParserState::new(context);
 
     for (event, span) in parser {
         state.current_line = start_line + line_index_of(&line_starts, span.start);
@@ -1646,6 +1981,11 @@ fn parse_blocks_anchored(
 /// | `# Heading` | `Heading` |
 /// | `> quote` | (quote content) |
 /// | Code fences | (content preserved) |
+/// | A table | each row on a line, its cells' text tab-separated |
+/// | `<div>text</div>` | `text` |
+///
+/// A list item is a line of its own, however deep it nests, and so is each
+/// block inside a quote or a `<details>` block.
 ///
 /// # Example
 ///
@@ -1660,7 +2000,13 @@ fn parse_blocks_anchored(
 /// assert_eq!(plain, "See Note and display");
 /// ```
 pub fn to_plain_text(markdown: &str) -> String {
-    let blocks = parse_blocks(markdown);
+    let blocks = parse_fragment(
+        markdown,
+        Context {
+            cells: Cells::Text,
+            ..Context::document(1)
+        },
+    );
     blocks
         .iter()
         .map(ContentBlock::to_plain_text)
@@ -1695,6 +2041,70 @@ mod tests {
             .collect();
         assert_eq!(text, "first line continued");
         assert_eq!(items[1].content, "next");
+    }
+
+    #[test]
+    fn html_text_is_what_lies_outside_the_tags() {
+        assert_eq!(
+            html_text("<div align=\"center\">Roadmap</div>\n"),
+            "Roadmap"
+        );
+        // A tag stands between words, wherever it is.
+        assert_eq!(html_text("<td>one</td><td>two</td>"), "one two");
+        assert_eq!(html_text("<p\n class=\"x\">a\n  b</p>"), "a b");
+        // What a reader never sees is not text.
+        assert_eq!(html_text("a <!-- hidden --> b <!-- unclosed"), "a b");
+        assert_eq!(
+            html_text("a<STYLE type=\"text/css\">p { x: y }</Style>b<script>let c;</script >d"),
+            "a b d"
+        );
+        assert_eq!(html_text("a<script>never closed"), "a");
+        // A tag that only starts like one of those is an ordinary tag.
+        assert_eq!(html_text("<styled>kept</styled>"), "kept");
+        // A `<` that opens no tag is text.
+        assert_eq!(html_text("<b>a</b> < b"), "a < b");
+        assert_eq!(html_text("<br>\n<hr/>"), "");
+    }
+
+    #[test]
+    fn a_link_destination_is_bracketed_only_when_it_has_to_be() {
+        assert_eq!(link_destination("wikilink:Note"), "wikilink:Note");
+        assert_eq!(link_destination("wikilink:Note(1)"), "wikilink:Note(1)");
+        assert_eq!(link_destination("wikilink:My Note"), "<wikilink:My Note>");
+        assert_eq!(link_destination("wikilink:Smile :)"), "<wikilink:Smile :)>");
+        assert_eq!(link_destination("wikilink:)("), "<wikilink:)(>");
+        assert_eq!(link_destination("wikilink:a<b>"), "<wikilink:a\\<b\\>>");
+        assert_eq!(link_destination(""), "<>");
+    }
+
+    /// The outermost blocks, each with the text between its tags.
+    fn details(markdown: &str) -> Vec<&str> {
+        details_spans(markdown)
+            .into_iter()
+            .map(|span| &markdown[span.inner])
+            .collect()
+    }
+
+    #[test]
+    fn details_tags_pair_the_way_html_nests() {
+        assert_eq!(
+            details("<details>a</details> <details open>b</details>"),
+            ["a", "b"]
+        );
+        assert_eq!(
+            details("<details>a<details>b</details>c</details>d"),
+            ["a<details>b</details>c"]
+        );
+        // An opening tag that is never closed leaves the blocks after it alone.
+        assert_eq!(details("<details>a<details>b</details>c"), ["b"]);
+        assert_eq!(details("</details><details>a</details></details>"), ["a"]);
+        // Not a details tag, and tags inside code.
+        assert_eq!(details("<detailsx>a</details>"), Vec::<&str>::new());
+        assert_eq!(details("<details a</details>"), Vec::<&str>::new());
+        assert_eq!(
+            details("`<details>` a </details>\n\n```\n<details>b</details>\n```\n"),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]

@@ -40,13 +40,14 @@ use crate::engine::ParseEngine;
 pub struct ParseOptions {
     /// Parse YAML frontmatter
     pub parse_frontmatter: bool,
-    /// Parse wikilinks and embeds
+    /// Parse wikilinks and embeds, Markdown-style embeds (`![alt](Note.md)`)
+    /// included
     pub parse_wikilinks: bool,
     /// Parse markdown links such as `[text](url)`
     pub parse_markdown_links: bool,
     /// Parse headings (H1-H6)
     pub parse_headings: bool,
-    /// Parse task items (`- [ ]` / `- [x]`)
+    /// Parse task items (`- [ ]`, `- [x]`, or any other status character)
     pub parse_tasks: bool,
     /// Parse callout blocks (> [!NOTE])
     pub parse_callouts: bool,
@@ -144,13 +145,14 @@ pub struct ParsedContent {
     pub headings: Vec<Heading>,
     /// Wikilinks: `[[Note]]`, `[[Note|alias]]`, `[[Note#heading]]`
     pub wikilinks: Vec<Link>,
-    /// Embeds: `![[image.png]]`, `![[Note]]`
+    /// Embeds: `![[image.png]]`, `![[Note]]`, and Markdown-style embeds
+    /// of files in the vault, `![alt](Note.md)`
     pub embeds: Vec<Link>,
     /// Standard markdown links: `[text](url)`
     pub markdown_links: Vec<Link>,
     /// Inline tags: #tag, #nested/tag
     pub tags: Vec<Tag>,
-    /// Task items: `- [ ]`, `- [x]`
+    /// Task items: `- [ ]`, `- [x]`, and any other status (`- [/]`)
     pub tasks: Vec<TaskItem>,
     /// Callout blocks: > [!NOTE]
     pub callouts: Vec<Callout>,

@@ -21,6 +21,8 @@
 //!   escaping, and a fragment or title after the path is kept as written
 //! - Reference:     `[x][ref]`, `[ref][]` and `[ref]` take their destination
 //!   from a definition, `[ref]: old.md`, which is rewritten the same way
+//! - Embed:         `![x](old.md)` -> `![x](new.md)`, in each of the forms
+//!   above
 //!
 //! Links are found by the parser, not by a pattern over the text, so a
 //! link inside code is never touched and every edit lands on a span the
@@ -260,28 +262,38 @@ fn rewrite_destination(
     })
 }
 
-/// Whether `link` is a reference link, `[x][ref]`, `[ref][]` or `[ref]`,
-/// whose destination is in a definition rather than in its span.
+/// Whether `link` is a reference link, `[x][ref]`, `[ref][]` or `[ref]`
+/// (or the same with a `!`, an embed), whose destination is in a definition
+/// rather than in its span.
 fn is_reference_link(content: &str, link: &Link) -> bool {
     let end = link.position.offset + link.position.length;
     content.get(link.position.offset..end).is_some_and(|span| {
-        span.starts_with('[')
+        is_markdown_link(span)
             && open_bracket(span).is_none()
             && markdown_destination(span).is_none()
     })
 }
 
+/// Whether `span` is written as a Markdown link, `[text]...`, or as a
+/// Markdown-style embed, `![alt]...`.
+fn is_markdown_link(span: &str) -> bool {
+    span.strip_prefix('!').unwrap_or(span).starts_with('[')
+}
+
 /// Byte range of the destination in a Markdown link span, angle brackets
-/// included: the `x.md` of `[text](x.md "title")`. `None` for a span with no
-/// inline destination, such as a reference link `[text][ref]`.
+/// included: the `x.md` of `[text](x.md "title")`, or of the embed
+/// `![alt](x.md)`. `None` for a span with no inline destination, such as a
+/// reference link `[text][ref]`.
 fn markdown_destination(span: &str) -> Option<(usize, usize)> {
+    // An embed is a link with a `!` in front.
+    let embed = usize::from(span.starts_with('!'));
     let bytes = span.as_bytes();
-    if bytes.first() != Some(&b'[') {
+    if bytes.get(embed) != Some(&b'[') {
         return None;
     }
     // The link text's closing bracket, past any nested or escaped ones.
     let mut depth = 0usize;
-    let mut i = 0;
+    let mut i = embed;
     let text_end = loop {
         match bytes.get(i)? {
             b'\\' => i += 1,
@@ -342,8 +354,9 @@ pub fn wrap_links_as_stale(content: &str, links: &[Link]) -> String {
     });
     splice(content, spans, |span, _| {
         // A wikilink, embed or Markdown link of any form starts with a
-        // bracket; anything else is not a span the parser reported as a link.
-        if !span.starts_with('[') && open_bracket(span).is_none() {
+        // bracket, after the `!` of an embed; anything else is not a span
+        // the parser reported as a link.
+        if !is_markdown_link(span) {
             return None;
         }
         Some(format!("~~{span}~~"))
@@ -826,6 +839,51 @@ mod tests {
         assert_eq!(
             move_from("index.md", content, "old.md", "new.md"),
             "[[new]]\n\n[old]: https://example.com\n"
+        );
+    }
+
+    /// A Markdown-style embed, `![alt](old.md)`, is a link to the note it
+    /// embeds, so a move re-points it in the form it was written in.
+    #[test]
+    fn markdown_style_embed_keeps_its_form() {
+        let content = "![a](old.md) ![](wiki/old.md#Part) ![c](<old.md> \"Title\") ![[old]]";
+        assert_eq!(
+            move_from("index.md", content, "wiki/old.md", "archive/My New.md"),
+            "![a](My%20New.md) ![](archive/My%20New.md#Part) ![c](<My New.md> \"Title\") ![[My New]]"
+        );
+        assert_eq!(
+            move_from(
+                "wiki/index.md",
+                "![a](../wiki/old.md)",
+                "wiki/old.md",
+                "archive/new.md"
+            ),
+            "![a](../archive/new.md)"
+        );
+    }
+
+    #[test]
+    fn markdown_style_embed_is_rewritten_through_its_definition() {
+        let content = "![Full][r], ![r][] and ![r].\n\n[r]: wiki/old.md\n";
+        assert_eq!(
+            move_from("index.md", content, "wiki/old.md", "archive/new.md"),
+            "![Full][r], ![r][] and ![r].\n\n[r]: archive/new.md\n"
+        );
+    }
+
+    #[test]
+    fn other_images_are_left_alone() {
+        let content = "![web](https://example.com/old.md) ![other](other.png) ![old](old.png)";
+        assert_eq!(move_from("index.md", content, "old.md", "new.md"), content);
+    }
+
+    #[test]
+    fn wrap_stale_markdown_style_embed() {
+        let out =
+            wrap_wikilinks_as_stale("![x](old.md) ![r][] ![[old]]\n\n[r]: old.md\n", "old.md");
+        assert_eq!(
+            out,
+            "~~![x](old.md)~~ ~~![r][]~~ ~~![[old]]~~\n\n[r]: old.md\n"
         );
     }
 
