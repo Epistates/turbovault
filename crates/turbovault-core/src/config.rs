@@ -81,7 +81,7 @@ pub enum GitMergeStrategy {
 /// Commit identity for git-backed writes. Optional in the config — when
 /// absent, the substrate falls back to the repo's `user.name`/`user.email`
 /// and then to a built-in TurboVault default.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GitAuthor {
     /// Author and committer name.
@@ -92,7 +92,7 @@ pub struct GitAuthor {
 
 /// Per-vault git substrate configuration. Only meaningful when
 /// [`VaultConfig::write_backend`] is `Git`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct VaultGitConfig {
@@ -177,7 +177,7 @@ impl VaultGitConfig {
 }
 
 /// Configuration for a single vault
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct VaultConfig {
