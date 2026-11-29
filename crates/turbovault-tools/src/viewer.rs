@@ -189,11 +189,29 @@ impl ViewerTools {
 }
 
 /// Render the self-contained HTML document around the embedded JSON payload.
+///
+/// The placeholders are filled in one pass over the template, so text put in
+/// for one is never read again for the other: a name of `{{DATA}}` is a name.
 fn render_html(name: &str, json_data: &str) -> String {
     let safe_name = html_escape(name);
-    TEMPLATE
-        .replace("{{NAME}}", &safe_name)
-        .replace("{{DATA}}", json_data)
+    let mut html = String::with_capacity(TEMPLATE.len() + json_data.len() + 2 * safe_name.len());
+    let mut rest = TEMPLATE;
+    while let Some(at) = rest.find("{{") {
+        html.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(after) = tail.strip_prefix("{{NAME}}") {
+            html.push_str(&safe_name);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("{{DATA}}") {
+            html.push_str(json_data);
+            rest = after;
+        } else {
+            html.push_str("{{");
+            rest = &tail[2..];
+        }
+    }
+    html.push_str(rest);
+    html
 }
 
 /// Minimal HTML-escape for text interpolated into markup (not the JSON blob).
