@@ -95,11 +95,12 @@ impl Op<ManagerWorld> for WriteNote {
     }
 }
 
-// Batch-layer invoker (qae.9.3): wrap the write in a ONE-op batch. The
-// precondition picks the batch op that carries it — a strict create
-// (`CreateNote`, expect_absent) for `ExpectAbsent`, an upsert (`WriteNote`) for
-// `Blind`/`ExpectBlob`. `observe(w.apply_op(..))` is the same shape as the other
-// arms; batch-of-one == standalone.
+// Batch-layer invoker (qae.9.3): wrap the write in a ONE-op batch. A strict
+// create (`CreateNote`) carries `ExpectAbsent`; every other precondition rides
+// `WriteNote`'s `expected_hash` as the same sentinel-or-oid string the wire
+// uses. `Blind` is spelled `"blind"`: an omitted `expected_hash` is `write_note`'s
+// create-only default, not a blind write. `observe(w.apply_op(..))` is the same
+// shape as the other arms; batch-of-one == standalone.
 impl Op<BatchWorld> for WriteNote {
     async fn invoke(&self, w: &BatchWorld, rel: &str, pc: Precondition) -> Observed {
         let op = match pc {
@@ -108,16 +109,10 @@ impl Op<BatchWorld> for WriteNote {
                 content: CONTENT.to_string(),
                 force: None,
             },
-            Precondition::ExpectBlob(oid) => BatchOperation::WriteNote {
+            pc => BatchOperation::WriteNote {
                 path: rel.to_string(),
                 content: CONTENT.to_string(),
-                expected_hash: Some(oid),
-            },
-            // Blind (and the unreachable ExpectExists) → a no-precondition upsert.
-            _ => BatchOperation::WriteNote {
-                path: rel.to_string(),
-                content: CONTENT.to_string(),
-                expected_hash: None,
+                expected_hash: sentinel(&pc),
             },
         };
         observe(w.apply_op(op).await, w.vault().read(rel))
