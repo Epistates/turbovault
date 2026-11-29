@@ -625,17 +625,33 @@ impl SimilarityEngine {
         }
     }
 
-    /// Find notes most similar to a given note
+    /// Find notes most similar to a given note, or none when there is no
+    /// such note: [`Self::similar_to`] without the error.
     pub fn find_similar_notes(&self, path: &str, limit: usize) -> Vec<SimilarityResult> {
+        self.similar_to(path, limit).unwrap_or_default()
+    }
+
+    /// Find the notes most similar to the note at `path`, most alike first.
+    ///
+    /// `path` is resolved the way reading a note resolves it, so `./a.md`,
+    /// or `A.md` where the filesystem ignores case, is the note `a.md`. A
+    /// path with no file behind it is [`Error::FileNotFound`]. A file the
+    /// engine holds no note for (an attachment, say) is like nothing.
+    pub fn similar_to(&self, path: &str, limit: usize) -> Result<Vec<SimilarityResult>> {
+        let full_path = self.manager.resolve_path(Path::new(path))?;
+        let rel_path = self.manager.relative_path(&full_path);
         let corpus = self.read();
-        let Some(&index) = corpus.by_path.get(Path::new(path)) else {
-            return vec![];
+        let Some(&index) = corpus.by_path.get(Path::new(&rel_path)) else {
+            return match full_path.try_exists() {
+                Ok(true) => Ok(vec![]),
+                _ => Err(Error::file_not_found(rel_path)),
+            };
         };
         let norm = corpus.norms[index];
         if norm < f64::EPSILON {
-            return vec![];
+            return Ok(vec![]);
         }
-        corpus.rank(&corpus.document_vector(index), norm, Some(index), limit)
+        Ok(corpus.rank(&corpus.document_vector(index), norm, Some(index), limit))
     }
 
     /// Every pair of notes at least `threshold` alike that share a term,

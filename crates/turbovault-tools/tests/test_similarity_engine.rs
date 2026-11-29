@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use tempfile::TempDir;
-use turbovault_core::{ConfigProfile, VaultConfig};
+use turbovault_core::{ConfigProfile, Error, VaultConfig};
 use turbovault_tools::SimilarityEngine;
 use turbovault_vault::VaultManager;
 
@@ -88,7 +88,54 @@ async fn short_words_and_unspaced_scripts_are_compared() {
         ["tokyo.md", "kyoto.md"]
     );
     // And two notes that share most of a sentence are alike.
-    let similar = engine.find_similar_notes("tokyo.md", 10);
+    let similar = engine.similar_to("tokyo.md", 10).unwrap();
     assert_eq!(similar[0].path, "kyoto.md");
     assert!(similar[0].score > 0.3, "{}", similar[0].score);
+}
+
+/// The engine looked a note up by the exact string it was given: a path
+/// spelled another way, or one that names no note, was "nothing similar".
+#[tokio::test]
+async fn a_note_is_found_by_its_resolved_path_or_not_found() {
+    let (temp, manager) = vault(&[
+        note("rust.md", RUST),
+        note("sub/rust-copy.md", RUST),
+        note("garden.md", GARDEN),
+        note("bread.md", BREAD),
+        note("properties-only.md", "---\ntype: person\n---\n"),
+    ])
+    .await;
+    std::fs::write(temp.path().join("image.png"), [0u8; 8]).unwrap();
+    let engine = SimilarityEngine::new(manager).await.unwrap();
+
+    let mut spellings = vec!["rust.md", "./rust.md", "sub/../rust.md"];
+    if temp.path().join("RUST.md").exists() {
+        spellings.push("RUST.md");
+    }
+    for spelling in spellings {
+        let similar = engine.similar_to(spelling, 10).unwrap();
+        assert_eq!(paths(&similar), ["sub/rust-copy.md"], "{spelling}");
+        assert_eq!(similar[0].score, 1.0);
+        assert_eq!(
+            paths(&engine.find_similar_notes(spelling, 10)),
+            ["sub/rust-copy.md"]
+        );
+    }
+
+    // No note there: an error from the call that can give one, and nothing
+    // from the older one that can't.
+    let missing = engine.similar_to("no-such-note.md", 10).unwrap_err();
+    assert!(matches!(missing, Error::FileNotFound { .. }), "{missing}");
+    assert!(engine.find_similar_notes("no-such-note.md", 10).is_empty());
+    // A path that leaves the vault is refused, not looked for.
+    assert!(engine.similar_to("../outside.md", 10).is_err());
+
+    // A note with no words, and a file that is not a note, are like nothing.
+    assert!(
+        engine
+            .similar_to("properties-only.md", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(engine.similar_to("image.png", 10).unwrap().is_empty());
 }

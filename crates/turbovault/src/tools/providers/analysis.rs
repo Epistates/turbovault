@@ -655,7 +655,9 @@ impl AnalysisProvider {
         let engine = self.get_similarity_engine().await?;
         let results = match (query, path) {
             (Some(query), None) => engine.semantic_search(&query, request.fetch()),
-            (None, Some(path)) => engine.find_similar_notes(&path, request.fetch()),
+            (None, Some(path)) => engine
+                .similar_to(&path, request.fetch())
+                .map_err(to_mcp_error)?,
             _ => {
                 return Err(McpError::invalid_params(
                     "give exactly one of `query` (a topic) or `path` (a note)".to_string(),

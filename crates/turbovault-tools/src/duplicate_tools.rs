@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
@@ -124,27 +124,41 @@ impl DuplicateTools {
     }
 
     /// [`Self::compare_notes`] with an engine already built for this vault.
+    ///
+    /// Both paths are resolved the way reading a note resolves them, so
+    /// `./a.md`, or `A.md` where the filesystem ignores case, is the note
+    /// `a.md`, and the result names the notes by their vault-relative paths.
+    /// A path with no file behind it is [`Error::FileNotFound`].
     pub async fn compare_notes_with(
         &self,
         engine: &SimilarityEngine,
         left: &str,
         right: &str,
     ) -> Result<CompareResult> {
-        // Get similarity score and shared terms: what a similarity ranking
-        // from `left` lists for `right`, which never includes `left` itself.
-        let (similarity_score, shared_terms) = if left == right {
-            None
-        } else {
-            engine.pair_details(left, right)
-        }
-        .map(|(score, terms)| ((score * 10000.0).round() / 10000.0, terms))
-        .unwrap_or((0.0, vec![]));
+        let resolve = |path: &str| -> Result<String> {
+            let full_path = self.manager.resolve_path(Path::new(path))?;
+            Ok(self.manager.relative_path(&full_path))
+        };
+        let (left, right) = (resolve(left)?, resolve(right)?);
 
-        // Get diff summary
+        // Get diff summary. This reads both notes, so a missing one is
+        // reported before anything is said about how alike they are.
         let diff_tools = DiffTools::new(self.manager.clone());
-        let diff_result = diff_tools.diff_notes(left, right).await?;
+        let diff_result = diff_tools.diff_notes(&left, &right).await?;
 
-        let recommendation = if similarity_score >= 0.9 {
+        // Get similarity score and shared terms. Notes that share no word,
+        // or one of which has none, score 0.
+        let (similarity_score, shared_terms) = engine
+            .pair_details(&left, &right)
+            .map(|(score, terms)| ((score * 10000.0).round() / 10000.0, terms))
+            .unwrap_or((0.0, vec![]));
+        // A note is exactly like itself, even one with no words to compare.
+        let same_note = left == right;
+        let similarity_score = if same_note { 1.0 } else { similarity_score };
+
+        let recommendation = if same_note {
+            "Both paths name the same note".to_string()
+        } else if similarity_score >= 0.9 {
             "Likely duplicate — consider merging these notes".to_string()
         } else if similarity_score >= 0.7 {
             "Highly similar — consider linking or consolidating overlapping content".to_string()
@@ -155,9 +169,9 @@ impl DuplicateTools {
         };
 
         Ok(CompareResult {
-            left_path: left.to_string(),
-            right_path: right.to_string(),
-            similarity_score: (similarity_score * 10000.0).round() / 10000.0,
+            left_path: left,
+            right_path: right,
+            similarity_score,
             shared_terms,
             diff_summary: diff_result.summary,
             recommendation,

@@ -409,6 +409,23 @@ fn similarity_vault() -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn find_similar_resolves_its_path_and_says_when_there_is_no_note() {
+    let (_temp, server) = vault(&similarity_vault()).await;
+
+    for path in ["rust.md", "./rust.md", "copies/../rust.md"] {
+        let similar = call(&server, "find_similar", json!({"path": path})).await;
+        assert_eq!(paths(&similar), ["copies/rust-copy.md"], "{path}");
+        assert_eq!(similar["data"][0]["score"], 1.0);
+    }
+    let short = call(&server, "find_similar", json!({"query": "AI"})).await;
+    assert_eq!(paths(&short), ["ai.md"]);
+
+    let (kind, text) = failure(&server, "find_similar", json!({"path": "no-such-note.md"})).await;
+    assert_eq!(kind, "resource_not_found", "{text}");
+    assert!(text.contains("no-such-note.md"), "{text}");
+}
+
+#[tokio::test]
 async fn find_duplicates_lists_the_copies_and_not_the_notes_without_text() {
     let (_temp, server) = vault(&similarity_vault()).await;
 
@@ -418,4 +435,41 @@ async fn find_duplicates_lists_the_copies_and_not_the_notes_without_text() {
     assert_eq!(pair["similarity"], 1.0);
     assert_eq!(pair["notes"][0]["path"], "copies/rust-copy.md");
     assert_eq!(pair["notes"][1]["path"], "rust.md");
+}
+
+#[tokio::test]
+async fn compare_notes_resolves_its_paths_and_says_when_a_note_is_missing() {
+    let (_temp, server) = vault(&similarity_vault()).await;
+
+    let same_text = call(
+        &server,
+        "compare_notes",
+        json!({"left": "./rust.md", "right": "copies/../copies/rust-copy.md"}),
+    )
+    .await;
+    assert_eq!(same_text["data"]["similarity_score"], 1.0);
+    assert_eq!(same_text["data"]["left_path"], "rust.md");
+    assert_eq!(same_text["data"]["right_path"], "copies/rust-copy.md");
+    assert!(
+        same_text["data"]["recommendation"]
+            .as_str()
+            .unwrap()
+            .starts_with("Likely duplicate")
+    );
+
+    let unrelated = call(
+        &server,
+        "compare_notes",
+        json!({"left": "rust.md", "right": "garden.md"}),
+    )
+    .await;
+    assert_eq!(unrelated["data"]["similarity_score"], 0.0);
+
+    let (kind, _) = failure(
+        &server,
+        "compare_notes",
+        json!({"left": "rust.md", "right": "no-such-note.md"}),
+    )
+    .await;
+    assert_eq!(kind, "resource_not_found");
 }

@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use tempfile::TempDir;
-use turbovault_core::{ConfigProfile, VaultConfig};
+use turbovault_core::{ConfigProfile, Error, VaultConfig};
 use turbovault_tools::{DuplicateTools, SimilarityEngine};
 use turbovault_vault::VaultManager;
 
@@ -346,4 +346,61 @@ async fn copies_are_listed_once_each_and_the_limit_holds() {
 
     assert_eq!(tools.find_duplicates_with(&engine, 0.8, 1).len(), 1);
     assert!(tools.find_duplicates_with(&engine, 0.8, 0).is_empty());
+}
+
+/// `compare_notes` looked the two notes up by the strings it was given, so a
+/// path spelled another way was "0.0, different content" for a note the diff
+/// half of the same answer had found identical.
+#[tokio::test]
+async fn compare_notes_resolves_its_paths_as_reading_a_note_does() {
+    let (temp, manager) = vault_of(&[
+        note("rust.md", RUST),
+        note("sub/rust-copy.md", RUST),
+        note("garden.md", GARDEN),
+        note("bread.md", BREAD),
+    ])
+    .await;
+    let tools = DuplicateTools::new(Arc::clone(&manager));
+
+    let mut spellings = vec![
+        ("rust.md", "sub/rust-copy.md"),
+        ("./rust.md", "sub/rust-copy.md"),
+        ("rust.md", "sub/../sub/rust-copy.md"),
+    ];
+    // Where the filesystem ignores case, so does a note's path.
+    if temp.path().join("RUST.md").exists() {
+        spellings.push(("RUST.md", "Sub/Rust-Copy.md"));
+    }
+    for (left, right) in spellings {
+        let result = tools.compare_notes(left, right).await.unwrap();
+        assert_eq!(result.similarity_score, 1.0, "{left} / {right}");
+        assert_eq!(result.diff_summary.similarity_ratio, 1.0);
+        assert!(
+            result.recommendation.starts_with("Likely duplicate"),
+            "{}",
+            result.recommendation
+        );
+        assert!(!result.shared_terms.is_empty());
+        // The result names the notes by their vault-relative paths.
+        assert_eq!(result.left_path, "rust.md");
+        assert_eq!(result.right_path, "sub/rust-copy.md");
+    }
+
+    let unrelated = tools.compare_notes("rust.md", "garden.md").await.unwrap();
+    assert_eq!(unrelated.similarity_score, 0.0);
+    assert!(unrelated.recommendation.starts_with("Different content"));
+
+    // A note compared with itself is the same note, not a duplicate of it.
+    let itself = tools.compare_notes("rust.md", "./rust.md").await.unwrap();
+    assert_eq!(itself.similarity_score, 1.0);
+    assert_eq!(itself.recommendation, "Both paths name the same note");
+
+    // A note that isn't there is not found, whichever side it is on.
+    for (left, right) in [
+        ("rust.md", "no-such-note.md"),
+        ("no-such-note.md", "rust.md"),
+    ] {
+        let error = tools.compare_notes(left, right).await.unwrap_err();
+        assert!(matches!(error, Error::FileNotFound { .. }), "{error}");
+    }
 }
