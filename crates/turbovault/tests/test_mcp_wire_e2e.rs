@@ -603,30 +603,31 @@ async fn wire_write_note_stale_expected_hash_conflicts() {
     );
 }
 
-/// turbovault-uag: audit_log (and the rollback/audit family) loudly REFUSE on a
-/// git-backend vault — the deliberate "refuse, don't return a silent empty
-/// audit" contract, previously untested.
+/// On a Git-backed vault, audit_log lists the branch's commits, with the
+/// files each changed, over the real stdio transport.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
-async fn wire_audit_log_refused_on_git_backend() {
+async fn wire_audit_log_lists_commits_on_git_backend() {
     let (_vault, _cfg, client) = setup_wire_vault().await;
-    let result = call_raw(&client, "audit_log", json!({})).await;
-    let errored = match &result {
-        Err(_) => true,
-        Ok(r) => r.is_error == Some(true),
-    };
-    assert!(
-        errored,
-        "audit_log must refuse on a git-backend vault: {result:?}"
+    call(
+        &client,
+        "write_note",
+        json!({"path": "a.md", "content": "v1\n"}),
+    )
+    .await;
+    let log = call(&client, "audit_log", json!({})).await;
+    assert_eq!(
+        log["data"][0]["files"],
+        json!([{"path": "a.md", "change": "added"}]),
+        "{log}"
     );
 }
 
-/// turbovault-uag: rollback_preview / rollback_note also refuse on a git-backend
-/// vault (same refuse-don't-silently-empty contract as audit_log). The refusal
-/// fires before any arg use, so a dummy operation_id reaches it.
+/// On a Git-backed vault, an operation id is a commit id; one that names no
+/// commit on the branch is refused as not found, not silently ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
-async fn wire_rollback_refused_on_git_backend() {
+async fn wire_rollback_of_an_unknown_commit_is_refused_on_git_backend() {
     let (_vault, _cfg, client) = setup_wire_vault().await;
     for tool in ["rollback_preview", "rollback_note"] {
         let result = call_raw(&client, tool, json!({ "operation_id": "x" })).await;
@@ -634,9 +635,6 @@ async fn wire_rollback_refused_on_git_backend() {
             Err(_) => true,
             Ok(r) => r.is_error == Some(true),
         };
-        assert!(
-            errored,
-            "{tool} must refuse on a git-backend vault: {result:?}"
-        );
+        assert!(errored, "{tool} must refuse an unknown commit: {result:?}");
     }
 }
