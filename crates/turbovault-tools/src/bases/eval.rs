@@ -553,7 +553,10 @@ impl<'e, 'a> Row<'e, 'a> {
                         };
                         let wanted = &self.env.files[wanted].full_path;
                         Value::Bool(file.links.iter().chain(&file.embeds).any(|(target, _)| {
-                            self.env.graph.resolve(target).is_some_and(|p| p == wanted)
+                            self.env
+                                .graph
+                                .resolve_from(&file.full_path, target)
+                                .is_some_and(|p| p == wanted)
                         }))
                     }
                     "asLink" => Value::Link {

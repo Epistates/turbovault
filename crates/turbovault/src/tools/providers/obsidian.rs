@@ -152,22 +152,21 @@ impl ObsidianProvider {
             .collect();
         let graph = manager.link_graph_flushed().await;
         let graph = graph.read().await;
-        let resolve = |target: &str| {
-            graph
-                .resolve(target)
-                .map(|resolved| manager.relative_path(resolved))
-        };
+        // A file node holds a path from the vault root. A link in a text
+        // node is read from the canvas's own folder first, as a note's is.
+        let canvas_full = manager.vault_path().join(&path);
+        let relative = |resolved: &PathBuf| manager.relative_path(resolved);
         let references = references
             .into_iter()
             .map(|reference| match reference {
                 CanvasReference::File { node_id, path, .. } => CanvasRef {
-                    resolved: resolve(&path),
+                    resolved: graph.resolve(&path).map(relative),
                     node_id,
                     kind: "file",
                     target: path,
                 },
                 CanvasReference::Text { node_id, link } => CanvasRef {
-                    resolved: resolve(&link.target),
+                    resolved: graph.resolve_from(&canvas_full, &link.target).map(relative),
                     node_id,
                     kind: "link",
                     target: link.target,

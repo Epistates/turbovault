@@ -1,10 +1,42 @@
 //! Link graph using petgraph for vault relationship analysis
+//!
+//! # Which note a link means
+//!
+//! A link's target is read as a path, with any `#heading` cut off, compared
+//! without regard to case, to a trailing `.md` or to how accents are encoded
+//! (Unicode NFC). The first of these that finds a note decides:
+//!
+//! 1. The note at that path from the linking note's own folder, unless the
+//!    target starts with `/`. `[[README]]` and `[x](docs/setup.md)` written
+//!    in `zeta/plan.md` mean `zeta/README.md` and `zeta/docs/setup.md` when
+//!    those exist; `../` steps up a folder.
+//! 2. The note at exactly that path from the vault root.
+//! 3. A note with that name, for a target with no folder; then a note with
+//!    that alias; then a note whose path ends with the target's folders and
+//!    name. Of several, the one in the fewest folders wins, then the first
+//!    by path.
+//!
+//! A target no note answers to may still name a file that is not a note (an
+//! image, a PDF, a canvas). Such a link is not an edge, since the graph's
+//! nodes are notes, and it is not broken either. See
+//! [`LinkGraph::set_attachments`].
+//!
+//! # Staying right as the vault changes
+//!
+//! Which note a link means depends on which notes exist, so a new note, a
+//! removed one or a changed alias can re-point links in notes that did not
+//! change themselves. The graph keeps every link it was given, resolved or
+//! not, filed under the name it asks for, and resolves again exactly the
+//! links filed under a name that came or went. After any sequence of
+//! [`LinkGraph::add_file`], [`LinkGraph::update_links`] and
+//! [`LinkGraph::remove_file`] it holds the same edges and broken links as a
+//! graph built from the same notes from scratch.
 
 use petgraph::prelude::*;
 use petgraph::unionfind::UnionFind;
 use petgraph::visit::{EdgeRef, IntoEdgeReferences, NodeIndexable};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use turbovault_core::prelude::*;
 
 /// Node index type for graph
@@ -17,13 +49,18 @@ pub struct LinkGraph {
     /// maps below stay valid without fixing up.
     graph: StableDiGraph<PathBuf, Link>,
 
-    /// Map from file name (stem, lowercased) to node indices. Several notes
+    /// The vault's folder. A note is named by its path inside it, so a link
+    /// can't resolve through the folders the vault itself sits in. `None`
+    /// names each note by its whole path.
+    root: Option<PathBuf>,
+
+    /// Map from file name (stem, folded) to node indices. Several notes
     /// can share a stem (`a/Note.md` and `b/note.md`, or `Note.md` and
     /// `NOTE.md` on a case-sensitive filesystem); [`Self::preferred`] picks
     /// which one a bare link means.
     file_index: HashMap<String, Vec<NodeIndex>>,
 
-    /// Map from aliases (lowercased) to node indices.
+    /// Map from aliases (folded) to node indices.
     /// Same multi-value semantics as `file_index`.
     alias_index: HashMap<String, Vec<NodeIndex>>,
 
@@ -35,18 +72,56 @@ pub struct LinkGraph {
     /// Map from full path to node index (for quick lookups)
     path_index: HashMap<PathBuf, NodeIndex>,
 
-    /// Links that could not be resolved to a target file, grouped by source path.
+    /// Map from a note's whole path inside the vault (folded, without `.md`,
+    /// joined by `/`) to node indices: the note a path names exactly.
+    exact_path_index: HashMap<String, Vec<NodeIndex>>,
+
+    /// Map from every trailing part of that path (`note`, `b/note`,
+    /// `a/b/note`) to node indices, for folder-qualified links like
+    /// `[[b/Note]]` without a scan of `path_index`.
+    path_suffix_index: HashMap<String, Vec<NodeIndex>>,
+
+    /// Links that name nothing in the vault, grouped by source path, each
+    /// note's in the order they appear in it.
     /// Used by HealthAnalyzer for broken link detection.
     unresolved_links: HashMap<PathBuf, Vec<Link>>,
 
-    /// The sources in `unresolved_links`, by the key each of their links
-    /// would resolve through ([`unresolved_key`]), so a new note re-resolves
-    /// only the links that could name it rather than every broken link.
-    unresolved_by_key: HashMap<String, HashSet<PathBuf>>,
+    /// Links that resolve but are not edges: a note's links to itself (an
+    /// edge there would distort cycles and centrality), and links to files
+    /// that are not notes. They are kept because a new note can outrank
+    /// what they resolve to now.
+    quiet_links: HashMap<NodeIndex, Vec<Link>>,
 
-    /// Index from reversed lowercase path suffix to node indices for O(1) path-suffix resolution.
-    /// Used by `resolve_link` to avoid O(N) scans of `path_index`.
-    path_suffix_index: HashMap<Vec<String>, Vec<NodeIndex>>,
+    /// The notes holding a link, by the name the link asks for
+    /// ([`Target::key`]): every edge, broken link and quiet link. A name
+    /// that comes or goes re-resolves the links filed under it and no
+    /// others.
+    linkers: HashMap<String, HashSet<NodeIndex>>,
+
+    /// The vault's files that are not notes, once the graph has been told
+    /// ([`Self::set_attachments`]). Until then a link is taken for one to
+    /// such a file by its extension.
+    attachments: Option<Attachments>,
+}
+
+/// The files in a vault that are not notes.
+#[derive(Default)]
+struct Attachments {
+    paths: HashSet<PathBuf>,
+    /// How many of them each trailing part of a path names, keyed like
+    /// `LinkGraph::path_suffix_index`.
+    names: HashMap<String, usize>,
+}
+
+/// What a link comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// It names another note: an edge to it.
+    Edge(NodeIndex),
+    /// It names its own note, or a file that is not a note.
+    Quiet,
+    /// It names nothing in the vault.
+    Broken,
 }
 
 impl LinkGraph {
@@ -54,13 +129,31 @@ impl LinkGraph {
     pub fn new() -> Self {
         Self {
             graph: StableDiGraph::new(),
+            root: None,
             file_index: HashMap::new(),
             alias_index: HashMap::new(),
             node_aliases: HashMap::new(),
             path_index: HashMap::new(),
-            unresolved_links: HashMap::new(),
-            unresolved_by_key: HashMap::new(),
+            exact_path_index: HashMap::new(),
             path_suffix_index: HashMap::new(),
+            unresolved_links: HashMap::new(),
+            quiet_links: HashMap::new(),
+            linkers: HashMap::new(),
+            attachments: None,
+        }
+    }
+
+    /// Create a link graph for the vault at `root`.
+    ///
+    /// Notes are added by their full paths, and each is named by its path
+    /// inside `root`. With the vault at `/home/me/notes`, `[[notes/Todo]]`
+    /// finds `notes/Todo.md` inside the vault and nothing else; a graph made
+    /// with [`Self::new`] has no root to stop at, and would also find
+    /// `/home/me/notes/Todo.md`.
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: Some(root.into()),
+            ..Self::new()
         }
     }
 
@@ -69,195 +162,277 @@ impl LinkGraph {
         self.unresolved_links.values().map(|v| v.len()).sum()
     }
 
-    /// Add a file to the graph
+    /// Add a file to the graph, or bring its aliases up to date.
+    ///
+    /// A new note, a new alias or a dropped one changes which note some
+    /// links mean, so the links that ask for one of those names are
+    /// resolved again: a broken link may now have its target, and a link
+    /// that resolved to another note may now mean this one.
     pub fn add_file(&mut self, file: &VaultFile) -> Result<()> {
-        let node_idx = self.node_for(&file.path);
+        let (note, created) = self.node_for(&file.path);
 
-        // Register aliases from frontmatter (lowercased for case-insensitive
-        // resolution). add_file runs again on every write, so an alias the
-        // frontmatter no longer lists is dropped, and the links that reached
-        // the note through it are resolved afresh.
+        // add_file runs again on every write, so the aliases are replaced
+        // with what the frontmatter lists now.
         let aliases = file
             .frontmatter
             .as_ref()
-            .map(|fm| fm.aliases().iter().map(|a| a.to_lowercase()).collect())
+            .map(|fm| {
+                fm.aliases()
+                    .iter()
+                    .map(|a| turbovault_core::fold_link_name(a))
+                    .collect()
+            })
             .unwrap_or_default();
-        if self.set_aliases(node_idx, aliases) {
-            self.reroute_inbound(node_idx);
+        let mut names = self.set_aliases(note, aliases);
+        if created {
+            names.extend(self.names_of(&file.path));
         }
-
-        // A previously broken link may become valid when its target note (or an
-        // alias for that target) is added later. Runtime writes add one file at
-        // a time, unlike full initialization which indexes every node before it
-        // builds edges, so reconcile the unresolved links that could name it.
-        let sources = self.unresolved_sources_naming(node_idx);
-        self.reconcile_unresolved_links(sources);
+        self.resolve_again(&names);
 
         Ok(())
     }
 
-    /// The sources holding a broken link that might resolve to `idx`: those
-    /// whose link key is one of the names the note is indexed under (its
-    /// stem, each path suffix, each alias).
-    fn unresolved_sources_naming(&self, idx: NodeIndex) -> Vec<PathBuf> {
-        if self.unresolved_by_key.is_empty() {
-            return Vec::new();
-        }
-        let path = &self.graph[idx];
-        let mut keys: Vec<String> = path_suffixes(path)
-            .into_iter()
-            .map(|suffix| suffix.join("/"))
-            .collect();
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            keys.push(stem.to_lowercase());
-        }
-        keys.extend(self.node_aliases.get(&idx).into_iter().flatten().cloned());
-
-        let mut sources: Vec<PathBuf> = keys
-            .iter()
-            .filter_map(|key| self.unresolved_by_key.get(key))
-            .flatten()
-            .cloned()
-            .collect();
-        sources.sort();
-        sources.dedup();
-        sources
+    /// `path` inside the vault: what a link has to say to name it.
+    pub(crate) fn relative<'a>(&self, path: &'a Path) -> &'a Path {
+        self.root
+            .as_deref()
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path)
     }
 
-    /// Record `link` from `source_path` as broken.
-    fn add_unresolved(&mut self, source_path: PathBuf, link: Link) {
-        if let Some(key) = unresolved_key(&link.target) {
-            self.unresolved_by_key
-                .entry(key)
-                .or_default()
-                .insert(source_path.clone());
-        }
-        self.unresolved_links
-            .entry(source_path)
-            .or_default()
-            .push(link);
+    /// The folded names of the folders and the file in `path`, inside the
+    /// vault: `Projects/2024/Plan.md` as `[projects, 2024, plan]`.
+    fn name_parts(&self, path: &Path) -> Vec<String> {
+        self.relative(path)
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .map(name_key)
+            .collect()
     }
 
-    /// Forget every broken link recorded for `source_path`, returning them.
-    fn take_unresolved(&mut self, source_path: &PathBuf) -> Vec<Link> {
-        let links = self
-            .unresolved_links
-            .remove(source_path)
-            .unwrap_or_default();
-        for link in &links {
-            if let Some(key) = unresolved_key(&link.target)
-                && let Some(sources) = self.unresolved_by_key.get_mut(&key)
-            {
-                sources.remove(source_path);
-                if sources.is_empty() {
-                    self.unresolved_by_key.remove(&key);
-                }
-            }
-        }
-        links
+    /// The folders `path` is in, as [`Self::name_parts`] gives them: where a
+    /// link written in the note at `path` is read from first.
+    fn folder_of(&self, path: &Path) -> Vec<String> {
+        let mut parts = self.name_parts(path);
+        parts.pop();
+        parts
     }
 
-    /// The node for `path`, created and indexed by stem and path suffix if
-    /// the graph has none yet.
-    fn node_for(&mut self, path: &PathBuf) -> NodeIndex {
+    /// Every name a link can find the note at `path` under, apart from its
+    /// aliases: its stem and each trailing part of its path.
+    fn names_of(&self, path: &Path) -> Vec<String> {
+        let mut names = suffix_keys(&self.name_parts(path));
+        names.extend(stem_key(path));
+        names
+    }
+
+    /// The node for `path` and whether it is new. A new node is indexed by
+    /// stem, by path and by each trailing part of its path.
+    fn node_for(&mut self, path: &PathBuf) -> (NodeIndex, bool) {
         if let Some(&idx) = self.path_index.get(path) {
-            return idx;
+            return (idx, false);
         }
         let idx = self.graph.add_node(path.clone());
         self.path_index.insert(path.clone(), idx);
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            self.file_index
-                .entry(stem.to_lowercase())
+        if let Some(stem) = stem_key(path) {
+            self.file_index.entry(stem).or_default().push(idx);
+        }
+        let suffixes = suffix_keys(&self.name_parts(path));
+        if let Some(whole) = suffixes.last() {
+            self.exact_path_index
+                .entry(whole.clone())
                 .or_default()
                 .push(idx);
         }
-        // Suffix entries for folder-qualified lookups like [[Folder/Note]].
-        for suffix in path_suffixes(path) {
+        for suffix in suffixes {
             self.path_suffix_index.entry(suffix).or_default().push(idx);
         }
-        idx
+        (idx, true)
     }
 
-    /// Register `idx` under exactly `aliases`. Returns whether an alias it
-    /// was registered under before is gone.
-    fn set_aliases(&mut self, idx: NodeIndex, mut aliases: Vec<String>) -> bool {
+    /// Register `idx` under exactly `aliases`. Returns the aliases that
+    /// changed: the ones it gained and the ones it no longer has.
+    fn set_aliases(&mut self, idx: NodeIndex, mut aliases: Vec<String>) -> Vec<String> {
         aliases.sort();
         aliases.dedup();
-        let mut dropped = false;
-        for old in self.node_aliases.remove(&idx).unwrap_or_default() {
-            if aliases.binary_search(&old).is_err() {
-                remove_index(&mut self.alias_index, &old, idx);
-                dropped = true;
+        let before = self.node_aliases.remove(&idx).unwrap_or_default();
+        let mut changed = Vec::new();
+        for old in &before {
+            if aliases.binary_search(old).is_err() {
+                remove_index(&mut self.alias_index, old, idx);
+                changed.push(old.clone());
             }
         }
         for alias in &aliases {
-            let entries = self.alias_index.entry(alias.clone()).or_default();
-            if !entries.contains(&idx) {
-                entries.push(idx);
+            if before.binary_search(alias).is_err() {
+                self.alias_index.entry(alias.clone()).or_default().push(idx);
+                changed.push(alias.clone());
             }
         }
         if !aliases.is_empty() {
             self.node_aliases.insert(idx, aliases);
         }
-        dropped
+        changed
     }
 
-    /// Resolve again every link into `idx` that may no longer mean it,
-    /// moving each to the note it resolves to now, or to the broken links.
-    fn reroute_inbound(&mut self, idx: NodeIndex) {
+    /// Resolve again every link that asks for one of `names`, in whichever
+    /// note holds it, and move the ones that now come to something else.
+    ///
+    /// This is what keeps the graph equal to a rebuild: a name that came or
+    /// went can change only the links filed under it in `linkers`.
+    fn resolve_again(&mut self, names: &[String]) {
+        if names.is_empty() || self.linkers.is_empty() {
+            return;
+        }
+        let mut sources: Vec<NodeIndex> = names
+            .iter()
+            .filter_map(|name| self.linkers.get(name))
+            .flatten()
+            .copied()
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        for source in sources {
+            self.resolve_links_again(source, Some(&names));
+        }
+    }
+
+    /// Resolve again the links in the note `source` that ask for one of
+    /// `names` (every link, given none), wherever they stand now.
+    fn resolve_links_again(&mut self, source: NodeIndex, names: Option<&HashSet<&str>>) {
+        let folder = self.folder_of(&self.graph[source]);
+        // What a link asking for one of the names comes to now, when that
+        // is not `current`.
+        let changed = |graph: &Self, link: &Link, current: Standing| {
+            let target = Target::read(&link.target)?;
+            if names.is_some_and(|names| !names.contains(target.key.as_str())) {
+                return None;
+            }
+            let standing = graph.standing(source, &folder, &target);
+            (standing != current).then_some(standing)
+        };
+
+        let mut moved: Vec<(Standing, Link)> = Vec::new();
+
         let stale: Vec<_> = self
             .graph
-            .edges_directed(idx, Incoming)
-            .filter(|edge| {
-                self.resolve_link_from(&self.graph[edge.source()], &edge.weight().target)
-                    != Some(idx)
+            .edges(source)
+            .filter_map(|edge| {
+                let standing = changed(self, edge.weight(), Standing::Edge(edge.target()))?;
+                Some((edge.id(), standing))
             })
-            .map(|edge| edge.id())
             .collect();
-        for edge in stale {
-            let source = self.graph.edge_endpoints(edge).map(|(source, _)| source);
-            if let (Some(source), Some(link)) = (source, self.graph.remove_edge(edge)) {
-                self.link_from(source, link);
+        for (edge, standing) in stale {
+            if let Some(link) = self.graph.remove_edge(edge) {
+                moved.push((standing, link));
+            }
+        }
+
+        if let Some(broken) = self.unresolved_links.remove(&self.graph[source]) {
+            let mut kept = Vec::with_capacity(broken.len());
+            for link in broken {
+                match changed(self, &link, Standing::Broken) {
+                    Some(standing) => moved.push((standing, link)),
+                    None => kept.push(link),
+                }
+            }
+            if !kept.is_empty() {
+                self.unresolved_links
+                    .insert(self.graph[source].clone(), kept);
+            }
+        }
+
+        if let Some(quiet) = self.quiet_links.remove(&source) {
+            let mut kept = Vec::with_capacity(quiet.len());
+            for link in quiet {
+                match changed(self, &link, Standing::Quiet) {
+                    Some(standing) => moved.push((standing, link)),
+                    None => kept.push(link),
+                }
+            }
+            if !kept.is_empty() {
+                self.quiet_links.insert(source, kept);
+            }
+        }
+
+        for (standing, link) in moved {
+            self.put(source, standing, link);
+        }
+    }
+
+    /// What `target`, written in the note `source` in `folder`, comes to.
+    fn standing(&self, source: NodeIndex, folder: &[String], target: &Target) -> Standing {
+        match self.resolve_target(Some(folder), target) {
+            Some(note) if note == source => Standing::Quiet,
+            Some(note) => Standing::Edge(note),
+            None if self.names_attachment(target) => Standing::Quiet,
+            None => Standing::Broken,
+        }
+    }
+
+    /// Whether `target`, which no note answers to, names a file that is
+    /// not a note: one in the listing when the graph has been given it,
+    /// otherwise anything with an attachment's extension.
+    fn names_attachment(&self, target: &Target) -> bool {
+        match &self.attachments {
+            Some(listing) => listing.names.contains_key(&target.key),
+            None => target.attachment_extension,
+        }
+    }
+
+    /// Record `link`, written in the note `source`, where `standing` says
+    /// it belongs: an edge, the quiet links or the broken links.
+    fn put(&mut self, source: NodeIndex, standing: Standing, mut link: Link) {
+        link.is_valid = standing != Standing::Broken;
+        match standing {
+            Standing::Edge(note) => {
+                self.graph.add_edge(source, note, link);
+            }
+            Standing::Quiet => self.quiet_links.entry(source).or_default().push(link),
+            Standing::Broken => {
+                // In the order the note holds them, whenever each one broke.
+                let broken = self
+                    .unresolved_links
+                    .entry(self.graph[source].clone())
+                    .or_default();
+                let at =
+                    broken.partition_point(|held| held.position.offset <= link.position.offset);
+                broken.insert(at, link);
             }
         }
     }
 
-    /// Record `link`, written in the note at `source`: an edge to the note it
-    /// resolves to, nothing for a link to its own note (resolved, but not a
-    /// graph self-loop, which would distort cycles and centrality), or a
-    /// broken link.
-    fn link_from(&mut self, source: NodeIndex, mut link: Link) {
-        match self.resolve_link_from(&self.graph[source], &link.target) {
-            Some(target) if target == source => {}
-            Some(target) => {
-                link.is_valid = true;
-                self.graph.add_edge(source, target, link);
-            }
-            None => {
-                link.is_valid = false;
-                let source_path = self.graph[source].clone();
-                self.add_unresolved(source_path, link);
-            }
-        }
-    }
-
-    /// Resolve again the broken links of each of `sources`, turning those
-    /// that now name a note into edges.
-    fn reconcile_unresolved_links(&mut self, sources: Vec<PathBuf>) {
-        for source_path in sources {
-            let Some(&source_idx) = self.path_index.get(&source_path) else {
+    /// Forget every link recorded for the note `source`: its edges, its
+    /// broken links and its quiet links.
+    fn forget_links(&mut self, source: NodeIndex) {
+        let edges: Vec<_> = self.graph.edges(source).map(|edge| edge.id()).collect();
+        // The graph is stable, so the collected edge ids stay valid while
+        // the edges are removed.
+        let mut links: Vec<Link> = edges
+            .into_iter()
+            .filter_map(|edge| self.graph.remove_edge(edge))
+            .collect();
+        links.extend(
+            self.unresolved_links
+                .remove(&self.graph[source])
+                .unwrap_or_default(),
+        );
+        links.extend(self.quiet_links.remove(&source).unwrap_or_default());
+        for link in links {
+            let Some(target) = Target::read(&link.target) else {
                 continue;
             };
-            for mut link in self.take_unresolved(&source_path) {
-                if let Some(target_idx) = self.resolve_link_from(&source_path, &link.target) {
-                    // Resolved same-document links are valid but do not become
-                    // graph self-loops, matching update_links().
-                    if target_idx != source_idx {
-                        link.is_valid = true;
-                        self.graph.add_edge(source_idx, target_idx, link);
-                    }
-                } else {
-                    self.add_unresolved(source_path.clone(), link);
+            if let Some(sources) = self.linkers.get_mut(&target.key) {
+                sources.remove(&source);
+                if sources.is_empty() {
+                    self.linkers.remove(&target.key);
                 }
             }
         }
@@ -270,19 +445,25 @@ impl LinkGraph {
         let Some(idx) = self.path_index.remove(path) else {
             return Ok(());
         };
-        self.take_unresolved(path);
+        self.forget_links(idx);
 
         // Only the keys this node was indexed under, not a sweep of every map.
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            remove_index(&mut self.file_index, &stem.to_lowercase(), idx);
+        if let Some(stem) = stem_key(path) {
+            remove_index(&mut self.file_index, &stem, idx);
         }
-        for suffix in path_suffixes(path) {
-            remove_index(&mut self.path_suffix_index, &suffix, idx);
+        let suffixes = suffix_keys(&self.name_parts(path));
+        if let Some(whole) = suffixes.last() {
+            remove_index(&mut self.exact_path_index, whole, idx);
+        }
+        for suffix in &suffixes {
+            remove_index(&mut self.path_suffix_index, suffix, idx);
         }
         for alias in self.node_aliases.remove(&idx).unwrap_or_default() {
             remove_index(&mut self.alias_index, &alias, idx);
         }
 
+        // A name that goes can only change the links that resolved to it:
+        // any other link already preferred something else.
         let inbound: Vec<(NodeIndex, Link)> = self
             .graph
             .edges_directed(idx, Incoming)
@@ -290,146 +471,228 @@ impl LinkGraph {
             .collect();
         self.graph.remove_node(idx);
         for (source, link) in inbound {
-            self.link_from(source, link);
+            let Some(target) = Target::read(&link.target) else {
+                continue;
+            };
+            let folder = self.folder_of(&self.graph[source]);
+            let standing = self.standing(source, &folder, &target);
+            self.put(source, standing, link);
         }
 
         Ok(())
     }
 
-    /// Add links from a parsed file to the graph
+    /// Replace the links recorded for a note with the ones `file` holds.
+    ///
+    /// Every wikilink, embed and internal Markdown link is resolved, notes
+    /// first: `[[Node.js]]` is a link to the note `Node.js.md` when there is
+    /// one, whatever its last four characters look like. A link to another
+    /// note becomes an edge. A link to the note itself, or to a file that is
+    /// not a note, is valid but no edge. A link that names nothing is
+    /// broken. External URLs and same-note anchors (`[[#Heading]]`) are not
+    /// links between files and are left out.
     pub fn update_links(&mut self, file: &VaultFile) -> Result<()> {
-        let source_path = &file.path;
-        let source_idx = self.node_for(source_path);
-
-        // Remove old outgoing edges and unresolved links for this source.
-        // The graph is stable, so the collected edge ids stay valid while
-        // the edges are removed.
-        let outgoing: Vec<_> = self.graph.edges(source_idx).map(|e| e.id()).collect();
-        for edge in outgoing {
-            self.graph.remove_edge(edge);
+        let (source, created) = self.node_for(&file.path);
+        if created {
+            let names = self.names_of(&file.path);
+            self.resolve_again(&names);
         }
-        self.take_unresolved(source_path);
+        self.forget_links(source);
 
-        // Add edges for each internal note link.
-        //
-        // A link becomes a graph edge iff its target is a *note* — i.e. not an
-        // attachment/media/data file (see `is_note_reference`). This one rule
-        // covers every link form uniformly:
-        // - Obsidian wikilinks/embeds/heading-refs/block-refs to notes
-        //   (`[[Note]]`, `[[Note#H]]`); `[[image.png]]`/`![[chart.svg]]` are
-        //   attachments and are skipped.
-        // - OKF cross-links (spec §5), which are standard markdown links to a
-        //   `.md` document (`[customers](/tables/customers.md)`); markdown links
-        //   to images/PDFs/external URLs are skipped.
-        // Skipped links never enter the note graph or broken-link reports.
+        let folder = self.folder_of(&file.path);
         for link in &file.links {
-            let is_graph_link = match link.type_ {
+            let internal = matches!(
+                link.type_,
                 LinkType::WikiLink
-                | LinkType::Embed
-                | LinkType::BlockRef
-                | LinkType::HeadingRef
-                | LinkType::MarkdownLink => is_note_reference(&link.target),
-                // A link form added later is kept out of the graph until it
-                // is known to point at a note.
-                _ => false,
-            };
-            if is_graph_link {
-                // Skip same-document anchors like [[#Heading]]
-                let clean_target = link.target.split('#').next().unwrap_or("").trim();
-                if clean_target.is_empty() {
-                    continue;
-                }
-                self.link_from(source_idx, link.clone());
+                    | LinkType::Embed
+                    | LinkType::BlockRef
+                    | LinkType::HeadingRef
+                    | LinkType::MarkdownLink
+            );
+            // A link form added later is kept out of the graph until it is
+            // known to point at a file.
+            if !internal {
+                continue;
             }
+            let Some(target) = Target::read(&link.target) else {
+                continue;
+            };
+            let standing = self.standing(source, &folder, &target);
+            self.linkers.entry(target.key).or_default().insert(source);
+            self.put(source, standing, link.clone());
         }
 
         Ok(())
+    }
+
+    /// Tell the graph which files the vault holds besides its notes:
+    /// images, PDFs, audio, canvases, bases and anything else. `files` is
+    /// the whole listing, as full paths, and replaces the last one.
+    ///
+    /// A link that no note answers to is then judged by whether a file is
+    /// there: `![[chart.png]]` and `[[Board.canvas]]` are valid when the
+    /// file exists (matched by path or by name, like a note) and broken when
+    /// it does not. The graph reads no files itself, so until it has been
+    /// given a listing it can only go by the extension: a target ending in
+    /// an attachment's extension is assumed to be there.
+    ///
+    /// Links whose answer changes are resolved again.
+    pub fn set_attachments(&mut self, files: impl IntoIterator<Item = PathBuf>) {
+        let paths: HashSet<PathBuf> = files.into_iter().collect();
+        let first = self.attachments.is_none();
+        let before = self.attachments.take().unwrap_or_default();
+        let came_or_went: Vec<&PathBuf> = paths.symmetric_difference(&before.paths).collect();
+
+        let mut changed_names: Vec<String> = Vec::new();
+        let mut names = before.names;
+        for path in came_or_went {
+            let suffixes = suffix_keys(&self.name_parts(path));
+            for suffix in &suffixes {
+                if paths.contains(path) {
+                    *names.entry(suffix.clone()).or_insert(0) += 1;
+                } else if let Some(count) = names.get_mut(suffix) {
+                    *count -= 1;
+                    if *count == 0 {
+                        names.remove(suffix);
+                    }
+                }
+            }
+            changed_names.extend(suffixes);
+        }
+        self.attachments = Some(Attachments { paths, names });
+
+        if first {
+            // Until now attachments were assumed from their extensions, so
+            // any link that is not an edge may stand differently.
+            let mut sources: Vec<NodeIndex> = self.quiet_links.keys().copied().collect();
+            sources.extend(
+                self.unresolved_links
+                    .keys()
+                    .filter_map(|path| self.path_index.get(path)),
+            );
+            sources.sort_unstable();
+            sources.dedup();
+            for source in sources {
+                self.resolve_links_again(source, None);
+            }
+        } else {
+            self.resolve_again(&changed_names);
+        }
+    }
+
+    /// The paths by which `files` differs from the listing the graph holds:
+    /// those in one and not in the other. `None` when the graph has not
+    /// been given a listing. A caller that scans the vault often asks this
+    /// rather than replacing the listing each time, and can look again at
+    /// just the paths that differ.
+    pub fn attachments_differing(&self, files: &HashSet<PathBuf>) -> Option<Vec<PathBuf>> {
+        let listing = self.attachments.as_ref()?;
+        Some(listing.paths.symmetric_difference(files).cloned().collect())
+    }
+
+    /// Add one file that is not a note to the listing, or with `present`
+    /// false take it out, and resolve again the links that ask for it. For
+    /// a caller that knows one file changed and need not list the vault
+    /// again. Does nothing until [`Self::set_attachments`] has given the
+    /// graph a listing: one file is not the whole vault.
+    pub fn attachment_changed(&mut self, path: &Path, present: bool) {
+        let suffixes = suffix_keys(&self.name_parts(path));
+        let Some(listing) = &mut self.attachments else {
+            return;
+        };
+        if present {
+            if !listing.paths.insert(path.to_path_buf()) {
+                return;
+            }
+            for suffix in &suffixes {
+                *listing.names.entry(suffix.clone()).or_insert(0) += 1;
+            }
+        } else {
+            if !listing.paths.remove(path) {
+                return;
+            }
+            for suffix in &suffixes {
+                if let Some(count) = listing.names.get_mut(suffix) {
+                    *count -= 1;
+                    if *count == 0 {
+                        listing.names.remove(suffix);
+                    }
+                }
+            }
+        }
+        self.resolve_again(&suffixes);
     }
 
     /// The note a link target resolves to, by the same rules the graph uses
-    /// to draw its edges: case-insensitive, by file stem, then alias, then
-    /// path suffix, with `.md` and any `#fragment` ignored. A caller rewriting links
+    /// to draw its edges (see the [module documentation](self)), for a link
+    /// with no note to read it from: the note at that path from the vault
+    /// root, then by name, alias and trailing path. A caller rewriting links
     /// asks this so it touches exactly the links the graph counts, rather than
     /// re-deriving the rules and disagreeing with them on case or aliases.
     pub fn resolve(&self, target: &str) -> Option<&PathBuf> {
-        self.resolve_link(target).map(|idx| &self.graph[idx])
-    }
-
-    /// [`Self::resolve`] for a link written in the note at `source`, which a
-    /// relative target (`./x.md`, `../x/notes.md`) is resolved against: the
-    /// note at that path when there is one, then the usual rules.
-    pub fn resolve_from(&self, source: &Path, target: &str) -> Option<&PathBuf> {
-        self.resolve_link_from(source, target)
+        let target = Target::read(target)?;
+        self.resolve_target(None, &target)
             .map(|idx| &self.graph[idx])
     }
 
-    /// [`Self::resolve_link`], trying a relative target against the folder
-    /// of the note it's written in first. `..` in `../x/notes.md` names a
-    /// folder, so without its source the target is only `x/notes.md`, which
-    /// could be any of several notes.
-    fn resolve_link_from(&self, source: &Path, target: &str) -> Option<NodeIndex> {
-        self.resolve_relative(source, target)
-            .or_else(|| self.resolve_link(target))
+    /// [`Self::resolve`] for a link written in the note at `source`, whose
+    /// own folder the target is read from first: `README.md`,
+    /// `docs/setup.md`, `./x.md` and `../x/notes.md` each name the note at
+    /// that path from `source`'s folder when there is one. `source` need
+    /// not be a note in the graph; a canvas's path does as well.
+    pub fn resolve_from(&self, source: &Path, target: &str) -> Option<&PathBuf> {
+        let target = Target::read(target)?;
+        self.resolve_target(Some(&self.folder_of(source)), &target)
+            .map(|idx| &self.graph[idx])
     }
 
-    /// The note a `./` or `../` target names from `source`'s folder, matched
-    /// case-insensitively and with or without `.md`, as the other rules are.
-    fn resolve_relative(&self, source: &Path, target: &str) -> Option<NodeIndex> {
-        let path = target.split('#').next().unwrap_or("").trim();
-        let relative = ["./", "../", ".\\", "..\\"]
-            .iter()
-            .any(|prefix| path.starts_with(prefix));
-        if !relative {
-            return None;
-        }
-        let mut resolved = source.parent()?.to_path_buf();
-        for part in path.split(['/', '\\']) {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    if !resolved.pop() {
-                        return None;
-                    }
-                }
-                part => resolved.push(part),
-            }
-        }
-        // The full-length suffix of a path names only that path.
-        let key = path_suffixes(&resolved).into_iter().next_back()?;
-        self.path_suffix_index
-            .get(&key)
-            .and_then(|candidates| self.preferred(candidates))
-    }
-
-    /// Resolve a link target to a node index.
+    /// Resolve a link target to a node index, read from `folder` (the
+    /// linking note's, as [`Self::folder_of`] gives it) when there is one.
     ///
     /// Handles both Obsidian wikilink targets (`Note`, `Folder/Note`,
     /// `Note#Heading`) and OKF cross-link targets (`/tables/orders.md`,
-    /// `./customers.md`). Resolution is case-insensitive to match Obsidian's
-    /// behaviour, and the `.md` suffix / leading `/` / `./` are normalized away
-    /// so both link styles share one resolution path.
-    fn resolve_link(&self, target: &str) -> Option<NodeIndex> {
-        // Normalize into lowercased, `.md`-stripped path components.
-        // Returns None for external URLs, pure anchors, and empty targets.
-        let parts = turbovault_core::okf::normalize_link_target(target)?;
+    /// `./customers.md`), which [`Target::read`] brings to one form.
+    fn resolve_target(&self, folder: Option<&[String]>, target: &Target) -> Option<NodeIndex> {
+        // From the linking note's own folder. A target written from the
+        // vault root is not read from anywhere else, and from a note in the
+        // root this is the next rule.
+        if let Some(folder) = folder
+            && !target.rooted
+            && target.ups <= folder.len()
+            && (target.ups > 0 || !folder.is_empty())
+        {
+            let above = &folder[..folder.len() - target.ups];
+            let beside = if above.is_empty() {
+                target.key.clone()
+            } else {
+                format!("{}/{}", above.join("/"), target.key)
+            };
+            if let Some(idx) = self.note_at(&beside) {
+                return Some(idx);
+            }
+        }
 
-        // Single component (`Note`, `orders.md`): try file stem first.
-        if parts.len() == 1
+        // The note at exactly this path from the vault root.
+        if let Some(idx) = self.note_at(&target.key) {
+            return Some(idx);
+        }
+
+        // Single component (`Note`, `orders.md`): a note of that name.
+        if target.parts == 1
             && let Some(idx) = self
                 .file_index
-                .get(&parts[0])
+                .get(&target.key)
                 .and_then(|indices| self.preferred(indices))
         {
             return Some(idx);
         }
 
-        // Alias match against the full target — aliases are arbitrary strings
-        // and may contain `/` (e.g. an alias literally `Projects/Roadmap`), so
+        // Alias match against the full target: aliases are arbitrary strings
+        // and may contain `/` (an alias literally `Projects/Roadmap`), so
         // match the joined form, not just single-component targets.
-        let joined = parts.join("/");
         if let Some(idx) = self
             .alias_index
-            .get(&joined)
+            .get(&target.key)
             .and_then(|indices| self.preferred(indices))
         {
             return Some(idx);
@@ -437,7 +700,14 @@ impl LinkGraph {
 
         // Folder-qualified or bundle-relative links: path-suffix match.
         self.path_suffix_index
-            .get(&parts)
+            .get(&target.key)
+            .and_then(|candidates| self.preferred(candidates))
+    }
+
+    /// The note whose path inside the vault is exactly `key`.
+    fn note_at(&self, key: &str) -> Option<NodeIndex> {
+        self.exact_path_index
+            .get(key)
             .and_then(|candidates| self.preferred(candidates))
     }
 
@@ -446,6 +716,9 @@ impl LinkGraph {
     /// Obsidian's shortest-path link format assumes), then the first by path.
     /// It depends only on the paths, never on the order notes were indexed.
     fn preferred(&self, candidates: &[NodeIndex]) -> Option<NodeIndex> {
+        if let [only] = candidates {
+            return Some(*only);
+        }
         candidates.iter().copied().min_by(|&a, &b| {
             let (a, b) = (&self.graph[a], &self.graph[b]);
             a.components()
@@ -453,6 +726,28 @@ impl LinkGraph {
                 .cmp(&b.components().count())
                 .then_with(|| a.cmp(b))
         })
+    }
+
+    /// Every note, in the order of [`Self::all_files`], and each link from
+    /// one note to another as their two positions in that list.
+    pub(crate) fn link_pairs(&self) -> (Vec<&PathBuf>, Vec<(u32, u32)>) {
+        let mut position = vec![u32::MAX; self.graph.node_bound()];
+        let mut paths = Vec::with_capacity(self.graph.node_count());
+        for idx in self.graph.node_indices() {
+            position[idx.index()] = paths.len() as u32;
+            paths.push(&self.graph[idx]);
+        }
+        let pairs = self
+            .graph
+            .edge_references()
+            .map(|edge| {
+                (
+                    position[edge.source().index()],
+                    position[edge.target().index()],
+                )
+            })
+            .collect();
+        (paths, pairs)
     }
 
     /// Get all backlinks to a file (files that link to this file)
@@ -746,39 +1041,90 @@ impl Default for LinkGraph {
     }
 }
 
-/// The lowercased, `.md`-stripped path suffixes `path` is found under for
-/// folder-qualified links: `a/b/Note.md` under `[note]`, `[b, note]` and
-/// `[a, b, note]`.
-fn path_suffixes(path: &std::path::Path) -> Vec<Vec<String>> {
-    let components: Vec<String> = path
-        .iter()
-        .filter_map(|c| c.to_str())
-        .map(|s| {
-            let lower = s.to_lowercase();
-            lower.strip_suffix(".md").unwrap_or(&lower).to_string()
+/// A link target read as a path: `../Folder/Note.md#Part` is one step up,
+/// then `folder/note`.
+struct Target {
+    /// Written from the vault root (`/Folder/Note`), so not read from the
+    /// linking note's folder.
+    rooted: bool,
+    /// How many folders up from the linking note it starts (`../`).
+    ups: usize,
+    /// How many names it has after those steps: `folder/note` has two.
+    parts: usize,
+    /// Those names, folded and joined by `/`: the name the link asks for.
+    /// It is the stem a one-name target matches, the alias it matches, the
+    /// trailing path it matches and, from the vault root, the exact path.
+    key: String,
+    /// Whether it is written with an extension that says it is not a note,
+    /// such as `chart.png`.
+    attachment_extension: bool,
+}
+
+impl Target {
+    /// `None` for a target that names no file: an external URL, a heading
+    /// of the same note (`#Part`), or nothing at all.
+    fn read(target: &str) -> Option<Self> {
+        if turbovault_core::is_external_target(target) {
+            return None;
+        }
+        let path = target.split('#').next().unwrap_or("").trim();
+        let mut ups = 0;
+        let mut names: Vec<&str> = Vec::new();
+        for segment in path.split(['/', '\\']) {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if names.pop().is_none() {
+                        ups += 1;
+                    }
+                }
+                name => names.push(name),
+            }
+        }
+        let last = names.last()?;
+        let rooted = path.starts_with(['/', '\\']);
+        Some(Self {
+            rooted,
+            ups: if rooted { 0 } else { ups },
+            parts: names.len(),
+            attachment_extension: has_attachment_extension(last),
+            key: names
+                .iter()
+                .map(|name| name_key(name))
+                .collect::<Vec<_>>()
+                .join("/"),
         })
-        .collect();
-    (0..components.len())
+    }
+}
+
+/// A file or folder name as the indexes key it: folded
+/// ([`turbovault_core::fold_link_name`]) and without a trailing `.md`.
+fn name_key(name: &str) -> String {
+    let mut key = turbovault_core::fold_link_name(name);
+    if key.ends_with(".md") {
+        key.truncate(key.len() - ".md".len());
+    }
+    key
+}
+
+/// A file's stem as `LinkGraph::file_index` keys it.
+fn stem_key(path: &Path) -> Option<String> {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(turbovault_core::fold_link_name)
+}
+
+/// Every trailing part of a path, shortest first: `[a, b, note]` as `note`,
+/// `b/note` and `a/b/note`. The last is the whole path.
+fn suffix_keys(parts: &[String]) -> Vec<String> {
+    (0..parts.len())
         .rev()
-        .map(|i| components[i..].to_vec())
+        .map(|from| parts[from..].join("/"))
         .collect()
 }
 
-/// The key a broken link to `target` is filed under in
-/// `LinkGraph::unresolved_by_key`: its lowercased, `.md`-stripped components
-/// joined by `/`, which is the stem a single-component target names, the
-/// alias it would match and the path suffix it would match. `None` for a
-/// target that can never resolve (an external URL, a bare anchor).
-fn unresolved_key(target: &str) -> Option<String> {
-    turbovault_core::okf::normalize_link_target(target).map(|parts| parts.join("/"))
-}
-
 /// Remove `idx` from the entry for `key`, and the entry once it is empty.
-fn remove_index<K: std::hash::Hash + Eq>(
-    map: &mut HashMap<K, Vec<NodeIndex>>,
-    key: &K,
-    idx: NodeIndex,
-) {
+fn remove_index(map: &mut HashMap<String, Vec<NodeIndex>>, key: &str, idx: NodeIndex) {
     if let Some(indices) = map.get_mut(key) {
         indices.retain(|&i| i != idx);
         if indices.is_empty() {
@@ -787,43 +1133,35 @@ fn remove_index<K: std::hash::Hash + Eq>(
     }
 }
 
-/// True if a link target refers to a *note* (as opposed to an attachment,
-/// image, media, or data file), ignoring any `#fragment`.
-///
-/// The discriminator is the target's file extension, which is independent of
-/// link syntax (wikilink vs markdown) and of whether the vault is an OKF
-/// bundle: a target is a note unless its final path segment carries a known
-/// non-note extension. Extension-less targets (`Note`, `Folder/Note`) and
-/// dotted note names (`Release v1.2`) are notes; `image.png`, `report.pdf`,
-/// `data.csv` are not. A fragment-only target (`#heading`) is not a note
-/// reference.
-fn is_note_reference(target: &str) -> bool {
-    let path = target.split('#').next().unwrap_or("").trim_end();
-    if path.is_empty() {
-        return false;
-    }
-    let last = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    match last.rsplit_once('.') {
-        // Has an extension with a non-empty stem → note unless it's an attachment.
-        Some((stem, ext)) if !stem.is_empty() => !is_attachment_ext(ext),
-        // No extension (or a leading-dot name) → treat as a note.
-        _ => true,
+/// Whether a file name as written in a link ends in an extension that says
+/// it is not a note. `Release v1.2` and `Note` have none; `image.png`,
+/// `report.pdf` and `Board.canvas` do. Only a graph that has not been told
+/// which files the vault holds goes by this, and only for a target no note
+/// answers to.
+fn has_attachment_extension(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => is_attachment_ext(ext),
+        _ => false,
     }
 }
 
-/// True if `ext` (any case) is a known non-note file extension — images,
-/// documents, data, web assets, media, archives, and office formats. `md`,
-/// `markdown`, and `txt` are intentionally absent (those are notes).
+/// True if `ext` (any case) is a known non-note file extension: every
+/// format Obsidian opens besides Markdown (its "Accepted file formats"),
+/// and the documents, data, web assets, archives and office files people
+/// keep beside their notes. `md`, `markdown`, and `txt` are intentionally
+/// absent.
 fn is_attachment_ext(ext: &str) -> bool {
     const ATTACHMENT_EXTS: &[&str] = &[
+        // Obsidian's own formats
+        "base", "canvas", //
         // images
         "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "avif", "tiff", //
         // documents / data
         "pdf", "csv", "tsv", "json", "yaml", "yml", "xml", "parquet", "sqlite", "db", //
         // web assets
         "html", "htm", "css", "js", "mjs", "wasm", //
-        // media
-        "mp4", "mov", "webm", "mkv", "mp3", "wav", "ogg", "m4a", "flac", //
+        // audio and video
+        "mp4", "mov", "webm", "mkv", "ogv", "3gp", "mp3", "wav", "ogg", "m4a", "flac", //
         // archives
         "zip", "tar", "gz", "tgz", "7z", "rar", //
         // office
@@ -949,17 +1287,19 @@ mod tests {
     }
 
     /// Notes come and go, folders, aliases and all, while others link to
-    /// them by name, folder path and alias. Re-resolving only the broken
-    /// links that could name a new note must leave none that would resolve,
-    /// and the index of broken links must match them exactly.
+    /// them by name, folder path and alias. Resolving again only the links
+    /// filed under a name that came or went must leave no broken link that
+    /// would resolve, and the index of who links what must match the links
+    /// held exactly: every edge, broken link and quiet link, and no others.
     #[test]
     fn broken_links_resolve_once_their_target_appears() {
         let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
         let path = |i: usize| format!("d{}/n{}.md", i % 3, i % 12);
-        let target = |rng: &mut XorShift| match rng.below(4) {
+        let target = |rng: &mut XorShift| match rng.below(5) {
             0 => format!("n{}", rng.below(14)),
             1 => format!("d{}/n{}", rng.below(4), rng.below(14)),
             2 => format!("alias {}", rng.below(6)),
+            3 => format!("pic{}.png", rng.below(3)),
             _ => format!("N{}.md#Part", rng.below(14)),
         };
         let mut graph = LinkGraph::new();
@@ -981,39 +1321,44 @@ mod tests {
             }
 
             for (source, links) in &graph.unresolved_links {
-                if !graph.path_index.contains_key(source) {
-                    continue;
-                }
+                assert!(
+                    graph.path_index.contains_key(source),
+                    "round {round}: {} is gone but has broken links",
+                    source.display()
+                );
                 for link in links {
                     assert!(
-                        graph.resolve_link(&link.target).is_none(),
+                        graph.resolve_from(source, &link.target).is_none(),
                         "round {round}: {} -> {} is recorded broken but resolves",
                         source.display(),
                         link.target
                     );
                 }
             }
-            let mut indexed: Vec<(String, PathBuf)> = graph
-                .unresolved_by_key
+            let mut indexed: Vec<(String, NodeIndex)> = graph
+                .linkers
                 .iter()
-                .flat_map(|(key, sources)| sources.iter().map(|s| (key.clone(), s.clone())))
+                .flat_map(|(key, sources)| sources.iter().map(|s| (key.clone(), *s)))
                 .collect();
             indexed.sort();
-            let mut expected: Vec<(String, PathBuf)> = graph
-                .unresolved_links
-                .iter()
-                .flat_map(|(source, links)| {
-                    links
-                        .iter()
-                        .filter_map(|link| unresolved_key(&link.target))
-                        .map(|key| (key, source.clone()))
-                })
-                .collect();
+            let mut expected: Vec<(String, NodeIndex)> = Vec::new();
+            for source in graph.graph.node_indices() {
+                let edges = graph.graph.edges(source).map(|edge| edge.weight());
+                let broken = graph.unresolved_links.get(&graph.graph[source]);
+                let quiet = graph.quiet_links.get(&source);
+                for link in edges
+                    .chain(broken.into_iter().flatten())
+                    .chain(quiet.into_iter().flatten())
+                {
+                    let target = Target::read(&link.target).expect("a held link names a file");
+                    expected.push((target.key, source));
+                }
+            }
             expected.sort();
             expected.dedup();
             assert_eq!(
                 indexed, expected,
-                "round {round}: broken link index drifted"
+                "round {round}: the index of who links what drifted"
             );
         }
     }
