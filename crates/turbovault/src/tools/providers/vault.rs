@@ -233,7 +233,15 @@ impl VaultProvider {
             .ok()
             .filter(|active| !active.is_empty());
         let config = match &name {
-            Some(name) => Some(tools.get_vault_config(name).await.map_err(to_mcp_error)?),
+            Some(name) => match tools.get_vault_config(name).await {
+                Ok(config) => Some(config),
+                Err(_) => {
+                    return Err(to_mcp_error(Error::not_found(format!(
+                        "Vault '{name}' not found. Registered vaults: {}",
+                        self.registered_vault_names().await
+                    ))));
+                }
+            },
             None => None,
         };
 

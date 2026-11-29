@@ -90,8 +90,8 @@ async fn include_ignored_false_refuses_gitignored_path() {
         .unwrap_err();
     let msg = format!("{}", err);
     assert!(
-        msg.contains("secrets/api.md") && msg.contains("gitignored"),
-        "expected refuse-message naming the ignored path + 'gitignored', got: {}",
+        msg.contains("secrets/api.md") && msg.contains(".gitignore"),
+        "expected refuse-message naming the ignored path + '.gitignore', got: {}",
         msg
     );
     // And no file was committed / written.

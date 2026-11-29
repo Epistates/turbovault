@@ -60,7 +60,7 @@ fn to_mcp_error(e: Error) -> McpError {
     let category = e.category();
     let text = e.to_string();
     let message = match error_hint(&e) {
-        Some(hint) => format!("{text}. {hint}"),
+        Some(hint) => format!("{}. {hint}", text.trim_end_matches('.')),
         None => text,
     };
     let mut data = serde_json::json!({ "category": category_name(category) });
@@ -120,15 +120,83 @@ fn error_hint(error: &Error) -> Option<String> {
         Error::FileTooLarge { .. } => {
             "The server's max_file_size setting caps what the note tools read and write"
         }
-        // A refusal that already says what to pass instead needs no other.
-        Error::ConcurrencyError { reason } if reason.contains("dest_expected_hash") => return None,
-        Error::ConcurrencyError { .. } => {
-            "The note changed since you read it. Read it again for its current hash, then retry \
-             with that hash as expected_hash"
-        }
+        Error::ConcurrencyError { reason } => conflict_hint(reason)?,
         _ => return None,
     };
     Some(hint.to_string())
+}
+
+/// The next step for a conflict, which depends on what it was. A reason that
+/// already says what to do with `expected_hash` gets nothing more.
+fn conflict_hint(reason: &str) -> Option<&'static str> {
+    if reason.contains("expected_hash") {
+        None
+    } else if reason.contains("already exists") {
+        Some(
+            "To replace it, read it first and pass its hash as expected_hash; otherwise choose \
+             another path",
+        )
+    } else if reason.contains("differs from HEAD") || reason.contains("staged changes") {
+        Some(
+            "Nothing was written. Retry once the vault's Git working tree matches its last \
+             commit",
+        )
+    } else {
+        Some(
+            "The note changed since you read it. Read it again for its current hash, then retry \
+             with that hash as expected_hash",
+        )
+    }
+}
+
+/// `text` with the Rust type names serde puts in a malformed argument's
+/// error written the way the tool's schema says them, such as "expected
+/// usize" as "expected a whole number".
+fn plain_type_names(text: &str) -> String {
+    const WHOLE: [&str; 10] = [
+        "usize", "u64", "u32", "u16", "u8", "isize", "i64", "i32", "i16", "i8",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("expected ") {
+        let (before, after) = rest.split_at(at + "expected ".len());
+        out.push_str(before);
+        let word_end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let word = &after[..word_end];
+        let (replacement, consumed) = if WHOLE.contains(&word) {
+            ("a whole number", word_end)
+        } else if word == "f64" || word == "f32" {
+            ("a number", word_end)
+        } else if word == "struct" || word == "enum" {
+            // `struct Name` or `enum Name`: the Rust type's name says nothing
+            // to a caller.
+            let name = &after[word_end..];
+            let name_len = name
+                .strip_prefix(' ')
+                .map(|name| {
+                    1 + name
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(name.len())
+                })
+                .unwrap_or(0);
+            (
+                if word == "struct" {
+                    "an object"
+                } else {
+                    "one of the documented values"
+                },
+                word_end + name_len,
+            )
+        } else {
+            ("", 0)
+        };
+        out.push_str(replacement);
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `text` with every path under one of `roots` written relative to it.
@@ -1432,7 +1500,7 @@ impl CoreToolHandler {
         let roots = self.vault_roots().await;
         for content in &mut result.content {
             if let Content::Text(text) = content {
-                text.text = relativize_paths(&text.text, &roots);
+                text.text = plain_type_names(&relativize_paths(&text.text, &roots));
             }
         }
 
@@ -1836,22 +1904,29 @@ impl CoreToolHandler {
         {
             return Ok(vault_name.to_string());
         }
-        let names = self
+        Err(McpError::invalid_params(format!(
+            "no vault named {vault_name:?}. Registered vaults: {}",
+            self.registered_vault_names().await
+        )))
+    }
+
+    /// The registered vaults' names in order, comma-separated, or `none`,
+    /// for an error about a vault name that isn't one of them.
+    pub(super) async fn registered_vault_names(&self) -> String {
+        let mut names: Vec<String> = self
             .multi_vault_mgr
             .list_vaults()
             .await
-            .map(|vaults| {
-                vaults
-                    .into_iter()
-                    .map(|vault| vault.name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        Err(McpError::invalid_params(format!(
-            "no vault named {vault_name:?}. Registered vaults: {}",
-            if names.is_empty() { "none" } else { &names }
-        )))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|vault| vault.name)
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
     }
 
     /// The vault this call works on: the one it named in its `vault`
@@ -2178,24 +2253,19 @@ impl CoreToolHandler {
         self.active_fanouts.write().await.remove(base_vault);
     }
 
-    /// turbovault-8df / TV-009: legacy audit MCP tools (audit_log /
-    /// audit_stats / rollback_preview / rollback_note) are not wired to
-    /// the git substrate's history yet. On a git-backend vault they
-    /// would silently return empty / inert results, which is the worst
-    /// failure shape — looks like "nothing happened" but the writes did
-    /// happen via the substrate. Refuse loudly instead, naming the
-    /// alternative (git log) so callers know where to look.
-    ///
-    /// Phase A of the architecture §15.2 cutover plan; Phase B (wire
-    /// rollback_note/rollback_preview to git-history restore) is part
-    /// of GWS.15 cutover or a follow-on (turbovault-8df remediation
-    /// notes).
+    /// The audit tools (audit_log, audit_stats, rollback_preview,
+    /// rollback_note) read the audit trail, which a Git-backed vault doesn't
+    /// write: its history is its commits. On such a vault they would return
+    /// empty or inert results, which looks like "nothing happened" though
+    /// the writes did happen, so they refuse instead, naming where the
+    /// history is.
     async fn refuse_audit_on_git_backend(&self, tool_name: &str) -> McpResult<()> {
         let cfg = self.call_vault_config().await?;
         if cfg.write_backend == WriteBackend::Git {
             return Err(McpError::unavailable(format!(
-                "{} is not wired for the git substrate (turbovault-8df). Use `git log` / `git revert` / `git show` from the vault directory directly — every substrate write is one commit with a clear subject. Audit ergonomics through MCP are a planned cutover deliverable; until then this tool returns nothing useful for write_backend=git.",
-                tool_name
+                "{tool_name} isn't available on a Git-backed vault: its history is its commits, \
+                 not the audit trail. Use git log, git show and git revert in the vault folder; \
+                 every write is one commit with a clear subject"
             )));
         }
         Ok(())
@@ -2302,6 +2372,50 @@ mod tests {
         assert_eq!(kind, "invalid_params");
         assert_eq!(data["category"], "conflict");
         assert!(text.contains("Read it again"), "{text}");
+    }
+
+    /// Each kind of conflict gets its own next step.
+    #[test]
+    fn a_conflict_hint_fits_the_conflict() {
+        let (_, exists, _) = kind_and_text(Error::concurrency_error(
+            "File already exists at 'a.md'; expected it to be absent.",
+        ));
+        assert!(exists.contains("choose another path"), "{exists}");
+        assert!(!exists.contains("changed since you read it"), "{exists}");
+        assert!(!exists.contains(".."), "{exists}");
+
+        let (_, dirty, _) = kind_and_text(Error::concurrency_error(
+            "working-tree path 'a.md' differs from HEAD; commit, restore, or move the local \
+             change before retrying",
+        ));
+        assert!(dirty.contains("Nothing was written"), "{dirty}");
+        assert!(!dirty.contains("expected_hash"), "{dirty}");
+
+        let (_, named, _) = kind_and_text(Error::concurrency_error(
+            "'a.md' exists. Pass expected_hash to replace it",
+        ));
+        assert!(
+            named.ends_with("Pass expected_hash to replace it"),
+            "{named}"
+        );
+    }
+
+    #[test]
+    fn rust_type_names_are_written_plainly() {
+        assert_eq!(
+            plain_type_names(
+                "Invalid parameter 'limit': invalid type: string \"ten\", expected usize"
+            ),
+            "Invalid parameter 'limit': invalid type: string \"ten\", expected a whole number"
+        );
+        assert_eq!(
+            plain_type_names("invalid type: string \"x\", expected struct Canvas at line 1"),
+            "invalid type: string \"x\", expected an object at line 1"
+        );
+        assert_eq!(
+            plain_type_names("expected f64, expected a string, expected u8"),
+            "expected a number, expected a string, expected a whole number"
+        );
     }
 
     #[test]

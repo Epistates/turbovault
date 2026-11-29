@@ -1376,13 +1376,21 @@ impl ObsidianMcpServer {
                     Some(self.core.multi_vault().get_active_vault().await)
                         .filter(|active| !active.is_empty())
                 }
+                // A vault that isn't registered is the call's mistake, and
+                // answered as the tool's error, like any other bad argument.
                 Some(serde_json::Value::String(vault)) => {
-                    Some(self.core.registered_vault(&vault).await?)
+                    match self.core.registered_vault(&vault).await {
+                        Ok(vault) => Some(vault),
+                        Err(error) => return Ok(error.to_tool_result()),
+                    }
                 }
                 Some(other) => {
-                    return Err(McpError::invalid_params(format!(
-                        "vault must be a vault name, not {other}"
-                    )));
+                    return Ok(McpError::invalid_params(format!(
+                        "vault must be the name of a registered vault, not {other}. Registered \
+                         vaults: {}",
+                        self.core.registered_vault_names().await
+                    ))
+                    .to_tool_result());
                 }
             }
         } else {

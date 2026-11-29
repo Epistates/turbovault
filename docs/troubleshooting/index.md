@@ -28,11 +28,20 @@ The message names the rule that refused it:
 
 ## A write is refused
 
-- **A conflict**: the note changed since it was read. Read it again and retry with the new `hash`. On a Git-backed vault the same happens when a file the write would touch has changes Git hasn't committed; commit or discard them first.
+- **A conflict** says which kind it is, and what to do:
+  - the note changed since it was read: read it again and retry with the new `hash`;
+  - something already exists at the path: read it and pass its `hash` as `expected_hash` to replace it, or choose another path;
+  - on a Git-backed vault, a file the write would touch has changes Git hasn't committed ("differs from HEAD"): commit or discard them first. Nothing was written.
+- **"is matched by .gitignore"**: the vault sets `git.include_ignored: false`, so paths `.gitignore` matches aren't written. Set it to `true`, or change `.gitignore`.
 - **Permission denied on `.obsidian`, `.git` or `.turbovault`**: those folders are protected; the note tools never enter them.
 - **"allowed_operations"**: the vault is configured to refuse this kind of change (for example `allowed_operations: read`).
 - **"Git index contains staged changes"**: something staged changes in the vault's repository. Commit or unstage them.
 - **"commit ... landed, but writing it to the working tree failed"**: the change is committed, and the next write (or a restart) writes it out. Look for another Git process holding `index.lock`, or a full disk.
+
+## A read is refused
+
+- **"is a folder, not a note"** or **"isn't UTF-8 text"**: the path names a folder, or a file that isn't text. Give the path of a note.
+- **"no vault named ..."** or **"Vault '...' not found"**: the `vault` argument, or `list_vaults`'s `name`, isn't a registered vault. The message lists the ones there are.
 
 ## Search or the graph misses a recent edit
 

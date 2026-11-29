@@ -64,16 +64,26 @@ impl VaultRepo {
                             "precondition failed for {path}: malformed expected blob token {hex:?}"
                         ))
                     })?;
-                    if found != Some(expected) {
-                        return Err(Error::concurrency(format!(
-                            "precondition failed for {path}: expected {expected}, found {found:?}"
-                        )));
+                    match found {
+                        Some(found) if found == expected => {}
+                        Some(found) => {
+                            return Err(Error::concurrency(format!(
+                                "'{path}' changed since it was read: its version is {found}, \
+                                 not {expected}"
+                            )));
+                        }
+                        None => {
+                            return Err(Error::concurrency(format!(
+                                "'{path}' no longer exists, though expected_hash {expected} \
+                                 was given for it. It may have been deleted"
+                            )));
+                        }
                     }
                 }
                 Precondition::ExpectAbsent => {
                     if found.is_some() {
                         return Err(Error::concurrency(format!(
-                            "precondition failed for {path}: expected absent, found {found:?}"
+                            "'{path}' already exists; expected it to be absent"
                         )));
                     }
                 }

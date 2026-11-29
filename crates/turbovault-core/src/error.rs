@@ -97,10 +97,11 @@ pub enum Error {
         reason: String,
     },
 
-    /// Not found in graph
-    #[error("Not found in graph: {key}")]
+    /// Something looked up by name, such as a vault, template or audit
+    /// entry, doesn't exist. `key` says what wasn't found, as a sentence.
+    #[error("{key}")]
     NotFound {
-        /// What was looked up.
+        /// What wasn't found, such as "Vault 'notes' not found".
         key: String,
     },
 
