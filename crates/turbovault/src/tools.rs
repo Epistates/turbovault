@@ -891,6 +891,9 @@ pub(super) struct CoreToolHandler {
     /// they are never saved to the registry, which keeps only the vaults
     /// added at runtime.
     configured_vaults: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    /// Notes are listed and served as resources. Off when the client may not
+    /// call read_note, since a resource read is the same read.
+    serve_note_resources: Arc<std::sync::atomic::AtomicBool>,
 }
 
 tokio::task_local! {
@@ -974,6 +977,7 @@ impl CoreToolHandler {
             subscription_sweep: Arc::default(),
             confirm_destructive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             configured_vaults: Arc::default(),
+            serve_note_resources: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 
@@ -991,6 +995,19 @@ impl CoreToolHandler {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether notes are listed and served as resources. Turn it off when
+    /// tool visibility keeps clients from calling read_note.
+    pub(crate) fn set_serve_note_resources(&self, enabled: bool) {
+        self.serve_note_resources
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether notes are listed and served as resources.
+    pub(crate) fn serves_note_resources(&self) -> bool {
+        self.serve_note_resources
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether destructive calls ask the user first, through the client's

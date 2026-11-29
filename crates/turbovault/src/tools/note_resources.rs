@@ -379,7 +379,11 @@ fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) -> bool
 
 impl super::CoreToolHandler {
     /// The note resources every registered vault has published.
+    /// None when notes aren't served ([`Self::serves_note_resources`]).
     pub(super) fn note_resources(&self) -> Vec<Resource> {
+        if !self.serves_note_resources() {
+            return Vec::new();
+        }
         self.resource_hub.list()
     }
 
@@ -420,7 +424,7 @@ impl super::CoreToolHandler {
     /// are resources.
     pub(super) async fn read_note_resource(&self, uri: &str) -> McpResult<ResourceResult> {
         let (vault, path) = parse_note_uri(uri).ok_or_else(|| McpError::resource_not_found(uri))?;
-        if !turbovault_core::is_note(std::path::Path::new(&path)) {
+        if !self.serves_note_resources() || !turbovault_core::is_note(std::path::Path::new(&path)) {
             return Err(McpError::resource_not_found(uri));
         }
         let manager = self.manager_for_vault(&vault).await?;
@@ -449,6 +453,9 @@ impl super::CoreToolHandler {
             )
         })?;
         if let Some((vault, _)) = parse_note_uri(uri) {
+            if !self.serves_note_resources() {
+                return Err(McpError::resource_not_found(uri));
+            }
             // Activating the vault is what starts its change listener.
             self.manager_for_vault(&vault).await?;
         }

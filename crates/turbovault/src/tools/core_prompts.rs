@@ -474,7 +474,8 @@ impl super::CoreToolHandler {
             }
             "ref/resource" => {
                 let uri = reference.get("uri").and_then(Value::as_str)?;
-                if uri != super::note_resources::NOTE_URI_TEMPLATE {
+                if uri != super::note_resources::NOTE_URI_TEMPLATE || !self.serves_note_resources()
+                {
                     return None;
                 }
                 let vault = params

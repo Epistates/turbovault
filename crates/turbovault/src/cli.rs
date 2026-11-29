@@ -7,7 +7,7 @@ use crate::tool_visibility::{
 use clap::Parser;
 use std::path::PathBuf;
 use turbomcp::telemetry::TelemetryConfig;
-use turbomcp::{McpServerExt, ProtocolConfig, VisibilityLayer};
+use turbomcp::{McpServerExt, ProtocolConfig};
 use turbovault_core::ConfigProfile;
 use turbovault_core::config::{VaultGitConfig, WriteBackend};
 use turbovault_tools::{
@@ -418,7 +418,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let server = tool_visibility.apply_to_layer(VisibilityLayer::new(server));
+    let server = tool_visibility.apply_to_server(server);
     // Results suggest only tools the client is shown.
     shutdown_handle.set_listed_tools(
         turbomcp::McpHandler::list_tools(&server)
