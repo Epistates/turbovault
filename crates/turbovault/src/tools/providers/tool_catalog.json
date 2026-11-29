@@ -10365,7 +10365,7 @@
       "readOnlyHint": true,
       "title": "Query Tasks"
     },
-    "description": "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅 due, ⏳ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
+    "description": "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -10444,7 +10444,7 @@
           ]
         },
         "tag": {
-          "description": "Only tasks carrying this tag, with or without #. `work` also matches `#work/client`.",
+          "description": "Only tasks carrying this tag anywhere on the task's line, with or without #. `work` also matches `#work/client`.",
           "type": [
             "string",
             "null"

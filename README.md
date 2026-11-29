@@ -111,7 +111,7 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `read_canvas`: Read a `.canvas` (JSON Canvas 1.0): nodes, edges and the notes it points at
 - `write_canvas`: Create or replace a canvas, validated against the spec and written the way Obsidian writes it
 - `query_base`: Run a `.base` file's filters, formulas, sort, grouping and limit over the vault's notes
-- `query_tasks`: Find tasks by status, due and scheduled dates, tag, folder, priority and text (Tasks plugin emoji and Dataview fields)
+- `query_tasks`: Find tasks by status (a custom checkbox character is `other`), due and scheduled dates, tag anywhere on the line, folder, priority and text (Tasks plugin emoji, including its alternates, and Dataview fields)
 - `get_periodic_note`: Find or create the daily, weekly, monthly, quarterly or yearly note, using the vault's Daily notes or Periodic Notes settings
 
 ### Quality & Open Knowledge Format (8)

@@ -311,7 +311,7 @@ impl ObsidianProvider {
 
     /// Query tasks
     #[tool(
-        description = "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅 due, ⏳ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
+        description = "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
         title = "Query Tasks",
         tags = ["read", "tasks"],
         read_only = true,
@@ -338,7 +338,7 @@ impl ObsidianProvider {
         #[description("Only tasks scheduled on or after this date, YYYY-MM-DD.")]
         scheduled_after: Option<String>,
         #[description(
-            "Only tasks carrying this tag, with or without #. `work` also matches `#work/client`."
+            "Only tasks carrying this tag anywhere on the task's line, with or without #. `work` also matches `#work/client`."
         )]
         tag: Option<String>,
         #[description(
