@@ -593,6 +593,11 @@ impl ContentBlock {
     /// Returns only the visible text content, stripping markdown syntax.
     /// This is useful for search indexing, accessibility, and accurate word counts.
     ///
+    /// A table's cells are joined as they are stored. The cells `parse_blocks`
+    /// stores hold Markdown (a link is `[text](url)`), because a table has
+    /// no place for inline elements; `turbovault_parser::to_plain_text`
+    /// renders a note with its cells as text.
+    ///
     /// # Example
     /// ```
     /// use turbovault_core::{ContentBlock, InlineElement};
@@ -648,8 +653,12 @@ impl ContentBlock {
                     .map(Self::to_plain_text)
                     .collect::<Vec<_>>()
                     .join("\n");
+                // A block with no summary starts with its text, not with
+                // an empty line.
                 if blocks_text.is_empty() {
                     summary.clone()
+                } else if summary.is_empty() {
+                    blocks_text
                 } else {
                     format!("{}\n{}", summary, blocks_text)
                 }
@@ -765,8 +774,8 @@ pub struct ListItem {
 impl ListItem {
     /// Extract plain text from this list item.
     ///
-    /// Returns the visible text content by joining inline elements.
-    /// Includes nested block content recursively.
+    /// Returns the item's own text, then the text of each block nested in
+    /// it (a sub-list, a code block, a quote) on a line of its own.
     ///
     /// # Example
     /// ```
@@ -782,22 +791,62 @@ impl ListItem {
     /// ```
     #[must_use]
     pub fn to_plain_text(&self) -> String {
-        let mut result = String::new();
+        let mut result: String = self
+            .own_inline()
+            .iter()
+            .map(InlineElement::to_plain_text)
+            .collect();
 
-        // Extract text from inline elements
-        for elem in &self.inline {
-            result.push_str(elem.to_plain_text());
-        }
-
-        // Include nested blocks
         for block in &self.blocks {
+            let text = block.to_plain_text();
+            if text.is_empty() {
+                continue;
+            }
             if !result.is_empty() && !result.ends_with('\n') {
                 result.push('\n');
             }
-            result.push_str(&block.to_plain_text());
+            result.push_str(&text);
         }
 
         result
+    }
+
+    /// The inline elements of the item's own text.
+    ///
+    /// The parser also appends the elements of the blocks nested in an item
+    /// to its `inline`, so a consumer can find every link under the item
+    /// without walking the tree. Those belong to the nested blocks, which
+    /// render them. Reading them as the item's text too ran `- Buy milk`
+    /// into its sub-item as `Buy milkfrom the store` and then gave the
+    /// sub-item's text a second time.
+    fn own_inline(&self) -> &[InlineElement] {
+        let mut nested = Vec::new();
+        nested_inline(&self.blocks, &mut nested);
+        let own = self.inline.len().saturating_sub(nested.len());
+        // An item built by hand may hold only its own elements.
+        if self.inline[own..].iter().eq(nested) {
+            &self.inline[..own]
+        } else {
+            &self.inline
+        }
+    }
+}
+
+/// The inline elements the parser copies from `blocks` up into the list
+/// item that holds them, in the order it copies them. A nested item's
+/// `inline` already carries the elements of its own nested blocks.
+fn nested_inline<'a>(blocks: &'a [ContentBlock], found: &mut Vec<&'a InlineElement>) {
+    for block in blocks {
+        match block {
+            ContentBlock::Paragraph { inline, .. } => found.extend(inline),
+            ContentBlock::List { items, .. } => {
+                found.extend(items.iter().flat_map(|item| &item.inline));
+            }
+            ContentBlock::Blockquote { blocks, .. } | ContentBlock::Details { blocks, .. } => {
+                nested_inline(blocks, found);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1026,6 +1075,49 @@ mod tests {
         assert!(property_list(Some(&json!("Home Base"))).is_empty());
         assert!(property_list(Some(&json!(null))).is_empty());
         assert!(property_list(None).is_empty());
+    }
+
+    fn text(value: &str) -> InlineElement {
+        InlineElement::Text {
+            value: value.to_string(),
+        }
+    }
+
+    /// An item with a sub-list, as the parser builds it: the sub-item's
+    /// elements are appended to the parent's `inline`.
+    #[test]
+    fn a_list_item_renders_its_nested_blocks_once() {
+        let child = ListItem {
+            checked: None,
+            content: "from the store".to_string(),
+            inline: vec![text("from the store")],
+            blocks: vec![],
+        };
+        let parent = ListItem {
+            checked: None,
+            content: "Buy milk".to_string(),
+            inline: vec![text("Buy milk"), text("from the store")],
+            blocks: vec![ContentBlock::List {
+                ordered: false,
+                items: vec![child],
+            }],
+        };
+        assert_eq!(parent.to_plain_text(), "Buy milk\nfrom the store");
+    }
+
+    /// An item built by hand with only its own elements keeps all of them.
+    #[test]
+    fn a_list_item_without_copied_elements_keeps_its_own() {
+        let item = ListItem {
+            checked: None,
+            content: "Step".to_string(),
+            inline: vec![text("Step")],
+            blocks: vec![ContentBlock::Paragraph {
+                content: "Detail".to_string(),
+                inline: vec![text("Detail")],
+            }],
+        };
+        assert_eq!(item.to_plain_text(), "Step\nDetail");
     }
 
     #[test]

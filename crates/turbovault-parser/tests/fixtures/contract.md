@@ -145,4 +145,39 @@ Hidden body text with a ![img-in-details](details.png) image.
 fence with no language, after the details block
 ```
 
+A paragraph with a [[Meeting (2024)]] wikilink and a [[Note (draft)|parenthesized alias]].
+
+| Cell kind | Cell |
+|-----------|------|
+| alias     | [[cell-note\|Cell Alias]] |
+| image     | ![img-in-cell](cell.png) |
+| code      | `code in a cell` |
+
+<div align="center">Text in an HTML block</div>
+
+A paragraph about `<details>` and `</details>` tags in inline code.
+
+```html
+<details><summary>details-in-a-fence</summary>stays code</details>
+```
+
+<details>
+<summary>An outer details block</summary>
+
+Outer text.
+
+<details>
+<summary>A nested details block</summary>
+
+Nested text.
+
+</details>
+
+</details>
+
+<details>
+<summary>A details block that is never closed</summary>
+
+The paragraph after an unclosed details tag.
+
 Final paragraph, so the last block is not a special case.

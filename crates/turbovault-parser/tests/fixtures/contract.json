@@ -1184,6 +1184,158 @@
     "type": "code"
   },
   {
+    "content": "A paragraph with a [Meeting (2024)](wikilink:Meeting (2024)) wikilink and a [parenthesized alias](wikilink:Note (draft)).",
+    "inline": [
+      {
+        "type": "text",
+        "value": "A paragraph with a "
+      },
+      {
+        "text": "Meeting (2024)",
+        "title": null,
+        "type": "link",
+        "url": "wikilink:Meeting (2024)"
+      },
+      {
+        "type": "text",
+        "value": " wikilink and a "
+      },
+      {
+        "text": "parenthesized alias",
+        "title": null,
+        "type": "link",
+        "url": "wikilink:Note (draft)"
+      },
+      {
+        "type": "text",
+        "value": "."
+      }
+    ],
+    "type": "paragraph"
+  },
+  {
+    "alignments": [
+      "none",
+      "none"
+    ],
+    "headers": [
+      "Cell kind",
+      "Cell"
+    ],
+    "rows": [
+      [
+        "alias",
+        "[Cell Alias](wikilink:cell-note)"
+      ],
+      [
+        "image",
+        "![img-in-cell](cell.png)"
+      ],
+      [
+        "code",
+        "`code in a cell`"
+      ]
+    ],
+    "type": "table"
+  },
+  {
+    "content": "<div align=\"center\">Text in an HTML block</div>",
+    "inline": [
+      {
+        "type": "text",
+        "value": "Text in an HTML block"
+      }
+    ],
+    "type": "paragraph"
+  },
+  {
+    "content": "A paragraph about <details> and </details> tags in inline code.",
+    "inline": [
+      {
+        "type": "text",
+        "value": "A paragraph about "
+      },
+      {
+        "type": "code",
+        "value": "<details>"
+      },
+      {
+        "type": "text",
+        "value": " and "
+      },
+      {
+        "type": "code",
+        "value": "</details>"
+      },
+      {
+        "type": "text",
+        "value": " tags in inline code."
+      }
+    ],
+    "type": "paragraph"
+  },
+  {
+    "content": "<details><summary>details-in-a-fence</summary>stays code</details>",
+    "end_line": 162,
+    "language": "html",
+    "start_line": 160,
+    "type": "code"
+  },
+  {
+    "blocks": [
+      {
+        "content": "Outer text.",
+        "inline": [
+          {
+            "type": "text",
+            "value": "Outer text."
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "blocks": [
+          {
+            "content": "Nested text.",
+            "inline": [
+              {
+                "type": "text",
+                "value": "Nested text."
+              }
+            ],
+            "type": "paragraph"
+          }
+        ],
+        "content": "Nested text.",
+        "summary": "A nested details block",
+        "type": "details"
+      }
+    ],
+    "content": "Outer text.\n\n<details>\n<summary>A nested details block</summary>\n\nNested text.\n\n</details>",
+    "summary": "An outer details block",
+    "type": "details"
+  },
+  {
+    "content": "<details>\n<summary>A details block that is never closed</summary>",
+    "inline": [
+      {
+        "type": "text",
+        "value": "A details block that is never closed"
+      }
+    ],
+    "type": "paragraph"
+  },
+  {
+    "content": "The paragraph after an unclosed details tag.",
+    "inline": [
+      {
+        "type": "text",
+        "value": "The paragraph after an unclosed details tag."
+      }
+    ],
+    "type": "paragraph"
+  },
+  {
     "content": "Final paragraph, so the last block is not a special case.",
     "inline": [
       {

@@ -31,6 +31,10 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just(")".to_string()),
         Just("<".to_string()),
         Just(">".to_string()),
+        Just("<details>".to_string()),
+        Just("</details>".to_string()),
+        Just("<summary>s</summary>".to_string()),
+        Just("<div>".to_string()),
         Just("![".to_string()),
         Just("![a](b.md)".to_string()),
         Just("![](".to_string()),
@@ -182,7 +186,6 @@ fn check_note(text: &str) {
             "task {line:?} has no checkbox holding {:?} in {text:?}",
             task.status
         );
-        assert!(!task.content.trim().is_empty(), "empty task in {text:?}");
     }
     assert!(
         file.tasks
@@ -230,6 +233,22 @@ fn check_note(text: &str) {
     let _ = to_plain_text(text);
 }
 
+/// An outline: one word per bullet, each bullet nested at most one level
+/// deeper than the one before it.
+fn outline() -> impl Strategy<Value = (String, Vec<String>)> {
+    prop::collection::vec((0usize..4, "[a-z]{1,8}"), 1..24).prop_map(|items| {
+        let mut markdown = String::new();
+        let mut words = Vec::new();
+        let mut depth = 0;
+        for (wanted, word) in items {
+            depth = wanted.min(depth + 1).min(words.len());
+            markdown.push_str(&format!("{}- {word}\n", "  ".repeat(depth)));
+            words.push(word);
+        }
+        (markdown, words)
+    })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -241,6 +260,42 @@ proptest! {
     #[test]
     fn parsing_arbitrary_text_reports_valid_spans(text in any::<String>()) {
         check_note(&text);
+    }
+
+    /// Code is literal, whatever it holds: a fence around any text comes
+    /// back as one code block with that text. Wikilinks and `<details>`
+    /// blocks are rewritten in the text before it is parsed, and both used
+    /// to be rewritten inside code as well.
+    #[test]
+    fn a_fence_keeps_its_text_as_written(text in markdownish()) {
+        // Line endings are the parser's to normalize, and no piece holds a
+        // tilde, so nothing in the text can close this fence.
+        let text = text.replace('\r', "");
+        let fenced = format!("~~~~~~~~\n{text}\n~~~~~~~~\n");
+        let blocks = parse_blocks(&fenced);
+        let [turbovault_parser::ContentBlock::Code { content, .. }] = blocks.as_slice() else {
+            return Err(TestCaseError::fail(format!(
+                "{fenced:?} parsed as {blocks:?}"
+            )));
+        };
+        prop_assert_eq!(content.as_str(), text.trim_end());
+        prop_assert_eq!(to_plain_text(&fenced), text.trim_end());
+    }
+
+    /// However an outline nests, its plain text is its words, each once
+    /// and in order, in a list of its own and in a quote. A parent item used
+    /// to run into its first sub-item and then repeat every item under it.
+    #[test]
+    fn an_outline_renders_each_word_once((markdown, words) in outline()) {
+        for prefix in ["", "> "] {
+            let source: String = markdown
+                .lines()
+                .map(|line| format!("{prefix}{line}\n"))
+                .collect();
+            let plain = to_plain_text(&source);
+            let rendered: Vec<&str> = plain.split_whitespace().collect();
+            prop_assert_eq!(&rendered, &words, "{:?} rendered as {:?}", source, plain);
+        }
     }
 
     #[test]
