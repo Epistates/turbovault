@@ -1,25 +1,19 @@
 //! Duplicate and near-duplicate note detection
 //!
-//! Uses a two-stage approach:
-//! 1. SimHash fingerprinting for fast O(1) approximate similarity checks
-//! 2. TF-IDF cosine similarity for precise verification of candidates
-//!
-//! Candidates are every pair of notes whose fingerprints are within the
-//! threshold's Hamming distance. They're found by comparing every pair, on
-//! purpose: a 64-bit XOR and popcount per pair is about a nanosecond, and
-//! split across cores that stays well under a second at 100,000 notes. The
-//! usual shortcuts (banding the fingerprint, MinHash LSH) only find most
-//! close pairs, and at the default threshold of 0.8 (13 differing bits) a
-//! banded index barely narrows the search anyway. The fingerprints and the
-//! TF-IDF vectors come from the similarity engine, which computes each note's
-//! once.
+//! Two notes are duplicates when the TF-IDF cosine similarity of their text
+//! is at or above a threshold. The similarity engine finds every such pair
+//! from its own vectors: each note is compared with the notes that share one
+//! of its rarest terms, which no pair at or above the threshold can fail to
+//! (see `SimilarityEngine::similar_pairs`), and each of those pairs is
+//! scored exactly. So the score a pair is reported with is the score that
+//! decided it, a pair that shares no word is never reported, and a note with
+//! no words at all (properties only, say) is in no pair.
 //!
 //! Also provides pairwise note comparison with diff summaries.
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
@@ -93,91 +87,33 @@ impl DuplicateTools {
     }
 
     /// [`Self::find_duplicates`] with an engine already built for this vault.
+    ///
+    /// Pairs come most alike first, then by path, and at most `limit` of
+    /// them. A pair is left out when both its notes are already in pairs
+    /// listed above it, so three copies of one note are two pairs, not
+    /// three.
     pub fn find_duplicates_with(
         &self,
         engine: &SimilarityEngine,
         threshold: f64,
         limit: usize,
     ) -> Vec<DuplicateGroup> {
-        let notes = engine.note_summaries();
-        let prints: Vec<u64> = notes.iter().map(|note| note.simhash).collect();
-
-        // Convert threshold to hamming distance bound
-        // SimHash with 64 bits: similarity ~= 1 - (hamming_distance / 64)
-        // For threshold 0.8 → max hamming distance = 64 * (1 - 0.8) = ~13
-        let max_hamming = ((1.0 - threshold) * 64.0).ceil() as u32;
-
-        // Find candidate pairs via SimHash hamming distance: every pair, in
-        // order (see the module docs).
-        let mut candidate_pairs: Vec<(usize, usize, u32)> = (0..prints.len())
-            .into_par_iter()
-            .flat_map_iter(|i| {
-                let print = prints[i];
-                let prints = &prints;
-                ((i + 1)..prints.len()).filter_map(move |j| {
-                    let hamming = (print ^ prints[j]).count_ones();
-                    (hamming <= max_hamming).then_some((i, j, hamming))
-                })
-            })
-            .collect();
-
-        // Sort by hamming distance (most similar first)
-        candidate_pairs.sort_by_key(|&(_, _, h)| h);
-
-        // Verify candidates and build groups
         let mut groups: Vec<DuplicateGroup> = Vec::new();
-        let mut grouped: Vec<bool> = vec![false; notes.len()];
-
-        for (i, j, hamming) in &candidate_pairs {
-            if grouped[*i] && grouped[*j] {
-                continue;
-            }
-
-            let path_i = notes[*i].path.to_string_lossy().to_string();
-            let path_j = notes[*j].path.to_string_lossy().to_string();
-
-            // Score this one pair. Ranking the whole vault from `path_i` to read
-            // off `path_j` made every candidate pair cost a pass over every
-            // note.
-            let precise_score = engine
-                .pair_similarity(&path_i, &path_j)
-                // Fallback: compute from hamming distance
-                .unwrap_or_else(|| 1.0 - (*hamming as f64 / 64.0));
-
-            if precise_score >= threshold {
-                grouped[*i] = true;
-                grouped[*j] = true;
-
-                let notes = vec![
-                    make_duplicate_note(&notes[*i]),
-                    make_duplicate_note(&notes[*j]),
-                ];
-
-                groups.push(DuplicateGroup {
-                    similarity: (precise_score * 10000.0).round() / 10000.0,
-                    notes,
-                });
-            }
-
+        let mut grouped: HashSet<PathBuf> = HashSet::new();
+        for (left, right, similarity) in engine.similar_pairs(threshold) {
             if groups.len() >= limit {
                 break;
             }
+            if grouped.contains(&left.path) && grouped.contains(&right.path) {
+                continue;
+            }
+            grouped.insert(left.path.clone());
+            grouped.insert(right.path.clone());
+            groups.push(DuplicateGroup {
+                similarity,
+                notes: vec![make_duplicate_note(&left), make_duplicate_note(&right)],
+            });
         }
-
-        // Sort by similarity descending
-        groups.sort_by(|a, b| {
-            let paths = |group: &DuplicateGroup| {
-                group
-                    .notes
-                    .iter()
-                    .map(|note| note.path.clone())
-                    .collect::<Vec<_>>()
-            };
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| paths(a).cmp(&paths(b)))
-        });
         groups
     }
 
@@ -239,111 +175,5 @@ fn make_duplicate_note(note: &NoteSummary) -> DuplicateNote {
         title: note.title.clone(),
         word_count: note.word_count,
         modified_at,
-    }
-}
-
-/// Compute a 64-bit SimHash fingerprint for text content
-pub(crate) fn compute_simhash(text: &str) -> u64 {
-    let shingles = generate_shingles(text, 3);
-    if shingles.is_empty() {
-        return 0;
-    }
-
-    let mut bit_sums = [0i64; 64];
-
-    for shingle in &shingles {
-        let hash = hash_shingle(shingle);
-        for (i, sum) in bit_sums.iter_mut().enumerate() {
-            if hash & (1u64 << i) != 0 {
-                *sum += 1;
-            } else {
-                *sum -= 1;
-            }
-        }
-    }
-
-    let mut fingerprint = 0u64;
-    for (i, &sum) in bit_sums.iter().enumerate() {
-        if sum > 0 {
-            fingerprint |= 1u64 << i;
-        }
-    }
-    fingerprint
-}
-
-/// Generate word n-grams (shingles) from text
-fn generate_shingles(text: &str, n: usize) -> Vec<String> {
-    let words: Vec<&str> = text.split_whitespace().filter(|w| w.len() >= 2).collect();
-
-    if words.len() < n {
-        return words.iter().map(|w| w.to_lowercase()).collect();
-    }
-
-    words
-        .windows(n)
-        .map(|window| {
-            window
-                .iter()
-                .map(|w| w.to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect()
-}
-
-/// Hash a shingle to a 64-bit value
-fn hash_shingle(shingle: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    shingle.hash(&mut hasher);
-    hasher.finish()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_simhash_identical() {
-        let h1 = compute_simhash("The quick brown fox jumps over the lazy dog");
-        let h2 = compute_simhash("The quick brown fox jumps over the lazy dog");
-        assert_eq!(h1, h2);
-    }
-
-    #[test]
-    fn test_simhash_similar() {
-        let h1 = compute_simhash("The quick brown fox jumps over the lazy dog and then rests");
-        let h2 = compute_simhash("The quick brown fox leaps over the lazy dog and then sleeps");
-        let hamming = (h1 ^ h2).count_ones();
-        // SimHash similarity improves with longer text; short texts may have higher distances
-        assert!(
-            hamming < 32,
-            "Similar text should have hamming distance below 32: {}",
-            hamming
-        );
-    }
-
-    #[test]
-    fn test_simhash_different() {
-        let h1 = compute_simhash("The quick brown fox jumps over the lazy dog");
-        let h2 = compute_simhash("Quantum computing enables exponential speedup in cryptography");
-        let hamming = (h1 ^ h2).count_ones();
-        assert!(
-            hamming > 10,
-            "Different text should have high hamming distance: {}",
-            hamming
-        );
-    }
-
-    #[test]
-    fn test_generate_shingles() {
-        let shingles = generate_shingles("one two three four", 3);
-        assert_eq!(shingles.len(), 2);
-        assert_eq!(shingles[0], "one two three");
-        assert_eq!(shingles[1], "two three four");
-    }
-
-    #[test]
-    fn test_simhash_empty() {
-        assert_eq!(compute_simhash(""), 0);
     }
 }

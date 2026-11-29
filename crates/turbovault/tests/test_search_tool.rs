@@ -382,3 +382,40 @@ async fn a_list_longer_than_can_be_paged_says_it_is_cut() {
     assert_eq!(near["meta"]["pagination"]["truncated"], true);
     assert!(near["meta"]["pagination"].get("next_offset").is_none());
 }
+
+const RUST: &str = "# Rust ownership\n\nOwnership and borrowing rules keep memory safe without a \
+                    garbage collector. The borrow checker enforces them at compile time.\n";
+
+fn similarity_vault() -> Vec<(String, String)> {
+    let mut notes = vec![
+        note("rust.md", RUST),
+        note("copies/rust-copy.md", RUST),
+        note(
+            "garden.md",
+            "# Garden\n\nTomatoes need full sun, regular watering and a stake.\n",
+        ),
+        note(
+            "ai.md",
+            "# AI strategy\n\nAI will change every product. Our AI roadmap covers ML and UX.\n",
+        ),
+    ];
+    for i in 0..6 {
+        notes.push(note(
+            &format!("people/person-{i}.md"),
+            &format!("---\ntype: person\nname: Person {i}\n---\n"),
+        ));
+    }
+    notes
+}
+
+#[tokio::test]
+async fn find_duplicates_lists_the_copies_and_not_the_notes_without_text() {
+    let (_temp, server) = vault(&similarity_vault()).await;
+
+    let duplicates = call(&server, "find_duplicates", json!({})).await;
+    assert_eq!(duplicates["count"], 1, "{duplicates}");
+    let pair = &duplicates["data"][0];
+    assert_eq!(pair["similarity"], 1.0);
+    assert_eq!(pair["notes"][0]["path"], "copies/rust-copy.md");
+    assert_eq!(pair["notes"][1]["path"], "rust.md");
+}

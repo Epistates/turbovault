@@ -8195,13 +8195,13 @@
       "readOnlyHint": true,
       "title": "Find Duplicates"
     },
-    "description": "Scan the whole vault for pairs of notes with nearly the same content, each with its similarity score, most similar first. Slow on a large vault; compare_notes checks one pair.",
+    "description": "Scan the whole vault for pairs of notes with nearly the same text: every pair whose TF-IDF cosine similarity is at least `threshold`, each with that score, most alike first. A note with no text of its own, such as one holding only properties, is in no pair. Slow on a large vault; compare_notes checks one pair.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "limit": {
-          "description": "Stop after finding this many pairs. Default 20, maximum 500. The scan ends early, so it can't be paged; raise the limit to see more.",
+          "description": "Most pairs to return, the most alike first. Default 20, maximum 500. The list isn't paged; raise the limit, or the threshold, to see what a shorter list left out.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -8336,7 +8336,7 @@
       "readOnlyHint": true,
       "title": "Compare Notes"
     },
-    "description": "Compare two notes: how alike their content is (a similarity score, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
+    "description": "Compare two notes: how alike their content is (a TF-IDF similarity score from 0.0, no word in common, to 1.0, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

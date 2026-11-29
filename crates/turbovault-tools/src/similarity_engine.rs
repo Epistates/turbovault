@@ -29,7 +29,6 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
 
-use crate::duplicate_tools::compute_simhash;
 use crate::plain_text::note_text;
 use crate::search_engine::is_stopword;
 
@@ -56,8 +55,6 @@ pub(crate) struct NoteSummary {
     pub(crate) path: PathBuf,
     /// The first heading, or the file name without its extension.
     pub(crate) title: String,
-    /// SimHash of the note's plain text, for duplicate detection.
-    pub(crate) simhash: u64,
     /// Whitespace-separated words in the note's plain text.
     pub(crate) word_count: usize,
     /// Seconds since the epoch, from the filesystem.
@@ -142,7 +139,6 @@ fn tokenize_note(rel_path: PathBuf, file: &VaultFile) -> Tokenized {
         summary: NoteSummary {
             path: rel_path,
             title,
-            simhash: compute_simhash(&plain),
             word_count: plain.split_whitespace().count(),
             modified_at: file.metadata.modified_at,
         },
@@ -311,12 +307,17 @@ impl Corpus {
             .collect()
     }
 
-    /// The dot product of `vector` with document `index`, and the shared
-    /// term ids. Both are sorted by term id, so this is one merge.
-    fn dot(&self, vector: &[(u32, f64)], index: usize) -> (f64, Vec<(u32, f64)>) {
+    /// The dot product of `vector` with document `index`, calling `shared`
+    /// with each term they share and its weight in the document. Both are
+    /// sorted by term id, so this is one merge.
+    fn dot_with(
+        &self,
+        vector: &[(u32, f64)],
+        index: usize,
+        mut shared: impl FnMut(u32, f64),
+    ) -> f64 {
         let document = &self.documents[index];
         let mut dot = 0.0;
-        let mut shared = Vec::new();
         let (mut i, mut j) = (0, 0);
         while i < vector.len() && j < document.terms.len() {
             let (qid, qw) = vector[i];
@@ -328,14 +329,105 @@ impl Corpus {
                     let dw = weight(&self.idf_by_df, &self.df, document, did, count);
                     if dw > 0.0 {
                         dot += qw * dw;
-                        shared.push((did, dw));
+                        shared(did, dw);
                     }
                     i += 1;
                     j += 1;
                 }
             }
         }
+        dot
+    }
+
+    /// The dot product of `vector` with document `index`, and the shared
+    /// term ids.
+    fn dot(&self, vector: &[(u32, f64)], index: usize) -> (f64, Vec<(u32, f64)>) {
+        let mut shared = Vec::new();
+        let dot = self.dot_with(vector, index, |id, weight| shared.push((id, weight)));
         (dot, shared)
+    }
+
+    /// The terms of document `index` that any note at least `threshold` like
+    /// it must share one of: its rarest terms, taken until what is left of
+    /// its vector is too short to reach the threshold alone.
+    ///
+    /// A cosine is a dot product of unit vectors, and the part of it that
+    /// comes from the terms left out is at most the length of what is left
+    /// of this note's. Every note orders its terms the same way (by how many
+    /// notes have them, then by id), so the first term two notes share, in
+    /// that order, is in both their prefixes or in neither.
+    fn prefix(&self, index: usize, threshold: f64) -> Vec<u32> {
+        let norm = self.norms[index];
+        if norm < f64::EPSILON {
+            return Vec::new();
+        }
+        let document = &self.documents[index];
+        let mut squares: Vec<(u32, u32, f64)> = document
+            .terms
+            .iter()
+            .filter_map(|&(id, count)| {
+                let w = weight(&self.idf_by_df, &self.df, document, id, count);
+                (w > 0.0).then(|| (self.df[id as usize], id, (w / norm).powi(2)))
+            })
+            .collect();
+        squares.sort_unstable_by_key(|&(df, id, _)| (df, id));
+        // The squared length of the part of the unit vector not yet taken.
+        let mut left = 1.0f64;
+        let mut prefix = Vec::new();
+        for (_, id, square) in squares {
+            // Short of the threshold by more than rounding could account for.
+            if left.max(0.0).sqrt() < threshold - 1e-9 {
+                break;
+            }
+            prefix.push(id);
+            left -= square;
+        }
+        prefix
+    }
+
+    /// Every pair of notes whose cosine similarity is at least `threshold`
+    /// and that share a term, as `(index, index, score)` with the lower
+    /// index first.
+    ///
+    /// Candidates come from the TF-IDF vectors themselves: two notes are
+    /// compared when they share a term in their prefixes (see
+    /// [`Self::prefix`]), which no pair at or above the threshold can fail
+    /// to. Each candidate is then scored exactly.
+    fn similar_pairs(&self, threshold: f64) -> Vec<(usize, usize, f64)> {
+        let count = self.documents.len();
+        let prefixes: Vec<Vec<u32>> = (0..count)
+            .into_par_iter()
+            .map(|index| self.prefix(index, threshold))
+            .collect();
+        let mut holders: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (index, prefix) in prefixes.iter().enumerate() {
+            for &id in prefix {
+                holders.entry(id).or_default().push(index as u32);
+            }
+        }
+        (0..count)
+            .into_par_iter()
+            .flat_map_iter(|index| {
+                let mut candidates: Vec<u32> = prefixes[index]
+                    .iter()
+                    .flat_map(|id| holders[id].iter().copied())
+                    .filter(|&other| other as usize > index)
+                    .collect();
+                candidates.sort_unstable();
+                candidates.dedup();
+                let vector = if candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    self.document_vector(index)
+                };
+                candidates.into_iter().filter_map(move |other| {
+                    let other = other as usize;
+                    let dot = self.dot_with(&vector, other, |_, _| {});
+                    let score = dot / (self.norms[index] * self.norms[other]);
+                    (dot > 0.0 && score >= threshold).then_some((index, other, score))
+                })
+            })
+            .collect()
     }
 
     /// Names of the shared terms, most heavily weighted in the document
@@ -545,17 +637,30 @@ impl SimilarityEngine {
         corpus.rank(&corpus.document_vector(index), norm, Some(index), limit)
     }
 
-    /// Every note the engine holds, in path order, with what duplicate
-    /// detection needs of it.
-    pub(crate) fn note_summaries(&self) -> Vec<NoteSummary> {
+    /// Every pair of notes at least `threshold` alike that share a term,
+    /// with the score to four decimal places: most alike first, then by
+    /// path, the two notes of a pair in path order. A note with no words
+    /// (properties only, say) is in no pair.
+    pub(crate) fn similar_pairs(&self, threshold: f64) -> Vec<(NoteSummary, NoteSummary, f64)> {
         let corpus = self.read();
-        let mut summaries: Vec<NoteSummary> = corpus
-            .documents
-            .iter()
-            .map(|document| document.summary.clone())
+        let mut pairs: Vec<(&NoteSummary, &NoteSummary, f64)> = corpus
+            .similar_pairs(threshold)
+            .into_iter()
+            .map(|(a, b, score)| {
+                let (a, b) = (&corpus.documents[a].summary, &corpus.documents[b].summary);
+                let (a, b) = if a.path <= b.path { (a, b) } else { (b, a) };
+                (a, b, (score * 10000.0).round() / 10000.0)
+            })
             .collect();
-        summaries.sort_by(|a, b| a.path.cmp(&b.path));
-        summaries
+        pairs.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.0.path.cmp(&b.0.path))
+                .then_with(|| a.1.path.cmp(&b.1.path))
+        });
+        pairs
+            .into_iter()
+            .map(|(a, b, score)| (a.clone(), b.clone(), score))
+            .collect()
     }
 
     /// Get the document count (for diagnostics): notes with at least one term.
