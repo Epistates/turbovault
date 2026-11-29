@@ -1563,6 +1563,15 @@ fn parse_blocks_anchored(
     start_line: usize,
     outer_item_line: Option<usize>,
 ) -> Vec<ContentBlock> {
+    // A byte order mark is not text, and a lone `\r` is a line ending:
+    // left alone, the first hides a heading on the first line and the
+    // second runs every line of the document into one. Neither changes
+    // which line anything is on.
+    let markdown = markdown
+        .strip_prefix(crate::frontmatter::BYTE_ORDER_MARK)
+        .unwrap_or(markdown);
+    let markdown = &*crate::frontmatter::lone_cr_to_lf(markdown);
+
     // Pre-process wikilinks
     let preprocessed = preprocess_wikilinks(markdown);
 

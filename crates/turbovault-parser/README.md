@@ -12,8 +12,9 @@ One pulldown-cmark pass finds code, links and structure; Obsidian syntax is then
 
 - **Wikilinks and embeds**: `[[Note]]`, `[[Note|alias]]`, `[[Note#Heading]]`, `[[Note#^block]]`, `![[image.png]]`, and the table-escaped `[[Note\|alias]]`.
 - **Markdown links**: inline (`[x](My%20Note.md)`, `[x](<My Note.md>)`), reference-style (`[x][ref]`, `[ref][]`, `[ref]` with `[ref]: target`), with destinations percent-decoded.
-- **Frontmatter** as YAML, bounded in size and depth; wikilinks and Markdown links in property values count as links.
-- **Tags** (`#tag`, `#parent/child`), **tasks** (`[ ]`, `[x]`, `[/]`, `[-]`, Tasks-plugin emoji, Dataview fields), **callouts**, **headings** with anchors, **citations**.
+- **Frontmatter** as YAML between `---` lines, or TOML between `+++` lines, at the start of the document only, bounded in size and depth; wikilinks and Markdown links in property values count as links. `frontmatter_block` reports where the block is.
+- **Tags** (`#tag`, `#parent/child`), **tasks** (`[ ]`, `[x]`, `[/]`, `[-]`, Tasks-plugin emoji, Dataview fields), **callouts**, **headings** with anchors (a trailing Pandoc attribute block such as `{#id .class}` sets the anchor; any other `{...}` is text), **citations**.
+- **Any text file**: a UTF-8 byte order mark is skipped, and `\n`, `\r\n` and a lone `\r` all end a line. Offsets always index the text as given.
 - **Blocks**: `parse_blocks` turns a note into a tree of paragraphs, headings, lists, quotes, tables, code and callouts, for renderers and outline tools.
 - **JSON Canvas 1.0**: `parse_canvas` reads `.canvas` files into nodes and edges; canvases validate and serialize back in Obsidian's own layout.
 

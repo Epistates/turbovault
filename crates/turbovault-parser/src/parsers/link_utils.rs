@@ -8,7 +8,9 @@ use turbovault_core::LinkType;
 /// Classify a URL into the appropriate `LinkType`.
 ///
 /// This function handles all URL patterns:
-/// - External links: `http://`, `https://`, `mailto:`
+/// - External links: anything with a URI scheme (`https://`, `mailto:`,
+///   `obsidian://`, in any case) or a leading `//`
+///   (see [`turbovault_core::is_external_target`])
 /// - Same-document anchors: `#section`
 /// - Cross-file heading references: `file.md#section`
 /// - Block references: `file.md#^blockid` or `#^blockid`
@@ -21,6 +23,8 @@ use turbovault_core::LinkType;
 /// use turbovault_core::LinkType;
 ///
 /// assert_eq!(classify_url("https://example.com"), LinkType::ExternalLink);
+/// assert_eq!(classify_url("FTP://host/file"), LinkType::ExternalLink);
+/// assert_eq!(classify_url("C:/notes/a.md"), LinkType::MarkdownLink);
 /// assert_eq!(classify_url("#section"), LinkType::Anchor);
 /// assert_eq!(classify_url("file.md#section"), LinkType::HeadingRef);
 /// assert_eq!(classify_url("#^blockid"), LinkType::BlockRef);
@@ -29,7 +33,7 @@ use turbovault_core::LinkType;
 /// ```
 pub fn classify_url(url: &str) -> LinkType {
     // External links first (most specific match)
-    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+    if turbovault_core::is_external_target(url) {
         return LinkType::ExternalLink;
     }
 
@@ -209,6 +213,38 @@ pub fn link_destination_end(text: &str, start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A destination with a URI scheme, in any case, or a leading `//` is
+    /// outside the vault. They used to be read as notes that don't exist,
+    /// which made each one a broken link.
+    #[test]
+    fn any_scheme_is_external_and_a_drive_letter_is_not() {
+        for url in [
+            "HTTP://example.com",
+            "Https://Example.com/a",
+            "ftp://host/file",
+            "//host/file",
+            "tel:123",
+            "obsidian://open?vault=x",
+            "file:///tmp/a.md",
+            "data:text/plain,hi",
+        ] {
+            assert_eq!(classify_url(url), LinkType::ExternalLink, "{url}");
+        }
+        for path in [
+            "C:\\notes\\a.md",
+            "C:/notes/a.md",
+            "c:a.md",
+            "sub/a:b.md",
+            "./a:b.md",
+        ] {
+            assert_eq!(classify_url(path), LinkType::MarkdownLink, "{path}");
+        }
+        assert_eq!(classify_url("note.md#a:b"), LinkType::HeadingRef);
+        assert_eq!(classify_url("#a:b"), LinkType::Anchor);
+        // Kept as written, not percent-decoded: the browser reads it.
+        assert_eq!(markdown_link_target("FTP://host/a%20b"), "FTP://host/a%20b");
+    }
 
     #[test]
     fn test_classify_url_external() {

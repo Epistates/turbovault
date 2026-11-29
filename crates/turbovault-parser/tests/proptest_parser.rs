@@ -6,7 +6,9 @@
 
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
-use turbovault_parser::{Parser, parse_blocks, parse_reference_definitions, to_plain_text};
+use turbovault_parser::{
+    Parser, frontmatter_block, parse_blocks, parse_reference_definitions, to_plain_text,
+};
 
 /// Text made of the pieces Markdown and Obsidian syntax are built from, so
 /// generated notes hit link, embed, code, quote, list, table and frontmatter
@@ -32,6 +34,19 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just("`".to_string()),
         Just("```\n".to_string()),
         Just("---\n".to_string()),
+        Just("+++\n".to_string()),
+        Just("...\n".to_string()),
+        Just("\u{feff}".to_string()),
+        Just("\r".to_string()),
+        Just("\r\n".to_string()),
+        Just("## ".to_string()),
+        Just("\n===\n".to_string()),
+        Just(" {#id .class}".to_string()),
+        Just(" {word}".to_string()),
+        Just("{".to_string()),
+        Just("}".to_string()),
+        Just("\\".to_string()),
+        Just("k = \"v\"\n".to_string()),
         Just("\n".to_string()),
         Just("\n\n".to_string()),
         Just("> ".to_string()),
@@ -83,6 +98,35 @@ fn check_note(text: &str) {
             "definition destination {:?} is not a span of {text:?}",
             definition.destination
         );
+    }
+    // The front matter block is a span of the note, its text lies between
+    // its fences, and nothing the parser found in the body starts inside it.
+    if let Some(block) = frontmatter_block(text) {
+        assert!(text.get(block.range.clone()).is_some(), "block {block:?}");
+        assert!(text.get(block.content.clone()).is_some(), "block {block:?}");
+        assert!(text.get(block.body_start..).is_some(), "block {block:?}");
+        assert!(
+            block.range.start <= block.content.start
+                && block.content.end <= block.range.end
+                && block.range.end <= block.body_start,
+            "block {block:?} in {text:?}"
+        );
+        for heading in &file.headings {
+            assert!(
+                heading.position.offset >= block.range.end,
+                "heading at {} inside the front matter {:?} of {text:?}",
+                heading.position.offset,
+                block.range
+            );
+        }
+        for tag in &file.tags {
+            assert!(
+                tag.position.offset >= block.range.end,
+                "tag at {} inside the front matter {:?} of {text:?}",
+                tag.position.offset,
+                block.range
+            );
+        }
     }
     let _ = parse_blocks(text);
     let _ = to_plain_text(text);

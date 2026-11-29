@@ -1,12 +1,20 @@
-//! Bounded YAML frontmatter parsing.
+//! Front matter: where the block is, and bounded parsing of what is in it.
+//!
+//! [`frontmatter_block`] is the one definition of the block. The parse engine
+//! reads a document's body from where it ends, and anything that rewrites a
+//! note's front matter should find it the same way, so the two can't disagree
+//! about which bytes are metadata.
 //!
 //! Frontmatter is parsed on every write and every freshness pass, so its cost
 //! is paid by the server whenever any note changes, and the YAML parser's cost
 //! on nested flow collections (`[[[[...`) grows with the square of the depth:
 //! 16k unclosed brackets take a quarter of a second to reject and 64k take
 //! several. Nothing a person writes in frontmatter comes close to either
-//! limit below, so a block past them is refused before the YAML parser sees
-//! it. Alias expansion ("billion laughs") is already capped by the parser.
+//! limit below, so a block past them is refused before a parser sees it.
+//! Alias expansion ("billion laughs") is already capped by the YAML parser.
+
+use std::borrow::Cow;
+use std::ops::Range;
 
 use serde::de::DeserializeOwned;
 
@@ -35,6 +43,209 @@ pub fn parse_frontmatter_yaml<T: DeserializeOwned>(yaml: &str) -> Result<T, Stri
         ));
     }
     yaml_serde::from_str(yaml).map_err(|e| e.to_string())
+}
+
+/// Parse a TOML front matter block (the text between the `+++` fences) into
+/// the same JSON values YAML frontmatter is read as, under the limits
+/// [`parse_frontmatter_yaml`] applies. A date or time becomes the string it
+/// was written as.
+pub fn parse_frontmatter_toml(
+    toml: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if toml.len() > MAX_FRONTMATTER_BYTES {
+        return Err(format!(
+            "frontmatter is {} bytes, over the {MAX_FRONTMATTER_BYTES}-byte limit",
+            toml.len()
+        ));
+    }
+    let depth = flow_depth(toml);
+    if depth > MAX_FRONTMATTER_DEPTH {
+        return Err(format!(
+            "frontmatter nests {depth} levels deep, over the limit of {MAX_FRONTMATTER_DEPTH}"
+        ));
+    }
+    let table: toml::Table = toml::from_str(toml).map_err(|e| e.to_string())?;
+    Ok(table
+        .into_iter()
+        .map(|(key, value)| (key, toml_to_json(value)))
+        .collect())
+}
+
+fn toml_to_json(value: toml::Value) -> serde_json::Value {
+    use serde_json::Value as Json;
+    match value {
+        toml::Value::String(text) => Json::String(text),
+        toml::Value::Integer(number) => Json::from(number),
+        // JSON has no NaN or infinity; TOML does.
+        toml::Value::Float(number) => {
+            serde_json::Number::from_f64(number).map_or(Json::Null, Json::Number)
+        }
+        toml::Value::Boolean(flag) => Json::Bool(flag),
+        toml::Value::Datetime(datetime) => Json::String(datetime.to_string()),
+        toml::Value::Array(items) => Json::Array(items.into_iter().map(toml_to_json).collect()),
+        toml::Value::Table(table) => Json::Object(
+            table
+                .into_iter()
+                .map(|(key, value)| (key, toml_to_json(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// The serialization a front matter block is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FrontmatterFormat {
+    /// YAML between `---` fences, closed by `---` or `...`. The only form
+    /// Obsidian reads as properties.
+    Yaml,
+    /// TOML between `+++` fences, as Hugo and Zola write it.
+    Toml,
+}
+
+/// The front matter block that opens a document. See [`frontmatter_block`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrontmatterBlock {
+    /// What the block is written in.
+    pub format: FrontmatterFormat,
+    /// Byte range of the whole block: the opening fence through the closing
+    /// fence, without the line ending after it.
+    pub range: Range<usize>,
+    /// Byte range of the text between the fences.
+    pub content: Range<usize>,
+    /// Byte offset where the document's body starts: past the closing fence
+    /// and its line ending.
+    pub body_start: usize,
+}
+
+/// A UTF-8 byte order mark. Some Windows editors write one at the start of
+/// a file; it is not part of the text.
+pub(crate) const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// Find the front matter block at the start of `content`.
+///
+/// A block opens on the document's first line, with `---` (YAML) or `+++`
+/// (TOML) and nothing after it but spaces, and runs to the next line that is
+/// the same fence, or `...` for YAML. It must be closed. Its first line can't
+/// be blank unless every line in it is (an empty block), which is what tells
+/// front matter from a note that begins with a horizontal rule. A byte order
+/// mark before the opening fence is skipped. A fence anywhere later in the
+/// document is Markdown, not front matter.
+///
+/// Line endings may be `\n`, `\r\n` or a lone `\r`, and every offset
+/// indexes `content` as given.
+///
+/// # Example
+/// ```
+/// use turbovault_parser::{FrontmatterFormat, frontmatter_block};
+///
+/// let note = "---\ntitle: Plan\n---\n# Plan\n";
+/// let block = frontmatter_block(note).unwrap();
+/// assert_eq!(block.format, FrontmatterFormat::Yaml);
+/// assert_eq!(&note[block.content.clone()], "title: Plan\n");
+/// assert_eq!(&note[block.body_start..], "# Plan\n");
+///
+/// assert!(frontmatter_block("# Plan\n\n---\nnot: metadata\n---\n").is_none());
+/// ```
+pub fn frontmatter_block(content: &str) -> Option<FrontmatterBlock> {
+    let bytes = content.as_bytes();
+    let start = if content.starts_with(BYTE_ORDER_MARK) {
+        BYTE_ORDER_MARK.len_utf8()
+    } else {
+        0
+    };
+
+    let (format, fence) = match bytes.get(start)? {
+        b'-' => (FrontmatterFormat::Yaml, b'-'),
+        b'+' => (FrontmatterFormat::Toml, b'+'),
+        _ => return None,
+    };
+    let opening = fence_line(bytes, start, fence)?;
+    let content_start = opening.next_line?;
+
+    let mut line = content_start;
+    let mut blank_so_far = true;
+    loop {
+        let closing = fence_line(bytes, line, fence).or_else(|| {
+            (format == FrontmatterFormat::Yaml)
+                .then(|| fence_line(bytes, line, b'.'))
+                .flatten()
+        });
+        if let Some(closing) = closing {
+            return Some(FrontmatterBlock {
+                format,
+                range: start..closing.end,
+                content: content_start..line,
+                body_start: closing.next_line.unwrap_or(bytes.len()),
+            });
+        }
+        let (end, next_line) = line_end(bytes, line);
+        let blank = bytes[line..end].iter().all(u8::is_ascii_whitespace);
+        // Text after a blank first line is a note that opens with a rule.
+        if !blank && blank_so_far && line != content_start {
+            return None;
+        }
+        blank_so_far &= blank;
+        line = next_line?;
+    }
+}
+
+/// A line that is exactly three `fence` bytes and then only spaces or tabs.
+struct FenceLine {
+    /// Where the line's text ends, before its line ending.
+    end: usize,
+    /// Where the next line starts, or `None` when the document ends here.
+    next_line: Option<usize>,
+}
+
+fn fence_line(bytes: &[u8], start: usize, fence: u8) -> Option<FenceLine> {
+    let (end, next_line) = line_end(bytes, start);
+    let line = &bytes[start..end];
+    let fenced = line.len() >= 3
+        && line[..3].iter().all(|&byte| byte == fence)
+        && line[3..].iter().all(|byte| matches!(byte, b' ' | b'\t'));
+    fenced.then_some(FenceLine { end, next_line })
+}
+
+/// Where the line starting at `start` ends, and where the next one starts
+/// if there is one. A line ends at `\n`, `\r\n`, a lone `\r` or the end of
+/// the text.
+fn line_end(bytes: &[u8], start: usize) -> (usize, Option<usize>) {
+    match bytes[start..]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+    {
+        Some(length) => {
+            let end = start + length;
+            let ending = if bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            (end, Some(end + ending))
+        }
+        None => (bytes.len(), None),
+    }
+}
+
+/// `content` with each `\r` that is not part of a `\r\n` made a `\n`.
+///
+/// CommonMark counts a lone carriage return as a line ending (a file saved
+/// with classic Mac line endings has nothing else), but pulldown-cmark reads
+/// it as text, so every line of such a file ran into one. One byte replaces
+/// another, so offsets into the result index the original too.
+pub(crate) fn lone_cr_to_lf(content: &str) -> Cow<'_, str> {
+    let bytes = content.as_bytes();
+    let lone = |at: usize| bytes[at] == b'\r' && bytes.get(at + 1) != Some(&b'\n');
+    if !bytes.contains(&b'\r') || !(0..bytes.len()).any(lone) {
+        return Cow::Borrowed(content);
+    }
+    let normalized: Vec<u8> = (0..bytes.len())
+        .map(|at| if lone(at) { b'\n' } else { bytes[at] })
+        .collect();
+    // One ASCII byte replaced by another keeps the text UTF-8.
+    Cow::Owned(String::from_utf8(normalized).unwrap_or_else(|_| content.to_string()))
 }
 
 /// The deepest `[` / `{` nesting in `yaml`, counting brackets everywhere,
@@ -95,6 +306,125 @@ mod tests {
         let yaml = format!("k: \"{}\"", "x".repeat(MAX_FRONTMATTER_BYTES));
         let err = parse_frontmatter_yaml::<Value>(&yaml).unwrap_err();
         assert!(err.contains("bytes"), "{err}");
+    }
+
+    /// The block as `(format, whole block, text between the fences, body)`.
+    fn block(note: &str) -> Option<(FrontmatterFormat, &str, &str, &str)> {
+        frontmatter_block(note).map(|block| {
+            (
+                block.format,
+                &note[block.range],
+                &note[block.content],
+                &note[block.body_start..],
+            )
+        })
+    }
+
+    #[test]
+    fn a_block_is_found_with_its_text_and_the_body_after_it() {
+        use FrontmatterFormat::{Toml, Yaml};
+        assert_eq!(
+            block("---\na: 1\n---\nbody"),
+            Some((Yaml, "---\na: 1\n---", "a: 1\n", "body"))
+        );
+        assert_eq!(
+            block("+++\na = 1\n+++\nbody"),
+            Some((Toml, "+++\na = 1\n+++", "a = 1\n", "body"))
+        );
+        // YAML's document end closes a YAML block, as Pandoc writes it.
+        assert_eq!(
+            block("---\na: 1\n...\nbody"),
+            Some((Yaml, "---\na: 1\n...", "a: 1\n", "body"))
+        );
+        // The block can be the whole document, and fences can trail spaces.
+        assert_eq!(
+            block("--- \na: 1\n---  "),
+            Some((Yaml, "--- \na: 1\n---  ", "a: 1\n", ""))
+        );
+    }
+
+    #[test]
+    fn an_empty_block_is_a_block() {
+        use FrontmatterFormat::Yaml;
+        assert_eq!(
+            block("---\n---\nbody"),
+            Some((Yaml, "---\n---", "", "body"))
+        );
+        assert_eq!(
+            block("---\n\n  \n---\nbody"),
+            Some((Yaml, "---\n\n  \n---", "\n  \n", "body"))
+        );
+    }
+
+    #[test]
+    fn every_line_ending_ends_a_line() {
+        use FrontmatterFormat::Yaml;
+        assert_eq!(
+            block("---\r\na: 1\r\n---\r\nbody"),
+            Some((Yaml, "---\r\na: 1\r\n---", "a: 1\r\n", "body"))
+        );
+        assert_eq!(
+            block("---\ra: 1\r---\rbody"),
+            Some((Yaml, "---\ra: 1\r---", "a: 1\r", "body"))
+        );
+    }
+
+    #[test]
+    fn a_byte_order_mark_comes_before_the_block() {
+        let note = "\u{feff}---\na: 1\n---\nbody";
+        let found = frontmatter_block(note).unwrap();
+        assert_eq!(found.range, 3..15);
+        assert_eq!(&note[found.body_start..], "body");
+    }
+
+    #[test]
+    fn what_is_not_a_block() {
+        // A rule, then text: the note opens with a horizontal rule.
+        assert_eq!(block("---\n\ntext\n\n---\n"), None);
+        // Never closed.
+        assert_eq!(block("---\na: 1\n"), None);
+        assert_eq!(block("---"), None);
+        // Four dashes are a rule, and a TOML block isn't closed by dashes.
+        assert_eq!(block("----\na: 1\n----\n"), None);
+        assert_eq!(block("+++\na = 1\n---\n"), None);
+        assert_eq!(block("+++\na = 1\n...\n"), None);
+        // An indented or trailing-text fence is not a fence.
+        assert_eq!(block(" ---\na: 1\n---\n"), None);
+        assert_eq!(block("--- x\na: 1\n---\n"), None);
+        // Only the start of the document can hold front matter.
+        assert_eq!(block("# Title\n\n---\na: 1\n---\n"), None);
+        assert_eq!(block("\n---\na: 1\n---\n"), None);
+        assert_eq!(block(""), None);
+    }
+
+    #[test]
+    fn toml_reads_as_the_values_yaml_would() {
+        let fm = parse_frontmatter_toml(
+            "title = \"Post\"\ndraft = false\nweight = 3\ndate = 2026-01-02T03:04:05Z\n\
+             tags = [\"a\", \"b\"]\n[extra]\nratio = 0.5\n",
+        )
+        .unwrap();
+        assert_eq!(fm["title"], "Post");
+        assert_eq!(fm["draft"], false);
+        assert_eq!(fm["weight"], 3);
+        assert_eq!(fm["date"], "2026-01-02T03:04:05Z");
+        assert_eq!(fm["tags"], serde_json::json!(["a", "b"]));
+        assert_eq!(fm["extra"]["ratio"], 0.5);
+    }
+
+    #[test]
+    fn toml_is_bounded_like_yaml() {
+        let bomb = format!("k = {}", "[".repeat(64_000));
+        assert!(parse_frontmatter_toml(&bomb).unwrap_err().contains("nests"));
+        let long = format!("k = \"{}\"", "x".repeat(MAX_FRONTMATTER_BYTES));
+        assert!(parse_frontmatter_toml(&long).unwrap_err().contains("bytes"));
+        assert!(parse_frontmatter_toml("not toml").is_err());
+    }
+
+    #[test]
+    fn a_lone_carriage_return_becomes_a_line_feed_in_place() {
+        assert!(matches!(lone_cr_to_lf("a\r\nb\n"), Cow::Borrowed(_)));
+        assert_eq!(lone_cr_to_lf("a\rb\r\nc\r"), "a\nb\r\nc\n");
     }
 
     #[test]

@@ -823,3 +823,47 @@ async fn test_append_and_prepend_to_a_missing_note_are_not_found() {
         assert!(!temp_dir.path().join("ghost.md").exists());
     }
 }
+
+/// Prepending goes after the front matter the reader sees: behind a byte
+/// order mark, and after a TOML block as well as a YAML one.
+#[tokio::test]
+async fn test_write_mode_prepend_goes_after_any_front_matter() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    let tools = FileTools::new(manager);
+
+    for (name, existing, expected) in [
+        (
+            "bom-fm.md",
+            "\u{feff}---\ntitle: T\n---\n# Body\n",
+            "\u{feff}---\ntitle: T\n---\nNEW\n# Body\n",
+        ),
+        (
+            "toml.md",
+            "+++\ntitle = \"T\"\n+++\n# Body\n",
+            "+++\ntitle = \"T\"\n+++\nNEW\n# Body\n",
+        ),
+        // Without a block the mark would end up mid-file, so it goes.
+        ("bom.md", "\u{feff}# Body\n", "NEW\n# Body\n"),
+        // Rules further down are not front matter.
+        (
+            "rules.md",
+            "# Body\n\n---\nkey: value\n---\n",
+            "NEW\n# Body\n\n---\nkey: value\n---\n",
+        ),
+    ] {
+        tokio::fs::write(temp_dir.path().join(name), existing)
+            .await
+            .unwrap();
+        tools
+            .write_file_with_mode(
+                name,
+                "NEW",
+                turbovault_tools::WriteMode::Prepend,
+                Precondition::for_replace(None, true),
+                "write",
+            )
+            .await
+            .unwrap();
+        assert_eq!(tools.read_file(name).await.unwrap(), expected, "{name}");
+    }
+}

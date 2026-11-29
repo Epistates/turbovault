@@ -1019,3 +1019,91 @@ async fn test_frontmatter_and_tag_edits_of_a_missing_note_are_not_found_under_an
         );
     }
 }
+
+// ==================== Front matter the reader and the writers agree on ====================
+
+/// A byte order mark comes before the frontmatter. The reader sees the
+/// block behind it, so a write has to edit that block rather than add a
+/// second one above the mark.
+#[tokio::test]
+async fn test_update_frontmatter_edits_the_block_behind_a_byte_order_mark() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    tokio::fs::write(
+        temp_dir.path().join("bom.md"),
+        "\u{feff}---\ntitle: Old\n---\n# Body\n",
+    )
+    .await
+    .unwrap();
+    let tools = MetadataTools::new(manager.clone());
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("status".to_string(), serde_json::json!("done"));
+    tools
+        .update_frontmatter("bom.md", patch, true, Precondition::Blind, "test")
+        .await
+        .unwrap();
+
+    let written = tokio::fs::read_to_string(temp_dir.path().join("bom.md"))
+        .await
+        .unwrap();
+    assert_eq!(written.matches("---\n").count(), 2, "{written:?}");
+    assert!(!written[1..].contains('\u{feff}'), "{written:?}");
+    let frontmatter = manager
+        .parse_file(std::path::Path::new("bom.md"))
+        .await
+        .unwrap()
+        .frontmatter
+        .unwrap();
+    assert_eq!(frontmatter.data["title"], "Old");
+    assert_eq!(frontmatter.data["status"], "done");
+}
+
+/// TOML front matter is read, not rewritten: adding YAML above it would
+/// turn the TOML block into body text.
+#[tokio::test]
+async fn test_frontmatter_writes_refuse_toml_front_matter() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let original = "+++\ntitle = \"Post\"\ntags = [\"hugo\"]\n+++\n# Body\n";
+    tokio::fs::write(temp_dir.path().join("post.md"), original)
+        .await
+        .unwrap();
+    let tools = MetadataTools::new(manager.clone());
+
+    let parsed = manager
+        .parse_file(std::path::Path::new("post.md"))
+        .await
+        .unwrap();
+    assert_eq!(parsed.frontmatter.unwrap().data["title"], "Post");
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("status".to_string(), serde_json::json!("done"));
+    let err = tools
+        .update_frontmatter("post.md", patch, true, Precondition::Blind, "test")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, turbovault_core::Error::ValidationError { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("TOML"), "{err}");
+
+    let tags = ["t".to_string()];
+    for operation in ["add", "remove"] {
+        let err = tools
+            .manage_tags(
+                "post.md",
+                operation,
+                Some(&tags),
+                Precondition::Blind,
+                "test",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("TOML"), "{operation}: {err}");
+    }
+
+    let after = tokio::fs::read_to_string(temp_dir.path().join("post.md"))
+        .await
+        .unwrap();
+    assert_eq!(after, original);
+}

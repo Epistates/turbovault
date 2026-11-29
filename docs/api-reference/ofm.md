@@ -45,7 +45,7 @@ TurboVault classifies links into specific types for graph analysis:
 | `[text](./file.md)` | `MarkdownLink` | Standard markdown link to file |
 | `[text](file.md#section)` | `HeadingRef` | Markdown link with heading |
 | `[text](#section)` | `Anchor` | Same-document anchor (markdown) |
-| `[text](https://...)` | `ExternalLink` | External URL |
+| `[text](https://...)` | `ExternalLink` | External URL: any URI scheme (`mailto:`, `obsidian://`, `FTP://`) or a leading `//` |
 
 ### Callouts
 
@@ -79,6 +79,10 @@ tags: [tag1, tag2]
 source: "[Paper](papers/paper.md)"
 ---
 ```
+
+Frontmatter is the block that opens the note: `---` on the first line, closed by the next `---` (or `...`) line. A `---` pair further down is a horizontal rule and a heading, as Obsidian reads it. A leading UTF-8 byte order mark is skipped.
+
+TOML front matter between `+++` lines, as Hugo and Zola write it, is read the same way, and its values are the note's properties. Obsidian shows such a block as text, and TurboVault doesn't rewrite it: `update_frontmatter` and `manage_tags` refuse a note that has one, and `edit_note` still edits it.
 
 `tags`, `aliases` and `cssclasses` are read the way Obsidian 1.9 and later read them: as YAML lists only. A comma-separated string or the singular `tag`, `alias` and `cssclass` don't count; `validate_vault` reports notes still written that way. Wikilinks and Markdown links inside properties are links, as in Obsidian 1.11.
 

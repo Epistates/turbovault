@@ -4,7 +4,7 @@
 //!
 //! This crate provides:
 //! - Fast markdown parsing via `pulldown-cmark` (CommonMark foundation)
-//! - Frontmatter extraction (YAML via pulldown-cmark metadata blocks)
+//! - Frontmatter extraction (YAML between `---` lines, TOML between `+++` lines)
 //! - Obsidian-specific syntax: wikilinks, embeds, callouts, tags
 //! - **Code block awareness**: patterns inside code blocks/inline code are excluded
 //! - Link extraction and resolution
@@ -14,8 +14,11 @@
 //!
 //! The parser uses a hybrid two-phase approach via unified `ParseEngine`:
 //!
+//! The front matter block is found first ([`frontmatter_block`]); both
+//! phases read the body after it.
+//!
 //! ### Phase 1: pulldown-cmark pass
-//! - Extracts CommonMark elements: headings, markdown links, tasks, frontmatter
+//! - Extracts CommonMark elements: headings, markdown links, tasks
 //! - Builds excluded ranges (code blocks, inline code, HTML) for Phase 2
 //!
 //! ### Phase 2: Regex pass (OFM extensions)
@@ -101,7 +104,9 @@
 //! - Markdown links: `[text](url)`
 //!
 //! ### Frontmatter
-//! YAML frontmatter between `---` delimiters is extracted and parsed.
+//! The block that opens the document is extracted and parsed: YAML between
+//! `---` lines, or TOML between `+++` lines. A fence pair anywhere else is
+//! Markdown. A UTF-8 byte order mark before it is skipped.
 //!
 //! ### Elements
 //! - **Headings**: H1-H6 with level tracking
@@ -132,7 +137,10 @@ mod standalone;
 // Main exports
 pub use canvas::{Canvas, CanvasEdge, CanvasNode, CanvasReference, parse_canvas};
 pub use engine::ReferenceDefinition;
-pub use frontmatter::{MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_DEPTH, parse_frontmatter_yaml};
+pub use frontmatter::{
+    FrontmatterBlock, FrontmatterFormat, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_DEPTH,
+    frontmatter_block, parse_frontmatter_toml, parse_frontmatter_yaml,
+};
 pub use models::TaskStatus;
 pub use parsers::Parser;
 pub use standalone::{ParseOptions, ParsedContent};
