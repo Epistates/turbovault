@@ -102,8 +102,8 @@ pub use okf::{Citation, ConceptConformance, ReservedFile, check_concept, concept
 pub use precondition::Precondition;
 pub use profiles::ConfigProfile;
 pub use utils::{
-    PathValidator, ResolvedPath, bytes_to_lower_hex, compute_hash, compute_hash_bytes, is_note,
-    panic_message, path_to_slash, to_json_string,
+    PathValidator, ResolvedPath, bytes_to_lower_hex, compute_hash, compute_hash_bytes,
+    is_external_target, is_note, panic_message, path_to_slash, to_json_string,
 };
 pub use validation::{
     CompositeValidator, ContentValidator, FrontmatterValidator, LinkValidator, Severity,

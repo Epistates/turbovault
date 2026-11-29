@@ -423,23 +423,21 @@ impl FileTools {
                         .await;
                 }
 
-                // If existing file has frontmatter, insert new content after it
-                let combined = if existing.starts_with("---\n") || existing.starts_with("---\r\n") {
-                    // Find the closing --- delimiter
-                    if let Some(end_idx) = find_frontmatter_end(&existing) {
-                        let (frontmatter_block, body) = existing.split_at(end_idx);
+                // New content goes after the front matter block, which has
+                // to stay first to be front matter at all. A byte order mark
+                // belongs at the very start for the same reason, so without
+                // a block it is dropped rather than left mid-file.
+                let combined = match turbovault_parser::frontmatter_block(&existing) {
+                    Some(block) => {
+                        let (frontmatter, body) = existing.split_at(block.body_start);
                         format!(
                             "{}\n{}\n{}",
-                            frontmatter_block.trim_end(),
+                            frontmatter.trim_end(),
                             content,
                             body.trim_start()
                         )
-                    } else {
-                        // Malformed frontmatter - prepend before everything
-                        format!("{}\n{}", content, existing)
                     }
-                } else {
-                    format!("{}\n{}", content, existing)
+                    None => format!("{}\n{}", content, without_byte_order_mark(&existing)),
                 };
                 let file_path = PathBuf::from(path);
                 self.manager
@@ -581,14 +579,22 @@ impl FileTools {
                                 .unwrap_or_default()
                         });
 
-                    // Read only first 5 bytes to detect frontmatter marker "---\n" or "---\r\n"
+                    // Read only the first bytes to detect an opening fence:
+                    // `---` or `+++` on the first line, after a byte order
+                    // mark if the file has one.
                     let has_fm = if size >= 4 {
                         match tokio::fs::File::open(&full_path).await {
                             Ok(mut file) => {
-                                let mut buf = [0u8; 5];
+                                let mut buf = [0u8; 8];
                                 let n = file.read(&mut buf).await.unwrap_or(0);
-                                let slice = &buf[..n];
-                                Some(slice.starts_with(b"---\n") || slice.starts_with(b"---\r\n"))
+                                let start = buf[..n]
+                                    .strip_prefix("\u{feff}".as_bytes())
+                                    .unwrap_or(&buf[..n]);
+                                Some([&b"---"[..], b"+++"].iter().any(|fence| {
+                                    start.strip_prefix(*fence).is_some_and(|rest| {
+                                        rest.starts_with(b"\n") || rest.starts_with(b"\r")
+                                    })
+                                }))
                             }
                             Err(_) => None,
                         }
@@ -633,116 +639,55 @@ pub fn obsidian_uri(vault_name: &str, file_path: &str) -> String {
     )
 }
 
-/// Find the end position of YAML frontmatter block (including closing ---)
-/// Returns the byte offset just after the closing "---\n" (or "---\r\n")
-fn find_frontmatter_end(content: &str) -> Option<usize> {
-    // Skip the opening "---\n" or "---\r\n"
-    let start = if content.starts_with("---\r\n") {
-        5
-    } else if content.starts_with("---\n") {
-        4
-    } else {
-        return None;
-    };
-
-    let bytes = content.as_bytes();
-
-    // Helper: check if position `pos` starts a closing delimiter line "---" followed by \n, \r\n, or EOF
-    let check_closing = |pos: usize| -> Option<usize> {
-        if !bytes[pos..].starts_with(b"---") {
-            return None;
-        }
-        let after_dashes = pos + 3;
-        if after_dashes >= bytes.len() {
-            return Some(after_dashes); // "---" at EOF
-        }
-        match bytes[after_dashes] {
-            b'\n' => Some(after_dashes + 1),
-            b'\r' if after_dashes + 1 < bytes.len() && bytes[after_dashes + 1] == b'\n' => {
-                Some(after_dashes + 2)
-            }
-            _ => None, // "---" followed by other chars, not a delimiter
-        }
-    };
-
-    // Check if closing delimiter is immediately after opening (empty frontmatter)
-    if let Some(end) = check_closing(start) {
-        return Some(end);
-    }
-
-    // Search for closing delimiter at start of each subsequent line
-    let mut i = start;
-    while i < bytes.len() {
-        let nl_pos = match memchr_newline(bytes, i) {
-            Some(pos) => pos,
-            None => break,
-        };
-
-        // Advance past the newline
-        let line_start =
-            if bytes[nl_pos] == b'\r' && nl_pos + 1 < bytes.len() && bytes[nl_pos + 1] == b'\n' {
-                nl_pos + 2
-            } else {
-                nl_pos + 1
-            };
-
-        if line_start >= bytes.len() {
-            break;
-        }
-
-        if let Some(end) = check_closing(line_start) {
-            return Some(end);
-        }
-
-        i = line_start;
-    }
-    None
+/// `content` without a leading UTF-8 byte order mark.
+fn without_byte_order_mark(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
 }
 
-/// Find next newline byte (\n or \r) starting from `start`
-fn memchr_newline(bytes: &[u8], start: usize) -> Option<usize> {
-    bytes[start..]
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .map(|p| start + p)
-}
-
-/// Split content into frontmatter YAML string and body content
+/// Split content into its YAML frontmatter (the text between the `---`
+/// fences, trimmed) and its body.
+///
+/// The block is the one [`turbovault_parser::frontmatter_block`] finds, so
+/// what a write treats as frontmatter is what a read reports as frontmatter.
+/// A leading byte order mark is in neither part. A note with no block, an
+/// empty one, or a TOML one (`+++`) has no YAML: it comes back as `None` and
+/// the whole text; use [`split_editable_frontmatter`] before rewriting, which
+/// refuses the TOML case instead of adding a second block above it.
 pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
-    if !content.starts_with("---\n") && !content.starts_with("---\r\n") {
-        return (None, content.to_string());
+    use turbovault_parser::FrontmatterFormat;
+
+    match turbovault_parser::frontmatter_block(content) {
+        Some(block) if block.format == FrontmatterFormat::Yaml => {
+            let yaml = content[block.content].trim();
+            (
+                (!yaml.is_empty()).then(|| yaml.to_string()),
+                content[block.body_start..].to_string(),
+            )
+        }
+        _ => (None, without_byte_order_mark(content).to_string()),
     }
+}
 
-    let start = if content.starts_with("---\r\n") { 5 } else { 4 };
+/// [`split_frontmatter`] for a caller about to rewrite the frontmatter.
+///
+/// TurboVault writes frontmatter as YAML. A note whose front matter is TOML
+/// is read, but rewriting it would put a YAML block above the TOML one and
+/// turn the TOML into body text, so it is refused.
+pub(crate) fn split_editable_frontmatter(
+    path: &str,
+    content: &str,
+) -> Result<(Option<String>, String)> {
+    use turbovault_parser::FrontmatterFormat;
 
-    if let Some(end) = find_frontmatter_end(content) {
-        let body = &content[end..];
-
-        // The closing delimiter starts at end minus the delimiter line length.
-        // Find where the closing "---" line begins by searching backwards from `end`
-        // for the start of the "---" line.
-        let closing_start = if end >= 5
-            && content.as_bytes()[end - 1] == b'\n'
-            && content.as_bytes()[end - 2] == b'\r'
-        {
-            // "---\r\n" closing
-            end - 5
-        } else if end >= 4 && content.as_bytes()[end - 1] == b'\n' {
-            // "---\n" closing
-            end - 4
-        } else {
-            // "---" at EOF (no trailing newline)
-            end - 3
-        };
-
-        let yaml = content[start..closing_start].trim().to_string();
-
-        (
-            if yaml.is_empty() { None } else { Some(yaml) },
-            body.to_string(),
-        )
-    } else {
-        (None, content.to_string())
+    match turbovault_parser::frontmatter_block(content) {
+        Some(block) if block.format == FrontmatterFormat::Toml => {
+            Err(Error::validation_error(format!(
+                "{path} has TOML front matter (between `+++` lines), which TurboVault reads but \
+                 doesn't rewrite. Change it with edit_note, or convert the block to YAML between \
+                 `---` lines."
+            )))
+        }
+        _ => Ok(split_frontmatter(content)),
     }
 }
 
@@ -881,6 +826,11 @@ mod tests {
         assert_eq!(body, "# Body");
     }
 
+    /// Where the body starts after the frontmatter block, if there is one.
+    fn find_frontmatter_end(content: &str) -> Option<usize> {
+        turbovault_parser::frontmatter_block(content).map(|block| block.body_start)
+    }
+
     #[test]
     fn test_find_frontmatter_end_at_eof() {
         let content = "---\ntitle: Test\n---";
@@ -946,38 +896,6 @@ mod tests {
         let end = find_frontmatter_end(content);
         assert_eq!(end, Some(8));
         assert_eq!(&content[8..], "# Body");
-    }
-
-    // ==================== memchr_newline edge cases ====================
-
-    #[test]
-    fn test_memchr_newline_finds_lf() {
-        let bytes = b"hello\nworld";
-        assert_eq!(memchr_newline(bytes, 0), Some(5));
-    }
-
-    #[test]
-    fn test_memchr_newline_finds_cr() {
-        let bytes = b"hello\rworld";
-        assert_eq!(memchr_newline(bytes, 0), Some(5));
-    }
-
-    #[test]
-    fn test_memchr_newline_no_newline() {
-        let bytes = b"hello world";
-        assert_eq!(memchr_newline(bytes, 0), None);
-    }
-
-    #[test]
-    fn test_memchr_newline_start_offset() {
-        let bytes = b"a\nb\nc";
-        assert_eq!(memchr_newline(bytes, 2), Some(3)); // past first \n, finds second
-    }
-
-    #[test]
-    fn test_memchr_newline_start_at_end() {
-        let bytes = b"hello";
-        assert_eq!(memchr_newline(bytes, 5), None); // empty slice
     }
 
     // ==================== split_frontmatter edge cases ====================

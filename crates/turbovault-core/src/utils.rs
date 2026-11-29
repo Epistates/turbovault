@@ -54,6 +54,37 @@ pub fn is_note(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// Whether a link target names something outside the vault: a URL with a
+/// scheme (`https://…`, `mailto:…`, `obsidian://…`, in any case) or a
+/// network path (`//host/file`). Everything else is a path to a file.
+///
+/// A scheme is a letter followed by letters, digits, `+`, `-` or `.`, as RFC
+/// 3986 defines it, and at least two characters long, so the drive letter of
+/// a Windows path such as `C:\notes\a.md` isn't one.
+///
+/// ```
+/// use turbovault_core::is_external_target;
+///
+/// assert!(is_external_target("HTTPS://example.com"));
+/// assert!(is_external_target("tel:+15550100"));
+/// assert!(is_external_target("//cdn.example.com/a.png"));
+/// assert!(!is_external_target("projects/Plan.md"));
+/// assert!(!is_external_target("C:/notes/a.md"));
+/// ```
+pub fn is_external_target(target: &str) -> bool {
+    if target.starts_with("//") {
+        return true;
+    }
+    let Some((scheme, _)) = target.split_once(':') else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// The content hash TurboVault hands out for a note: lowercase hex SHA-256 of
 /// its Unicode NFC form. It is the `expected_hash` a Direct-backed write
 /// checks, the hash `read_note` reports, the before/after hash on an audit

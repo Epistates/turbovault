@@ -155,11 +155,7 @@ pub fn concept_id(bundle_root: &Path, path: &Path) -> String {
 /// ```
 pub fn normalize_link_target(target: &str) -> Option<Vec<String>> {
     // External links and pure anchors never resolve to a vault file.
-    if target.starts_with("http://")
-        || target.starts_with("https://")
-        || target.starts_with("mailto:")
-        || target.starts_with('#')
-    {
+    if crate::is_external_target(target) || target.starts_with('#') {
         return None;
     }
 

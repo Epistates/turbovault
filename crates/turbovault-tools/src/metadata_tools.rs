@@ -1,6 +1,8 @@
 //! Metadata query tools for finding and extracting file metadata
 
-use crate::file_tools::{deep_merge, reconstruct_content, split_frontmatter};
+use crate::file_tools::{
+    deep_merge, reconstruct_content, split_editable_frontmatter, split_frontmatter,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -211,7 +213,7 @@ impl MetadataTools {
         let file_path = PathBuf::from(path);
         let content = self.manager.read_file(&file_path).await?;
 
-        let (existing_yaml, body) = split_frontmatter(&content);
+        let (existing_yaml, body) = split_editable_frontmatter(path, &content)?;
 
         let existing_fm: serde_json::Map<String, Value> = if let Some(yaml_str) = &existing_yaml {
             turbovault_parser::parse_frontmatter_yaml(yaml_str).map_err(|e| {
@@ -323,7 +325,7 @@ impl MetadataTools {
                     Error::validation_error("Tags array required for 'add' operation".to_string())
                 })?;
 
-                let (yaml_str, body) = split_frontmatter(&content);
+                let (yaml_str, body) = split_editable_frontmatter(path, &content)?;
                 let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
                     turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
                         Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
@@ -369,7 +371,7 @@ impl MetadataTools {
                     )
                 })?;
 
-                let (yaml_str, body) = split_frontmatter(&content);
+                let (yaml_str, body) = split_editable_frontmatter(path, &content)?;
                 let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
                     turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
                         Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))

@@ -10,6 +10,7 @@
 
 use pulldown_cmark::{Event, HeadingLevel, LinkType as CmLinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -20,6 +21,9 @@ use turbovault_core::{
 
 use crate::ParseOptions;
 use crate::blocks::slugify;
+use crate::frontmatter::{
+    BYTE_ORDER_MARK, FrontmatterBlock, FrontmatterFormat, frontmatter_block, lone_cr_to_lf,
+};
 use crate::parsers::link_utils::{
     classify_url, classify_wikilink, link_destination_end, markdown_link_target, split_wikilink,
 };
@@ -154,7 +158,9 @@ impl ExcludedRanges {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParseResult {
     pub frontmatter: Option<Frontmatter>,
-    pub frontmatter_end_offset: usize, // Offset where body starts (end of frontmatter)
+    /// Where the body starts: past a byte order mark and the front matter
+    /// block. Zero when the document has neither.
+    pub body_start: usize,
     pub headings: Vec<Heading>,
     pub wikilinks: Vec<Link>,
     pub embeds: Vec<Link>,
@@ -197,12 +203,14 @@ pub struct ReferenceDefinition {
 /// document order: the first for each label (CommonMark ignores a later one
 /// with the same label), and none inside code or frontmatter.
 pub(crate) fn reference_definitions(content: &str) -> Vec<ReferenceDefinition> {
-    let parser = Parser::new_ext(content, markdown_options());
+    let content = &*lone_cr_to_lf(content);
+    let body_start = Document::of(content).body_start;
+    let parser = Parser::new_ext(&content[body_start..], markdown_options());
     let mut definitions: Vec<ReferenceDefinition> = parser
         .reference_definitions()
         .iter()
         .filter_map(|(label, definition)| {
-            let start = destination_start(content, definition.span.start)?;
+            let start = destination_start(content, body_start + definition.span.start)?;
             let end = link_destination_end(content, start)?;
             Some(ReferenceDefinition {
                 label: label.to_string(),
@@ -251,13 +259,160 @@ fn is_reference(link_type: CmLinkType) -> bool {
     )
 }
 
-/// The CommonMark extensions the engine reads notes with.
+/// The CommonMark extensions the engine reads a document's body with.
+///
+/// Front matter and heading attributes are read here rather than by
+/// pulldown-cmark, whose versions of both take too much: a metadata block
+/// anywhere in the document, so two rules around a line of text mid-note
+/// became the note's frontmatter, and any trailing `{...}` on a heading, so
+/// `## GET /users/{id}` lost its `{id}`.
 fn markdown_options() -> Options {
-    Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_HEADING_ATTRIBUTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TABLES
+    Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES
+}
+
+/// How a document divides into front matter and body.
+struct Document {
+    /// The front matter block, when the document opens with one.
+    frontmatter: Option<FrontmatterBlock>,
+    /// Where the Markdown starts: past a byte order mark and the front
+    /// matter block, at the line ending that follows its closing fence.
+    body_start: usize,
+}
+
+impl Document {
+    fn of(content: &str) -> Self {
+        let frontmatter = frontmatter_block(content);
+        let body_start = match &frontmatter {
+            Some(block) => block.range.end,
+            None if content.starts_with(BYTE_ORDER_MARK) => BYTE_ORDER_MARK.len_utf8(),
+            None => 0,
+        };
+        Self {
+            frontmatter,
+            body_start,
+        }
+    }
+}
+
+/// The attribute block that ends a heading, `## Title {#id .class}`.
+struct HeadingAttributes {
+    /// Where the heading's text ends, as an offset into the heading's source:
+    /// before the block, and before a closing `##` in front of it.
+    text_end: usize,
+    /// The `#id` the block gives the heading, if it gives one.
+    id: Option<String>,
+}
+
+impl HeadingAttributes {
+    /// The attribute block at the end of the heading whose source is `source`
+    /// (an ATX line, or a setext heading's lines and underline), if it has
+    /// one.
+    ///
+    /// A block is found where pulldown-cmark finds it: a trailing `{...}` with
+    /// no brace, angle bracket, backslash or line break inside. It counts
+    /// only when it holds what Pandoc reads as attributes (`#id`, `.class`,
+    /// `key=value` and `-`) and its `{` is not escaped, so `{id}`,
+    /// `{"a": 1}` and `\{#id}` stay part of the heading's text.
+    fn of(source: &str) -> Option<Self> {
+        let opening = source.trim_start_matches(' ');
+        let hashes = opening.bytes().take_while(|&byte| byte == b'#').count();
+        let is_atx = (1..=6).contains(&hashes)
+            && opening[hashes..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace);
+        // A setext heading ends with its underline; its text is the lines
+        // before that.
+        let lines = if is_atx {
+            source
+        } else {
+            let underlined = source.trim_end_matches(['\n', '\r']);
+            &source[..underlined.rfind('\n')?]
+        };
+        let text = lines.trim_end_matches([' ', '\t', '\n', '\r']);
+
+        let close = text.strip_suffix('}')?.len();
+        let open = text[..close].rfind(['{', '}', '<', '>', '\\', '\n', '\r'])?;
+        if !text[open..].starts_with('{') {
+            return None;
+        }
+        let escapes = text[..open]
+            .bytes()
+            .rev()
+            .take_while(|&byte| byte == b'\\')
+            .count();
+        if escapes % 2 == 1 {
+            return None;
+        }
+        let id = attribute_block_id(&text[open + 1..close])?;
+
+        // `## Title ## {#id}`: the closing hashes are not text either.
+        let mut text_end = open;
+        if is_atx {
+            let before = text[..open].trim_end_matches([' ', '\t']);
+            let unclosed = before.trim_end_matches('#');
+            if unclosed.len() < before.len() && unclosed.ends_with([' ', '\t']) {
+                text_end = unclosed.len();
+            }
+        }
+        Some(Self { text_end, id })
+    }
+}
+
+/// The id a heading attribute block sets (the last `#id` in it), or `None`
+/// when `inside` is not an attribute block: it is empty, or holds a token
+/// that is not `#id`, `.class`, `key=value` or `-`.
+fn attribute_block_id(inside: &str) -> Option<Option<String>> {
+    fn is_name(name: &str) -> bool {
+        name.chars().any(char::is_alphanumeric)
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+    }
+
+    let mut id = None;
+    let mut tokens = 0;
+    let mut rest = inside.trim_start();
+    while !rest.is_empty() {
+        // A token runs to the next space, except that a quoted value,
+        // `key="two words"`, runs to its closing quote.
+        let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if let Some(equals) = rest[..end].find('=')
+            && let Some(quote) = rest[equals + 1..]
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '"' | '\''))
+        {
+            let value = equals + 2;
+            end = value + rest[value..].find(quote)? + 1;
+            if !rest[end..].chars().next().is_none_or(char::is_whitespace) {
+                return None;
+            }
+        }
+        let token = &rest[..end];
+        rest = rest[end..].trim_start();
+        tokens += 1;
+
+        if token == "-" {
+            continue;
+        }
+        if let Some(name) = token.strip_prefix('#') {
+            if !is_name(name) {
+                return None;
+            }
+            id = Some(name.to_string());
+        } else if let Some(name) = token.strip_prefix('.') {
+            if !is_name(name) {
+                return None;
+            }
+        } else {
+            let (key, value) = token.split_once('=')?;
+            if !is_name(key) || value.is_empty() {
+                return None;
+            }
+        }
+    }
+    (tokens > 0).then_some(id)
 }
 
 // ============================================================================
@@ -270,7 +425,10 @@ fn markdown_options() -> Options {
 /// 1. pulldown-cmark pass: Extract CommonMark elements + code block ranges
 /// 2. Regex pass: Extract OFM-specific elements, skipping excluded ranges
 pub(crate) struct ParseEngine<'a> {
-    content: &'a str,
+    /// The document, with a lone `\r` read as the line ending it is. The
+    /// swap keeps every byte where it was, so offsets index the caller's
+    /// text too.
+    content: Cow<'a, str>,
     index: LineIndex,
     source_file: Option<&'a Path>,
 }
@@ -278,9 +436,10 @@ pub(crate) struct ParseEngine<'a> {
 impl<'a> ParseEngine<'a> {
     /// Create a new parse engine for the given content.
     pub(crate) fn new(content: &'a str) -> Self {
+        let content = lone_cr_to_lf(content);
         Self {
+            index: LineIndex::new(&content),
             content,
-            index: LineIndex::new(content),
             source_file: None,
         }
     }
@@ -288,9 +447,8 @@ impl<'a> ParseEngine<'a> {
     /// Create engine with source file context (for vault-aware parsing).
     pub(crate) fn with_source_file(content: &'a str, source_file: &'a Path) -> Self {
         Self {
-            content,
-            index: LineIndex::new(content),
             source_file: Some(source_file),
+            ..Self::new(content)
         }
     }
 
@@ -298,33 +456,37 @@ impl<'a> ParseEngine<'a> {
     pub(crate) fn parse(&self, options: &ParseOptions) -> ParseResult {
         let mut result = ParseResult::default();
 
-        // Phase 1: pulldown-cmark pass
-        // - Extract frontmatter, headings, markdown links, tasks
+        // The front matter block, if the document opens with one, and where
+        // the Markdown after it starts.
+        let document = Document::of(&self.content);
+        let body_start = document.body_start;
+        result.body_start = body_start;
+
+        // Phase 1: pulldown-cmark pass over the body
+        // - Extract headings, markdown links, tasks
         // - Build excluded ranges (code blocks, inline code)
-        let (excluded, body_start) = self.pulldown_pass(options, &mut result);
+        let excluded = self.pulldown_pass(body_start, options, &mut result);
 
-        // Store the body start offset (which is the end of frontmatter)
-        result.frontmatter_end_offset = body_start;
+        if let Some(block) = &document.frontmatter {
+            if options.parse_frontmatter {
+                result.frontmatter = self.parse_frontmatter(block);
+            }
 
-        // Phase 1.5: Extract wikilinks and embeds from frontmatter YAML values.
-        // Obsidian vaults commonly store wikilinks in frontmatter fields like
-        // Area: "[[Hub]]" and Links: ["[[Doc A]]", "[[Doc B]]"].
-        // These are invisible to the body-only regex pass, so we scan them here.
-        if options.parse_wikilinks && body_start > 0 {
-            let frontmatter_text = &self.content[..body_start];
-            self.parse_frontmatter_wikilinks(frontmatter_text, &mut result);
-        }
-        if options.parse_markdown_links && body_start > 0 {
-            let frontmatter_text = &self.content[..body_start];
-            self.parse_frontmatter_markdown_links(frontmatter_text, &mut result);
+            // Phase 1.5: Extract wikilinks and embeds from frontmatter values.
+            // Obsidian vaults commonly store wikilinks in frontmatter fields like
+            // Area: "[[Hub]]" and Links: ["[[Doc A]]", "[[Doc B]]"].
+            // These are invisible to the body-only regex pass, so we scan them here.
+            let frontmatter_text = &self.content[..block.range.end];
+            if options.parse_wikilinks {
+                self.parse_frontmatter_wikilinks(frontmatter_text, &mut result);
+            }
+            if options.parse_markdown_links {
+                self.parse_frontmatter_markdown_links(frontmatter_text, &mut result);
+            }
         }
 
         // Phase 2: OFM-specific regex pass (respecting excluded ranges)
-        let body = if body_start > 0 {
-            &self.content[body_start..]
-        } else {
-            self.content
-        };
+        let body = &self.content[body_start..];
 
         if options.parse_tasks {
             self.parse_extended_tasks(body, body_start, &excluded, &mut result);
@@ -347,23 +509,45 @@ impl<'a> ParseEngine<'a> {
         result
     }
 
-    /// Phase 1: pulldown-cmark pass for CommonMark elements and excluded ranges.
+    /// The properties in the front matter `block`, or `None` when it doesn't
+    /// parse as a mapping.
+    fn parse_frontmatter(&self, block: &FrontmatterBlock) -> Option<Frontmatter> {
+        let text = &self.content[block.content.clone()];
+        let data = match block.format {
+            FrontmatterFormat::Yaml => match crate::parse_frontmatter_yaml(text) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => return None,
+            },
+            FrontmatterFormat::Toml => crate::frontmatter::parse_frontmatter_toml(text).ok()?,
+        };
+        Some(Frontmatter {
+            data: data.into_iter().collect(),
+            position: SourcePosition::start(),
+        })
+    }
+
+    /// Phase 1: pulldown-cmark pass over the body, which starts at
+    /// `body_start`, for CommonMark elements and excluded ranges.
     fn pulldown_pass(
         &self,
+        body_start: usize,
         options: &ParseOptions,
         result: &mut ParseResult,
-    ) -> (ExcludedRanges, usize) {
+    ) -> ExcludedRanges {
         let mut excluded = ExcludedRanges::default();
-        let mut body_start: usize = 0;
 
-        let parser = Parser::new_ext(self.content, markdown_options());
+        // pulldown-cmark reports offsets into the body it was given; every
+        // range below indexes the whole document.
+        let parser = Parser::new_ext(&self.content[body_start..], markdown_options())
+            .into_offset_iter()
+            .map(|(event, range)| (event, range.start + body_start..range.end + body_start));
 
         // State tracking
         let mut in_code_block = false;
         let mut code_block_start: usize = 0;
-        let mut in_metadata = false;
-        let mut metadata_content = String::new();
-        let mut current_heading: Option<(HeadingLevel, Option<String>)> = None;
+        // The heading being read: its level, the id its attribute block gives
+        // it, and where its text ends (the attribute block is not text).
+        let mut current_heading: Option<(HeadingLevel, Option<String>, usize)> = None;
         let mut heading_text = String::new();
         let mut heading_start: usize = 0;
 
@@ -376,7 +560,7 @@ impl<'a> ParseEngine<'a> {
         let mut markdown_link_range_start: Option<usize> = None;
         let mut markdown_image_range_start: Option<usize> = None;
 
-        for (event, range) in parser.into_offset_iter() {
+        for (event, range) in parser {
             match event {
                 // === Code blocks (fenced and indented) ===
                 Event::Start(Tag::CodeBlock(_)) => {
@@ -390,7 +574,9 @@ impl<'a> ParseEngine<'a> {
 
                 // === Inline code ===
                 Event::Code(text) if current_heading.is_some() => {
-                    heading_text.push_str(&text);
+                    if in_heading_text(&current_heading, &range) {
+                        heading_text.push_str(&text);
+                    }
                     excluded.add(range.clone());
                 }
                 Event::Code(_) => {
@@ -402,39 +588,19 @@ impl<'a> ParseEngine<'a> {
                     excluded.add(range.clone());
                 }
 
-                // === Metadata/Frontmatter ===
-                Event::Start(Tag::MetadataBlock(_)) => {
-                    in_metadata = true;
-                    metadata_content.clear();
-                }
-                Event::End(TagEnd::MetadataBlock(_)) => {
-                    in_metadata = false;
-                    body_start = range.end;
-
-                    if options.parse_frontmatter && !metadata_content.is_empty() {
-                        // Parse YAML frontmatter
-                        if let Ok(serde_json::Value::Object(map)) =
-                            crate::parse_frontmatter_yaml(&metadata_content)
-                        {
-                            result.frontmatter = Some(Frontmatter {
-                                data: map.into_iter().collect(),
-                                position: SourcePosition::start(),
-                            });
-                        }
-                    }
-                }
-                Event::Text(text) if in_metadata => {
-                    metadata_content.push_str(&text);
-                }
-
                 // === Headings ===
-                Event::Start(Tag::Heading { level, id, .. }) if options.parse_headings => {
-                    current_heading = Some((level, id.map(|s| s.to_string())));
+                Event::Start(Tag::Heading { level, .. }) if options.parse_headings => {
+                    let attributes = HeadingAttributes::of(&self.content[range.clone()]);
+                    let text_end = attributes
+                        .as_ref()
+                        .map_or(range.end, |attributes| range.start + attributes.text_end);
+                    current_heading =
+                        Some((level, attributes.and_then(|found| found.id), text_end));
                     heading_text.clear();
                     heading_start = range.start;
                 }
                 Event::End(TagEnd::Heading(_)) => {
-                    if let Some((level, id)) = current_heading.take() {
+                    if let Some((level, id, _)) = current_heading.take() {
                         let level_num = match level {
                             HeadingLevel::H1 => 1,
                             HeadingLevel::H2 => 2,
@@ -472,11 +638,24 @@ impl<'a> ParseEngine<'a> {
                 Event::Text(text)
                     if current_heading.is_some() && markdown_image_range_start.is_none() =>
                 {
-                    heading_text.push_str(&text);
+                    let text_end = current_heading.as_ref().map_or(range.end, |h| h.2);
+                    if range.end <= text_end {
+                        heading_text.push_str(&text);
+                    } else if range.start < text_end {
+                        // The text runs into the attribute block. Plain text
+                        // is its source byte for byte, so it cuts where the
+                        // block starts.
+                        let kept = text_end - range.start;
+                        if text.len() == range.len() && text.is_char_boundary(kept) {
+                            heading_text.push_str(&text[..kept]);
+                        }
+                    }
                 }
                 // A setext heading can span lines; its lines are one heading.
                 Event::SoftBreak | Event::HardBreak if current_heading.is_some() => {
-                    heading_text.push(' ');
+                    if in_heading_text(&current_heading, &range) {
+                        heading_text.push(' ');
+                    }
                 }
 
                 // === Tasks ===
@@ -493,8 +672,8 @@ impl<'a> ParseEngine<'a> {
                     task_builder.status = Some(raw_marker);
                     task_builder.position = SourcePosition::from_offset_indexed(
                         &self.index,
-                        task_line_start_for_marker(self.content, &self.index, range.start),
-                        task_line_length_for_marker(self.content, &self.index, range.start),
+                        task_line_start_for_marker(&self.content, &self.index, range.start),
+                        task_line_length_for_marker(&self.content, &self.index, range.start),
                     );
                 }
 
@@ -585,7 +764,7 @@ impl<'a> ParseEngine<'a> {
         }
 
         excluded.optimize();
-        (excluded, body_start)
+        excluded
     }
 
     /// Parse wikilinks, respecting excluded ranges.
@@ -1085,6 +1264,17 @@ fn add_wikilink_exclusions(body: &str, body_offset: usize, excluded: &mut Exclud
     }
 }
 
+/// Whether an inline at `range` is part of the text of the heading being
+/// read, rather than of the attribute block that ends it.
+fn in_heading_text(
+    heading: &Option<(HeadingLevel, Option<String>, usize)>,
+    range: &Range<usize>,
+) -> bool {
+    heading
+        .as_ref()
+        .is_some_and(|(_, _, text_end)| range.start < *text_end)
+}
+
 fn line_ending_size_at(content: &str, offset: usize) -> usize {
     let Some(remaining) = content.get(offset..) else {
         return 0;
@@ -1181,6 +1371,158 @@ mod tests {
                 ("", None),
                 ("Setext head", Some("setext-head")),
             ]
+        );
+    }
+
+    fn headings(content: &str) -> Vec<(String, Option<String>)> {
+        crate::parse_headings(content)
+            .into_iter()
+            .map(|heading| (heading.text, heading.anchor))
+            .collect()
+    }
+
+    fn heading(text: &str, anchor: &str) -> (String, Option<String>) {
+        (text.to_string(), Some(anchor.to_string()))
+    }
+
+    /// Only the start of a note is front matter. Two rules around a line of
+    /// text further down are a rule and a setext heading, as CommonMark and
+    /// Obsidian read them. They used to become the note's frontmatter, which
+    /// dropped every tag above them and cut the note's content off there.
+    #[test]
+    fn rules_in_the_middle_of_a_note_are_not_front_matter() {
+        let content = "# Title\n\nIntro #first [[A]] and `[[code]]`.\n\n---\nStatus: done\n---\n\nRest #second [[B]]\n";
+        let result = ParseEngine::new(content).parse(&ParseOptions::all());
+
+        assert!(result.frontmatter.is_none());
+        assert_eq!(result.body_start, 0);
+        let tags: Vec<_> = result.tags.iter().map(|tag| tag.name.as_str()).collect();
+        assert_eq!(tags, ["first", "second"]);
+        let links: Vec<_> = result.wikilinks.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(links, ["A", "B"]);
+        assert_eq!(
+            headings(content),
+            [
+                heading("Title", "title"),
+                heading("Status: done", "status-done")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_heading_keeps_a_brace_block_that_is_not_attributes() {
+        assert_eq!(
+            headings("## GET /users/{id}\n"),
+            [heading("GET /users/{id}", "get-usersid")]
+        );
+        assert_eq!(
+            headings("## JSON {\"a\": 1}\n"),
+            [heading("JSON {\"a\": 1}", "json-a-1")]
+        );
+        assert_eq!(
+            headings("## Title {word}\n"),
+            [heading("Title {word}", "title-word")]
+        );
+        assert_eq!(headings("## Title {}\n"), [heading("Title {}", "title")]);
+        assert_eq!(
+            headings("## Format {:>8}\n"),
+            [heading("Format {:>8}", "format-8")]
+        );
+        assert_eq!(headings("## {{name}}\n"), [heading("{{name}}", "name")]);
+        // The author escaped the brace: it is text, and the backslash is not.
+        assert_eq!(
+            headings("## Title \\{#id}\n"),
+            [heading("Title {#id}", "title-id")]
+        );
+    }
+
+    #[test]
+    fn a_heading_attribute_block_gives_the_id_and_is_not_text() {
+        assert_eq!(
+            headings("## Title {#custom .cls}\n"),
+            [heading("Title", "custom")]
+        );
+        assert_eq!(
+            headings("## Title {.cls key=value -}\n"),
+            [heading("Title", "title")]
+        );
+        assert_eq!(
+            headings("## Title {#a key=\"two words\"}\n"),
+            [heading("Title", "a")]
+        );
+        // Closing hashes before the block go with it.
+        assert_eq!(headings("## Title ## {#id}\n"), [heading("Title", "id")]);
+        assert_eq!(headings("## C# {#csharp}\n"), [heading("C#", "csharp")]);
+        // Inline markup before the block is still read as markup.
+        assert_eq!(
+            headings("## `code` and *em* {#_id_}\n"),
+            [heading("code and em", "_id_")]
+        );
+        assert_eq!(headings("## {#only}\n"), [heading("", "only")]);
+        assert_eq!(headings("> ## Quoted {#q}\n"), [heading("Quoted", "q")]);
+        // Setext headings carry the block on their last line of text.
+        assert_eq!(headings("Setext {#s1}\n=====\n"), [heading("Setext", "s1")]);
+        assert_eq!(
+            headings("Two\nlines {.x #s2}\n-----\n"),
+            [heading("Two lines", "s2")]
+        );
+    }
+
+    /// CommonMark counts a lone `\r` as a line ending; a file saved with
+    /// classic Mac line endings has no other kind.
+    #[test]
+    fn a_lone_carriage_return_ends_a_line() {
+        let content = "# One\r## Two\r### Three\r";
+        let found = crate::parse_headings(content);
+        let shown: Vec<_> = found
+            .iter()
+            .map(|h| (h.text.as_str(), h.position.line, h.position.offset))
+            .collect();
+        assert_eq!(shown, [("One", 1, 0), ("Two", 2, 6), ("Three", 3, 13)]);
+        assert_eq!(&content[13..13 + found[2].position.length], "### Three\r");
+    }
+
+    /// A byte order mark is not text: it hides neither the first heading nor
+    /// the frontmatter, and offsets still index the note as given.
+    #[test]
+    fn a_byte_order_mark_hides_nothing() {
+        let content = "\u{feff}# Title\n\n## Next\n";
+        let found = crate::parse_headings(content);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].position.offset, 3);
+        assert_eq!(&content[3..3 + found[0].position.length], "# Title\n");
+
+        let content = "\u{feff}---\ntitle: Plan\n---\n#tag at the start\n";
+        let result = ParseEngine::new(content).parse(&ParseOptions::all());
+        assert_eq!(result.frontmatter.unwrap().data["title"], "Plan");
+        assert_eq!(result.tags[0].name, "tag");
+
+        let result = ParseEngine::new("\u{feff}#tag first\n").parse(&ParseOptions::all());
+        assert_eq!(result.tags[0].name, "tag");
+        assert_eq!(result.body_start, 3);
+    }
+
+    /// Hugo and Zola write front matter as TOML between `+++` lines. A `#`
+    /// comment in it is not a heading, and its values are the properties.
+    #[test]
+    fn toml_front_matter_is_front_matter() {
+        let content =
+            "+++\n# a comment\ntitle = \"Post\"\nrelated = \"[[Other]]\"\n+++\n\n# Real\n";
+        let result = ParseEngine::new(content).parse(&ParseOptions::all());
+        assert_eq!(result.frontmatter.unwrap().data["title"], "Post");
+        assert_eq!(result.headings.len(), 1);
+        assert_eq!(result.headings[0].text, "Real");
+        assert_eq!(result.wikilinks[0].target, "Other");
+    }
+
+    #[test]
+    fn reference_definitions_are_found_after_front_matter() {
+        let content = "\u{feff}---\na: 1\n---\nSee [the paper][p].\n\n[p]: papers/My%20Paper.md\n";
+        let definitions = reference_definitions(content);
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            &content[definitions[0].destination.clone()],
+            "papers/My%20Paper.md"
         );
     }
 

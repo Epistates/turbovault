@@ -76,9 +76,10 @@ impl Parser {
         // Transfer results to VaultFile
         vault_file.frontmatter = result.frontmatter;
 
-        // Strip frontmatter using pulldown-cmark's byte offset (avoids redundant regex parse)
-        if result.frontmatter_end_offset > 0 {
-            vault_file.content = content[result.frontmatter_end_offset..].to_string();
+        // The note's content is its body: what follows a byte order mark and
+        // the front matter block.
+        if result.body_start > 0 {
+            vault_file.content = content[result.body_start..].to_string();
         }
 
         // Links (wikilinks, embeds, markdown links)
