@@ -1516,13 +1516,19 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
     // was found.
     let validation = call(&server, "okf_validate", json!({})).await;
     assert_eq!(validation["success"], true);
+    assert_eq!(validation["count"], 3);
+    assert_eq!(
+        validation["data"]["files"].as_array().expect("files").len(),
+        3,
+        "without limit or offset every document is detailed"
+    );
+    assert!(validation["meta"].get("pagination").is_none(), "{validation}");
     assert_eq!(validation["data"]["okf_version"], "0.3");
     assert_eq!(validation["data"]["total"], 3);
     assert_eq!(validation["data"]["concepts"], 2);
     assert_eq!(validation["data"]["conformant"], 3);
     assert_eq!(validation["data"]["non_conformant"], 0);
     assert_eq!(validation["data"]["type_distribution"]["table"], 2);
-    assert_eq!(validation["meta"]["pagination"]["total"], 3);
     let plain = validation["data"]["files"]
         .as_array()
         .expect("files")

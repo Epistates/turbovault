@@ -161,9 +161,9 @@ struct OkfValidatePayload {
     reserved_files: usize,
     /// How many concepts carry each `type`.
     type_distribution: std::collections::BTreeMap<String, usize>,
-    /// Vault-relative paths of the non-conformant documents, at most 500.
+    /// Vault-relative paths of the non-conformant documents.
     non_conformant_paths: Vec<String>,
-    /// One page of per-document detail, by path.
+    /// Per-document detail, by path: every document, or the page asked for.
     files: Vec<turbovault_tools::OkfConceptInfo>,
 }
 
@@ -440,7 +440,7 @@ impl AnalysisProvider {
     // ==================== Open Knowledge Format (OKF) ====================
 
     #[tool(
-        description = "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and one page of per-document detail: type, title, description, resource, when it last changed and how many sources it cites. Use it as a gate in CI, or to see what a knowledge base holds; validate_vault is the tool for what needs fixing.",
+        description = "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and per-document detail: type, title, description, resource, when it last changed and how many sources it cites. `success` is false when any document doesn't conform, so it works as a gate in CI. Every document is detailed unless `limit` or `offset` asks for a page; on a large vault, ask for one. validate_vault is the tool for what needs fixing.",
         title = "Validate OKF Bundle",
         tags = ["read", "okf", "frontmatter"],
         read_only = true,
@@ -455,10 +455,12 @@ impl AnalysisProvider {
             "Vault-relative folder to check, such as `concepts/`. Omit to check the whole vault."
         )]
         subtree: Option<String>,
-        #[description("Most documents to detail in `files`. Default 50, maximum 500.")]
+        #[description(
+            "Detail only this many documents in `files`, as one page (at most 500). Default: every document."
+        )]
         limit: Option<usize>,
         #[description(
-            "How many documents to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
+            "With paging, how many documents to skip; use `meta.pagination.next_offset` from the previous call. Giving it alone pages at 50."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
@@ -471,11 +473,19 @@ impl AnalysisProvider {
             .map_err(to_mcp_error)?;
 
         let total = result.total;
-        let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
-        let (files, page) = request.slice(result.files);
-        let mut non_conformant_paths = result.non_conformant_paths;
-        non_conformant_paths.truncate(MAX_REPORT_ITEMS);
-        StandardResponse::new(
+        let conformant = result.non_conformant == 0;
+        // Paging is asked for. Without it the result is whole, as it always
+        // was.
+        let paged = limit.is_some() || offset.is_some();
+        let (files, page) = if paged {
+            let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
+            let (files, page) = request.slice(result.files);
+            (files, Some(page))
+        } else {
+            (result.files, None)
+        };
+        let non_conformant_paths = result.non_conformant_paths;
+        let response = StandardResponse::new(
             &vault_name,
             "okf_validate",
             OkfValidatePayload {
@@ -490,10 +500,14 @@ impl AnalysisProvider {
                 files,
             },
         )
-        .with_page(page)
+        .with_count(total)
+        .with_success(conformant)
         .with_duration(start.elapsed().as_millis() as u64)
-        .with_next_steps(&["validate_vault", "read_note"])
-        .to_json()
+        .with_next_steps(&["validate_vault", "read_note"]);
+        match page {
+            Some(page) => response.with_page(page).to_json(),
+            None => response.to_json(),
+        }
     }
 
     #[tool(
