@@ -141,11 +141,12 @@ impl VaultRepo {
             let mut parent_at_apply: Option<Oid> = None;
             let committed = self.commit_with_retry(&refname, |tip| {
                 parent_at_apply = tip;
-                self.ensure_worktree_matches_commit(tip, &changed)?;
                 let base_tree = match tip {
                     Some(c) => Some(self.git().find_commit(c)?.tree_id()),
                     None => None,
                 };
+                self.refuse_submodule_paths(base_tree, &changed)?;
+                self.ensure_worktree_matches_commit(tip, &changed)?;
                 // Abort the whole plan if any precondition is stale. This
                 // MUST run before the identity-tree short-circuit below: a
                 // stale read aborts loudly (the reconsideration domino) even

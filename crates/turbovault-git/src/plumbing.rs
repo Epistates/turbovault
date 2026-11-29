@@ -61,12 +61,18 @@ impl VaultRepo {
             match change {
                 TreeChange::Upsert { path, content } => {
                     let blob = self.clean_blob(path, content)?;
+                    // A file that is executable stays executable; anything
+                    // else is written as a plain file.
+                    let mode = match index.get_path(Path::new(path), 0) {
+                        Some(existing) if existing.mode == EXECUTABLE => EXECUTABLE,
+                        _ => 0o100_644,
+                    };
                     index.add(&IndexEntry {
                         ctime: IndexTime::new(0, 0),
                         mtime: IndexTime::new(0, 0),
                         dev: 0,
                         ino: 0,
-                        mode: 0o100_644,
+                        mode,
                         uid: 0,
                         gid: 0,
                         file_size: content.len() as u32,
@@ -107,6 +113,38 @@ impl VaultRepo {
             return Self::blob_oid_of(content);
         }
         self.clean_blob(path, content)
+    }
+
+    /// Refuse a change at or inside a submodule of `base` (a tree oid). A
+    /// submodule is one tree entry, a gitlink pinning a commit of another
+    /// repository; writing a file under it made the commit hold a plain
+    /// folder there instead, and dropped the submodule from the vault.
+    pub(crate) fn refuse_submodule_paths(&self, base: Option<Oid>, paths: &[String]) -> Result<()> {
+        let Some(base) = base else {
+            return Ok(());
+        };
+        let tree = self.git().find_tree(base)?;
+        for path in paths {
+            let mut prefix = String::new();
+            for component in path.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                let is_gitlink = tree
+                    .get_path(Path::new(&prefix))
+                    .is_ok_and(|entry| entry.filemode() == GITLINK);
+                if is_gitlink {
+                    return Err(Error::Core(turbovault_core::Error::validation_error(
+                        format!(
+                            "can't write '{path}': '{prefix}' is a Git submodule, a repository of \
+                         its own, and TurboVault writes only the vault's own files"
+                        ),
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Create a commit object from `tree` and `parents` **without moving any
@@ -159,6 +197,12 @@ impl VaultRepo {
         Ok(Signature::now(name, email)?)
     }
 }
+
+/// The file mode of an executable file.
+const EXECUTABLE: u32 = 0o100_755;
+
+/// The file mode of a submodule's entry, a gitlink.
+const GITLINK: i32 = 0o160_000;
 
 /// Whether a clean filter could change `content`. The filters libgit2 runs
 /// are the line-ending conversion, which only removes carriage returns, and
@@ -238,6 +282,33 @@ mod tests {
             "a.md removed"
         );
         assert!(vr.blob_oid_at(t2, "b.md").unwrap().is_some(), "b.md kept");
+    }
+
+    /// Writing a file that is executable keeps it executable.
+    #[test]
+    fn upsert_keeps_an_executable_mode() {
+        let (_tmp, vr) = open_unborn();
+        let repo = vr.git();
+        let mut builder = repo.treebuilder(None).unwrap();
+        builder
+            .insert("run.sh", repo.blob(b"echo 1").unwrap(), 0o100_755)
+            .unwrap();
+        let base = builder.write().unwrap();
+        let tree = vr
+            .build_tree(
+                Some(base),
+                &[upsert("run.sh", "echo 2"), upsert("new.md", "x")],
+            )
+            .unwrap();
+        let tree = repo.find_tree(tree).unwrap();
+        assert_eq!(
+            tree.get_path(Path::new("run.sh")).unwrap().filemode(),
+            0o100_755
+        );
+        assert_eq!(
+            tree.get_path(Path::new("new.md")).unwrap().filemode(),
+            0o100_644
+        );
     }
 
     #[test]
