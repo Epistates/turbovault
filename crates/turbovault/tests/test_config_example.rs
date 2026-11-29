@@ -31,7 +31,10 @@ fn the_example_config_starts_the_server() {
     git2::Repository::init(vault.path()).unwrap();
     assert!(EXAMPLE.contains("~/Documents/ObsidianVault") && EXAMPLE.contains("~/Vaults"));
     let config = EXAMPLE
-        .replace("~/Documents/ObsidianVault", &vault.path().display().to_string())
+        .replace(
+            "~/Documents/ObsidianVault",
+            &vault.path().display().to_string(),
+        )
         .replace("~/Vaults", &roots.path().display().to_string());
     let config_path = cache.path().join("config.yaml");
     std::fs::write(&config_path, config).unwrap();
