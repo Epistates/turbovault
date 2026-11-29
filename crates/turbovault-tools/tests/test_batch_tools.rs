@@ -1192,3 +1192,140 @@ async fn batch_paths_through_a_symlinked_folder_stay_in_the_vault() {
     assert!(temp_dir.path().join("escaped.md").is_file());
     assert!(temp_dir.path().join("climbed.md").is_file());
 }
+
+// ==================== A note named another way ====================
+
+/// Whether the filesystem under `dir` finds a name whatever its case, as the
+/// default macOS and Windows ones do.
+fn folds_case(dir: &std::path::Path) -> bool {
+    std::fs::write(dir.join("CaseProbe.tmp"), b"x").unwrap();
+    let folds = dir.join("caseprobe.tmp").exists();
+    std::fs::remove_file(dir.join("CaseProbe.tmp")).unwrap();
+    folds
+}
+
+fn edit_note(path: &str, search: &str, replace: &str) -> BatchOperation {
+    BatchOperation::EditNote {
+        path: path.into(),
+        edits: format!("<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE"),
+        expected_hash: None,
+    }
+}
+
+/// Each operation is planned from the note as it is before the batch, so two
+/// on one note must be refused. The check compared the paths as written, and
+/// `n.md` and `./n.md` both ran: the second replaced the first's edit and the
+/// batch reported both applied.
+#[tokio::test]
+async fn test_two_operations_on_one_note_under_two_spellings_collide() {
+    const TASKS: &str = "- [ ] first\n- [ ] second\n";
+    let (temp_dir, manager) = setup_vault_with_files(&[("sub/n.md", TASKS)]).await;
+    let mut second_spellings = vec!["./sub/n.md", "sub/../sub/n.md"];
+    if folds_case(temp_dir.path()) {
+        second_spellings.push("Sub/N.md");
+    }
+
+    for spelling in second_spellings {
+        let result = BatchTools::new(manager.clone())
+            .batch_execute(
+                vec![
+                    edit_note("sub/n.md", "- [ ] first", "- [x] first"),
+                    edit_note(spelling, "- [ ] second", "- [x] second"),
+                ],
+                "batch",
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success, "{spelling} was not seen as sub/n.md");
+        assert!(
+            result.errors[0].contains("intra-batch path collision"),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp_dir.path().join("sub/n.md")).unwrap(),
+            TASKS
+        );
+    }
+}
+
+/// Two notes that don't exist yet and differ only by case are one file on a
+/// filesystem that folds names: the second create would replace the first.
+#[tokio::test]
+async fn test_two_creates_that_would_be_one_file_collide() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    if !folds_case(temp_dir.path()) {
+        return;
+    }
+    let create = |path: &str, content: &str| BatchOperation::CreateNote {
+        path: path.into(),
+        content: content.into(),
+        force: None,
+    };
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![create("Topic.md", "first"), create("topic.md", "second")],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(!temp_dir.path().join("Topic.md").exists());
+}
+
+/// A batch delete refuses by default when other notes link to the note. Named
+/// in another case, the note's backlinks were not found and it was deleted.
+#[tokio::test]
+async fn test_batch_delete_by_another_case_is_refused_over_backlinks() {
+    let (temp_dir, manager) =
+        setup_vault_with_files(&[("notes/old.md", "# Old\n"), ("index.md", "See [[old]].\n")])
+            .await;
+    if !folds_case(temp_dir.path()) {
+        return;
+    }
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![BatchOperation::DeleteNote {
+                path: "Notes/Old.md".into(),
+                expected_hash: None,
+                on_backlinks: None,
+            }],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(result.errors[0].contains("index.md"), "{:?}", result.errors);
+    assert!(temp_dir.path().join("notes/old.md").exists());
+}
+
+/// A delete that strikes the links through, by a `..` path and by another
+/// case: the links are marked either way.
+#[tokio::test]
+async fn test_delete_with_stale_links_by_another_spelling_marks_the_links() {
+    let files = [("notes/old.md", "# Old\n"), ("index.md", "See [[old]].\n")];
+    let mut spellings = vec!["notes/../notes/old.md"];
+    if folds_case(TempDir::new().unwrap().path()) {
+        spellings.push("Notes/Old.md");
+    }
+
+    for spelling in spellings {
+        let (temp_dir, manager) = setup_vault_with_files(&files).await;
+        let updated = BatchTools::new(manager)
+            .delete_file_with_link_rewrite_to_stale(spelling, None, "delete")
+            .await
+            .unwrap();
+
+        assert_eq!(updated, ["index.md"], "{spelling}");
+        assert_eq!(
+            std::fs::read_to_string(temp_dir.path().join("index.md")).unwrap(),
+            "See ~~[[old]]~~.\n"
+        );
+        assert!(!temp_dir.path().join("notes/old.md").exists());
+    }
+}

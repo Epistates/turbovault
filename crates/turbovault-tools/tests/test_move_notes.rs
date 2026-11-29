@@ -254,3 +254,52 @@ async fn a_case_only_rename_on_a_git_vault_is_one_commit() {
         .unwrap();
     assert_eq!(read(&dir, "Plan.md"), "# Plan\n\nRevised.\n");
 }
+
+// ==================== A note named another way ====================
+
+const LINKED: &[(&str, &str)] = &[
+    ("notes/old.md", "# Old\n"),
+    ("index.md", "See [[old]] and [the note](notes/old.md).\n"),
+];
+
+/// The link graph keys a note by the path the scan read from disk. A move
+/// that looked the note up by the path as the caller wrote it found no
+/// backlinks for any other spelling, moved the note and rewrote nothing.
+#[tokio::test]
+async fn a_move_by_a_dot_dot_path_rewrites_links() {
+    let (dir, manager) = vault(LINKED).await;
+
+    let updated = BatchTools::new(manager)
+        .move_file_with_link_updates("notes/../notes/old.md", "notes/new.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(updated, ["index.md"]);
+    assert_eq!(
+        read(&dir, "index.md"),
+        "See [[new]] and [the note](notes/new.md).\n"
+    );
+    assert!(dir.path().join("notes/new.md").exists());
+}
+
+/// The same on a filesystem that folds names, where `Notes/Old.md` is
+/// `notes/old.md` to every other tool.
+#[tokio::test]
+async fn a_move_by_another_case_rewrites_links() {
+    let (dir, manager) = vault(LINKED).await;
+    if !folds_case(&dir) {
+        return;
+    }
+
+    let updated = BatchTools::new(manager)
+        .move_file_with_link_updates("Notes/Old.md", "notes/new.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(updated, ["index.md"]);
+    assert_eq!(
+        read(&dir, "index.md"),
+        "See [[new]] and [the note](notes/new.md).\n"
+    );
+    assert!(!dir.path().join("notes/old.md").exists());
+}

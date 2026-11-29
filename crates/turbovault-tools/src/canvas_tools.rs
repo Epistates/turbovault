@@ -94,7 +94,11 @@ impl CanvasTools {
     /// A canvas that can't be read or parsed is skipped: it points at
     /// nothing anyone can open.
     pub async fn canvases_referencing(&self, note: &str) -> Result<Vec<String>> {
-        let target = self.manager.vault_path().join(note);
+        // As the vault stores it, which is how the graph and a canvas's own
+        // file nodes name the note.
+        let target = self.manager.resolve_path(Path::new(note))?;
+        let note = self.manager.relative_path(&target);
+        let note = note.as_str();
         let graph = self.manager.link_graph_flushed().await;
         let graph = graph.read().await;
         let mut found = Vec::new();
@@ -131,7 +135,9 @@ impl CanvasTools {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, String, String)>> {
-        let from_full = self.manager.vault_path().join(from);
+        let from_full = self.manager.resolve_path(Path::new(from))?;
+        let from = self.manager.relative_path(&from_full);
+        let from = from.as_str();
         let graph = self.manager.link_graph_flushed().await;
         let graph = graph.read().await;
         let mut rewrites = Vec::new();

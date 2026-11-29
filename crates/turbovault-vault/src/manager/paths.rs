@@ -114,6 +114,20 @@ impl VaultManager {
         stored_spelling(&self.vault_path, path)
     }
 
+    /// A key that is the same for two vault-relative paths the vault's
+    /// filesystem treats as one file: the path itself where names are told
+    /// apart by case, and folded the way the filesystem compares names where
+    /// they are not. [`Self::resolve_path`] already spells an existing file
+    /// one way; this also tells whether two paths that don't exist yet would
+    /// be one file once written.
+    pub fn file_key(&self, path: &str) -> String {
+        if self.folds_names() {
+            fold_name(path)
+        } else {
+            path.to_string()
+        }
+    }
+
     /// Whether the vault's filesystem finds a name whatever its case, worked
     /// out once.
     pub(super) fn folds_names(&self) -> bool {

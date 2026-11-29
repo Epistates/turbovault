@@ -1,7 +1,7 @@
 //! Batch operation tools for coordinated multi-file operations
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use turbovault_batch::{BatchOperation, BatchResult, OperationRecord};
@@ -180,20 +180,29 @@ impl BatchTools {
 
         for (idx, op) in operations.iter().enumerate() {
             let before_changes = plan.changes.len();
-            let before = plan.touched_paths().len();
             plan = self.translate_op(plan, op).await?;
             op_spans.push(before_changes..plan.changes.len());
-            if let Some(dup) = plan
-                .touched_paths()
-                .into_iter()
-                .skip(before)
-                .find(|p| !seen_paths.insert(p.clone()))
+            // Every operation is planned from the notes as they are before
+            // the batch, so two that change one file would each overwrite
+            // the other's work. `translate_op` plans each path as the vault
+            // stores it, and the key folds what the filesystem folds, so one
+            // file is one key however the operations spelled it. An
+            // operation's own paths may share a key: a rename by case is one
+            // file under two names.
+            let mut own = Vec::new();
+            for path in plan.changes[before_changes..]
+                .iter()
+                .flat_map(Change::touched_paths)
             {
-                return Err(Error::validation_error(format!(
-                    "intra-batch path collision (turbovault-0g4.5): operation {} writes '{}', which an earlier operation in this batch already writes. A path may be mutated by at most one operation per batch — split the conflicting writes across separate batches.",
-                    idx, dup
-                )));
+                let key = self.manager.file_key(path);
+                if seen_paths.contains(&key) {
+                    return Err(Error::validation_error(format!(
+                        "intra-batch path collision (turbovault-0g4.5): operation {idx} writes '{path}', which an earlier operation in this batch already writes. A path may be mutated by at most one operation per batch, so split the conflicting writes across separate batches."
+                    )));
+                }
+                own.push(key);
             }
+            seen_paths.extend(own);
         }
 
         Ok((plan, op_spans))
@@ -300,6 +309,7 @@ impl BatchTools {
                 content,
                 force,
             } => {
+                let path = self.stored_path(path)?;
                 if force.unwrap_or(false) {
                     plan.upsert(path, content.as_bytes())
                 } else {
@@ -312,7 +322,7 @@ impl BatchTools {
                 expected_hash,
             } => upsert_expecting(
                 plan,
-                path,
+                &self.stored_path(path)?,
                 content.as_bytes().to_vec(),
                 expected_hash.as_deref(),
             ),
@@ -357,6 +367,7 @@ impl BatchTools {
                         "UpdateLinks: old_target must not be empty (str::replace(\"\", _) would insert new_target at every character boundary)",
                     ));
                 }
+                let file = &self.stored_path(file)?;
                 let current = self.read_file(file).await?;
                 let updated = current.replace(old_target, new_target);
                 upsert_expecting(plan, file, updated.into_bytes(), expected_hash.as_deref())
@@ -415,9 +426,8 @@ impl BatchTools {
         on_backlinks: Option<&str>,
     ) -> Result<ChangePlan> {
         // Not found before anything else, whatever `on_backlinks` or hash.
-        self.manager
-            .ensure_exists(std::path::Path::new(path))
-            .await?;
+        self.manager.ensure_exists(Path::new(path)).await?;
+        let path = &self.stored_path(path)?;
         Ok(match on_backlinks.unwrap_or("refuse") {
             // Bare delete — leave inbound links dangling (pre-0g4.7 behavior).
             "force" => remove_expecting(plan, path, expected_hash),
@@ -474,6 +484,7 @@ impl BatchTools {
                 let guard = in_place_guard(expected_hash);
                 return Ok(rename_in_place(plan, &ends).with_precondition(ends.from, guard));
             }
+            let (from, to) = (ends.from.as_str(), ends.to.as_str());
             let mut p = plan.remove(from).upsert(to, content.into_bytes());
             if let Some(token) = expected_hash {
                 p = p.expect_blob(from, token.to_string());
@@ -492,6 +503,7 @@ impl BatchTools {
         edits: &str,
         expected_hash: Option<&str>,
     ) -> Result<ChangePlan> {
+        let path = &self.stored_path(path)?;
         let current = self.read_file(path).await?;
         let engine = EditEngine::new();
         let blocks = engine.parse_blocks(edits)?;
@@ -515,6 +527,7 @@ impl BatchTools {
         merge: Option<bool>,
         expected_hash: Option<&str>,
     ) -> Result<ChangePlan> {
+        let path = &self.stored_path(path)?;
         let mt = crate::MetadataTools::new(Arc::clone(&self.manager));
         let fm_map: serde_json::Map<String, serde_json::Value> =
             frontmatter.clone().into_iter().collect();
@@ -540,6 +553,7 @@ impl BatchTools {
         tags: &[String],
         expected_hash: Option<&str>,
     ) -> Result<ChangePlan> {
+        let path = &self.stored_path(path)?;
         let mt = crate::MetadataTools::new(Arc::clone(&self.manager));
         let (maybe, _info) = mt.compute_manage_tags(path, operation, Some(tags)).await?;
         let new_content = match maybe {
@@ -574,6 +588,7 @@ impl BatchTools {
         fields: &std::collections::HashMap<String, String>,
         force: Option<bool>,
     ) -> Result<ChangePlan> {
+        let path = &self.stored_path(path)?;
         let engine = crate::TemplateEngine::new(Arc::clone(&self.manager));
         let (content, _info) = engine
             .compute_from_template(template_id, path, fields.clone())
@@ -703,10 +718,9 @@ impl BatchTools {
         use crate::wikilink_rewriter::wrap_links_as_stale;
 
         // Not found before anything else, whatever the hash.
-        self.manager
-            .ensure_exists(std::path::Path::new(path))
-            .await?;
-        let target_full = self.manager.vault_path().join(path);
+        self.manager.ensure_exists(Path::new(path)).await?;
+        let target_full = self.manager.resolve_path(Path::new(path))?;
+        let path = &self.manager.relative_path(&target_full);
         let backlink_paths = {
             let lg = self.manager.link_graph_flushed().await;
             let graph = lg.read().await;
@@ -749,15 +763,25 @@ impl BatchTools {
         Ok((plan, updated))
     }
 
+    /// `path` as the vault stores it: vault-relative, with `.` and `..`
+    /// worked out and each name spelled the way the filesystem has it. The
+    /// link graph, the plan and the collision check all key a note by this
+    /// path, so a note named another way (`Notes/Old.md` for `notes/old.md`,
+    /// `x/../old.md`) is still the same note to all three.
+    fn stored_path(&self, path: &str) -> Result<String> {
+        let resolved = self.manager.resolve_path(Path::new(path))?;
+        Ok(self.manager.relative_path(&resolved))
+    }
+
     /// Resolve the two ends of a move. Both come back as the vault stores
     /// them, so the plan, the link graph lookup and the link rewriter all
     /// name the note the same way. A destination that is the source itself
     /// is refused.
     fn move_ends(&self, from: &str, to: &str) -> Result<MoveEnds> {
-        let from_full = self.manager.resolve_path(std::path::Path::new(from))?;
+        let from_full = self.manager.resolve_path(Path::new(from))?;
         let target = self
             .manager
-            .resolve_move_target(&from_full, std::path::Path::new(to))?;
+            .resolve_move_target(&from_full, Path::new(to))?;
         Ok(MoveEnds {
             from: self.manager.relative_path(&from_full),
             to: self.manager.relative_path(&target.path),
@@ -804,7 +828,7 @@ impl BatchTools {
             let lg = self.manager.link_graph_flushed().await;
             let graph = lg.read().await;
             graph
-                .backlinks(&self.manager.vault_path().join(path))
+                .backlinks(&self.manager.resolve_path(Path::new(path))?)
                 .map_err(|e| Error::other(format!("backlink lookup: {}", e)))?
                 .into_iter()
                 .map(|(p, _)| p)
