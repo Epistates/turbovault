@@ -203,8 +203,8 @@ pub use diff_tools::{DiffResult, DiffSummary, DiffTools};
 pub use duplicate_tools::{CompareResult, DuplicateGroup, DuplicateTools};
 pub use export_tools::ExportTools;
 pub use file_tools::{
-    FileTools, NoteInfo, SectionSlice, SliceResult, SliceSpec, WriteMode, obsidian_uri,
-    slice_content,
+    FileTools, NoteInfo, SectionSlice, SliceResult, SliceSpec, WriteMode, WrittenNote,
+    obsidian_uri, slice_content,
 };
 pub use graph_tools::{BrokenLinkInfo, GraphTools, HealthInfo};
 pub use grounding::{GroundingAnalysis, GroundingTools, UngroundedNote, UngroundedReport};

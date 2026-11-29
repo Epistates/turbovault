@@ -1721,3 +1721,83 @@ async fn test_a_batch_tag_op_that_changes_nothing_succeeds_and_leaves_the_note()
         );
     }
 }
+
+/// Frontmatter and tag changes report the note's hash afterwards, whether
+/// or not they wrote, so the next change can be held to it without a read.
+#[tokio::test]
+async fn test_frontmatter_and_tag_changes_return_the_hash_a_read_would_report() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("n.md");
+    std::fs::write(&path, "---\nstatus: draft\ntags: [work]\n---\nBody\n").unwrap();
+    let tools = MetadataTools::new(manager.clone());
+    let hash_on_disk = || manager.hash_bytes(&std::fs::read(&path).unwrap()).unwrap();
+
+    let updated = tools
+        .update_frontmatter(
+            "n.md",
+            patch(serde_json::json!({"status": "done"})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["status"], "updated");
+    assert_eq!(updated["hash"], hash_on_disk());
+
+    // Held to the hash the last change returned.
+    let tagged = tools
+        .manage_tags(
+            "n.md",
+            "add",
+            Some(&["urgent".to_string()]),
+            Precondition::ExpectBlob(updated["hash"].as_str().unwrap().to_string()),
+            "tags",
+        )
+        .await
+        .unwrap();
+    assert_eq!(tagged["status"], "updated");
+    assert_eq!(tagged["hash"], hash_on_disk());
+    assert_ne!(tagged["hash"], updated["hash"]);
+
+    // A call that changes nothing reports the hash the note has.
+    let unchanged = tools
+        .update_frontmatter(
+            "n.md",
+            patch(serde_json::json!({"status": "done"})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged["status"], "unchanged");
+    assert_eq!(unchanged["hash"], tagged["hash"]);
+    let unchanged = tools
+        .manage_tags(
+            "n.md",
+            "remove",
+            Some(&["nonexistent".to_string()]),
+            Precondition::ExpectExists,
+            "tags",
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged["status"], "unchanged");
+    assert_eq!(unchanged["hash"], tagged["hash"]);
+
+    // The compute variants report the hash the note will have once their
+    // content is written.
+    let (content, info) = tools
+        .compute_update_frontmatter(
+            "n.md",
+            patch(serde_json::json!({"status": "archived"})),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        info["hash"],
+        manager.hash_bytes(content.as_bytes()).unwrap()
+    );
+}

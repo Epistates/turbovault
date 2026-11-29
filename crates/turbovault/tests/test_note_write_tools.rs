@@ -312,6 +312,159 @@ async fn edit_note_returns_a_small_unified_diff_on_a_dry_run_and_on_the_edit() {
     );
 }
 
+// ==================== The hash a write returns ====================
+
+/// The `hash` read_note reports for `chain.md`.
+async fn read_hash(server: &ObsidianMcpServer) -> Value {
+    call(server, "read_note", json!({"path": "chain.md"})).await["data"]["hash"].clone()
+}
+
+/// Every write returns the note's new `hash`, the value read_note reports,
+/// so a run of changes to one note needs no read between them.
+async fn each_write_returns_the_hash_for_the_next(server: &ObsidianMcpServer, message: bool) {
+    let with_message = |mut arguments: Value, tool: &str| {
+        if message {
+            arguments["commit_message"] = json!(format!("{tool} chain.md"));
+        }
+        arguments
+    };
+    let written = call(
+        server,
+        "write_note",
+        with_message(
+            json!({"path": "chain.md", "content": "---\nstatus: draft\n---\n# Chain\n\nFirst line.\n"}),
+            "write_note",
+        ),
+    )
+    .await;
+    assert_eq!(written["data"]["hash"], read_hash(server).await);
+
+    let appended = call(
+        server,
+        "write_note",
+        with_message(
+            json!({
+                "path": "chain.md",
+                "content": "Second line.",
+                "mode": "append",
+                "expected_hash": written["data"]["hash"],
+            }),
+            "write_note",
+        ),
+    )
+    .await;
+    assert_eq!(appended["data"]["hash"], read_hash(server).await);
+    assert_ne!(appended["data"]["hash"], written["data"]["hash"]);
+
+    let edit = json!({
+        "path": "chain.md",
+        "edits": block("First line.", "First line, edited."),
+        "expected_hash": appended["data"]["hash"],
+    });
+    let mut dry_run = edit.clone();
+    dry_run["dry_run"] = json!(true);
+    let preview = call(server, "edit_note", with_message(dry_run, "edit_note")).await;
+    assert_eq!(
+        preview["data"]["hash"], appended["data"]["hash"],
+        "a dry run leaves the note, and its hash, as they were"
+    );
+    let edited = call(server, "edit_note", with_message(edit, "edit_note")).await;
+    assert_eq!(edited["data"]["hash"], read_hash(server).await);
+    assert_eq!(edited["data"]["hash"], edited["data"]["new_hash"]);
+    assert_eq!(edited["data"]["hash"], preview["data"]["new_hash"]);
+
+    let updated = call(
+        server,
+        "update_frontmatter",
+        with_message(
+            json!({
+                "path": "chain.md",
+                "frontmatter": {"status": "done"},
+                "expected_hash": edited["data"]["hash"],
+            }),
+            "update_frontmatter",
+        ),
+    )
+    .await;
+    assert_eq!(updated["data"]["hash"], read_hash(server).await);
+
+    let tagged = call(
+        server,
+        "manage_tags",
+        with_message(
+            json!({
+                "path": "chain.md",
+                "operation": "add",
+                "tags": ["chained"],
+                "expected_hash": updated["data"]["hash"],
+            }),
+            "manage_tags",
+        ),
+    )
+    .await;
+    assert_eq!(tagged["data"]["hash"], read_hash(server).await);
+
+    // A hash from earlier in the chain is stale now, for every write tool.
+    let (text, category) = call_failure(
+        server,
+        "manage_tags",
+        json!({
+            "path": "chain.md",
+            "operation": "add",
+            "tags": ["late"],
+            "expected_hash": updated["data"]["hash"],
+            "commit_message": "late",
+        }),
+    )
+    .await;
+    assert_eq!(category, "conflict", "{text}");
+
+    // get_notes_info reports the same hash on request, and only then.
+    let info = call(
+        server,
+        "get_notes_info",
+        json!({"paths": ["chain.md", "missing.md"], "include_hash": true}),
+    )
+    .await;
+    assert_eq!(info["data"][0]["hash"], tagged["data"]["hash"]);
+    assert!(info["data"][1].get("hash").is_none());
+    let info = call(server, "get_notes_info", json!({"paths": ["chain.md"]})).await;
+    assert!(info["data"][0].get("hash").is_none());
+}
+
+#[tokio::test]
+async fn each_write_returns_the_hash_for_the_next_on_a_plain_folder_vault() {
+    let (_temp, server) = vault_with_notes(&[]).await;
+    each_write_returns_the_hash_for_the_next(&server, false).await;
+}
+
+/// On a Git-backed vault the hash is a Git blob id, as it is for read_note.
+#[tokio::test]
+#[serial_test::serial]
+async fn each_write_returns_the_hash_for_the_next_on_a_git_vault() {
+    let (_temp, server) = git_vault_requiring_commit_messages().await;
+    each_write_returns_the_hash_for_the_next(&server, true).await;
+    let read = call(&server, "read_note", json!({"path": "chain.md"})).await;
+    assert_eq!(read["data"]["hash"].as_str().unwrap().len(), 40);
+}
+
+/// get_notes_info lists a file it can't read as a note without a hash.
+#[tokio::test]
+async fn get_notes_info_omits_the_hash_of_a_file_that_is_not_text() {
+    let (temp, server) = vault_with_notes(&[("note.md", "# Note\n")]).await;
+    std::fs::write(temp.path().join("latin1.md"), b"Caf\xe9\n").unwrap();
+
+    let info = call(
+        &server,
+        "get_notes_info",
+        json!({"paths": ["note.md", "latin1.md"], "include_hash": true}),
+    )
+    .await;
+    assert!(info["data"][0]["hash"].is_string());
+    assert_eq!(info["data"][1]["exists"], true);
+    assert!(info["data"][1].get("hash").is_none());
+}
+
 // ==================== Commit messages ====================
 
 /// A Git-backed vault that requires a commit message, holding `PLAN` in

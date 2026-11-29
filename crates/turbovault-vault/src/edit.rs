@@ -62,9 +62,13 @@ pub struct SearchReplaceBlock {
 pub struct EditResult {
     /// Whether edits were applied successfully
     pub success: bool,
-    /// Old content hash (SHA-256)
+    /// Hash of the content before the edit. The engine computes a SHA-256;
+    /// `VaultManager::edit_file` reports the vault backend's own version
+    /// token instead (a Git blob id on a Git-backed vault), the value a read
+    /// returns and a write accepts as `expected_hash`.
     pub old_hash: String,
-    /// New content hash (SHA-256)
+    /// Hash of the content after the edit, in the same form as `old_hash`.
+    /// On a dry run it is the hash the note would have.
     pub new_hash: String,
     /// Number of blocks successfully applied
     pub blocks_applied: usize,

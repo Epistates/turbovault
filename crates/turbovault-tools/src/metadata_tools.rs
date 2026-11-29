@@ -200,12 +200,13 @@ impl MetadataTools {
             message,
             |existing| {
                 let content = existing.ok_or_else(|| Error::file_not_found(path))?;
-                Ok(
-                    match updated_frontmatter(path, content, frontmatter.clone(), merge)? {
-                        (Some(content), report) => Change::Write { content, report },
-                        (None, report) => Change::Unchanged(report),
-                    },
-                )
+                let (updated, report) =
+                    updated_frontmatter(path, content, frontmatter.clone(), merge)?;
+                let report = self.with_hash(report, updated.as_deref().unwrap_or(content))?;
+                Ok(match updated {
+                    Some(content) => Change::Write { content, report },
+                    None => Change::Unchanged(report),
+                })
             },
         )
         .await
@@ -226,7 +227,9 @@ impl MetadataTools {
         let file_path = PathBuf::from(path);
         let content = self.manager.read_file(&file_path).await?;
         let (updated, info) = updated_frontmatter(path, &content, frontmatter, merge)?;
-        Ok((updated.unwrap_or(content), info))
+        let content = updated.unwrap_or(content);
+        let info = self.with_hash(info, &content)?;
+        Ok((content, info))
     }
 
     /// Manage tags on a note (add, remove, list)
@@ -252,9 +255,12 @@ impl MetadataTools {
             message,
             |existing| {
                 let content = existing.ok_or_else(|| Error::file_not_found(path))?;
-                Ok(match managed_tags(path, content, operation, tags)? {
-                    (Some(content), report) => Change::Write { content, report },
-                    (None, report) => Change::Unchanged(report),
+                let (updated, report) = managed_tags(path, content, operation, tags)?;
+                let report =
+                    self.with_tags_hash(report, operation, updated.as_deref().unwrap_or(content))?;
+                Ok(match updated {
+                    Some(content) => Change::Write { content, report },
+                    None => Change::Unchanged(report),
                 })
             },
         )
@@ -273,7 +279,28 @@ impl MetadataTools {
     ) -> Result<(Option<String>, Value)> {
         let file_path = PathBuf::from(path);
         let content = self.manager.read_file(&file_path).await?;
-        managed_tags(path, &content, operation, tags)
+        let (updated, info) = managed_tags(path, &content, operation, tags)?;
+        let info = self.with_tags_hash(info, operation, updated.as_deref().unwrap_or(&content))?;
+        Ok((updated, info))
+    }
+
+    /// [`Self::with_hash`] for a tag operation. Listing is a read of the
+    /// tags, not a change to the note, and its result is the tags alone.
+    fn with_tags_hash(&self, report: Value, operation: &str, content: &str) -> Result<Value> {
+        if operation == "list" {
+            Ok(report)
+        } else {
+            self.with_hash(report, content)
+        }
+    }
+
+    /// `report` with `hash`: the version token of the note once it holds
+    /// `content`, in the form this vault's backend uses. It is what a read
+    /// of the note then reports, so the caller's next change can pass it as
+    /// `expected_hash` without reading the note again.
+    fn with_hash(&self, mut report: Value, content: &str) -> Result<Value> {
+        report["hash"] = json!(self.manager.hash_bytes(content.as_bytes())?);
+        Ok(report)
     }
 
     /// Get metadata value from a file by key (supports dot notation for nested keys)

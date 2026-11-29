@@ -44,6 +44,9 @@ struct FrontmatterUpdate {
     keys_set: Vec<String>,
     /// The top-level keys that were removed.
     keys_removed: Vec<String>,
+    /// The note's `hash` now, as read_note would report it. The next change
+    /// to the note can pass it as `expected_hash` without another read.
+    hash: String,
 }
 
 /// What `manage_tags` returns: the frontmatter tags the note has afterwards.
@@ -57,6 +60,9 @@ struct TagsChanged {
     /// tag to remove was, and nothing was written; or `no_frontmatter` for a
     /// remove from a note without any.
     status: String,
+    /// The note's `hash` now, as read_note would report it. The next change
+    /// to the note can pass it as `expected_hash` without another read.
+    hash: String,
 }
 
 /// One note as `get_notes_info` reports it.
@@ -72,6 +78,11 @@ struct NoteDetails {
     /// The note's tags, when asked for with `include_tags`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tags: Option<NoteTags>,
+    /// The note's `hash`, as read_note would report it, when asked for with
+    /// `include_hash`. Absent for a file that can't be read as a note: one
+    /// that isn't text, or is over the size limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -169,7 +180,7 @@ impl MetadataProvider {
         )]
         merge: Option<bool>,
         #[description(
-            "The note's `hash` from your last read_note; the change is refused if the note changed since. Omit to change whatever is there now."
+            "The note's `hash` from your last read_note of it or write to it; the change is refused if the note changed since. Omit to change whatever is there now."
         )]
         expected_hash: Option<String>,
         #[description(
@@ -247,7 +258,7 @@ impl MetadataProvider {
         )]
         tags: Vec<String>,
         #[description(
-            "The note's `hash` from your last read_note; the change is refused if the note changed since. Omit to change whatever is there now."
+            "The note's `hash` from your last read_note of it or write to it; the change is refused if the note changed since. Omit to change whatever is there now."
         )]
         expected_hash: Option<String>,
         #[description(
@@ -310,7 +321,7 @@ impl MetadataProvider {
 
     /// Lightweight facts about several notes, without reading their content.
     #[tool(
-        description = "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`) and the note's tags (`include_tags`). Use read_note for a note's full content and frontmatter.",
+        description = "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`), the note's tags (`include_tags`) and its `hash` for a write's expected_hash (`include_hash`). Use read_note for a note's full content and frontmatter.",
         title = "Get Notes Info",
         tags = ["read"],
         read_only = true,
@@ -333,15 +344,18 @@ impl MetadataProvider {
             "Also list each note's tags: its frontmatter tags and inline #tags. Default false."
         )]
         include_tags: Option<bool>,
+        #[description(
+            "Also return each note's `hash`, the value read_note reports and the write tools take as expected_hash. Use it to change several notes safely without reading each one. Default false."
+        )]
+        include_hash: Option<bool>,
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
-        let infos = FileTools::new(manager.clone())
-            .get_notes_info(&paths)
-            .await
-            .map_err(to_mcp_error)?;
+        let files = FileTools::new(manager.clone());
+        let infos = files.get_notes_info(&paths).await.map_err(to_mcp_error)?;
         let metadata = MetadataTools::new(manager);
         let keys = frontmatter_keys.unwrap_or_default();
         let include_tags = include_tags.unwrap_or(false);
+        let include_hash = include_hash.unwrap_or(false);
 
         let mut results = Vec::with_capacity(infos.len());
         for info in infos {
@@ -383,10 +397,18 @@ impl MetadataProvider {
             } else {
                 (None, None)
             };
+            // A file that can't be read as a note has no hash a write could
+            // be held to, so it is listed without one.
+            let hash = if include_hash && info.exists {
+                files.note_hash(&info.path).await.ok()
+            } else {
+                None
+            };
             results.push(NoteDetails {
                 info,
                 frontmatter,
                 tags,
+                hash,
             });
         }
 

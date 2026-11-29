@@ -38,6 +38,17 @@ impl WriteMode {
     }
 }
 
+/// What a write left at a note's path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WrittenNote {
+    /// The note's version token after the write: what a read of it would
+    /// report as its `hash`, in the form the vault's backend uses. The next
+    /// change to the note can pass it as `expected_hash` without reading the
+    /// note again.
+    pub hash: String,
+}
+
 /// Lightweight note metadata (no content read)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -381,7 +392,8 @@ impl FileTools {
         self.manager.read_file(&file_path).await
     }
 
-    /// Write a file to the vault with mode support (creates directories as needed)
+    /// Write a note to the vault, whole or added to its start or end, and
+    /// say what version of the note that left (creates directories as needed).
     ///
     /// `message` is the commit subject the underlying `VaultManager` write
     /// carries: on a git-backed vault it becomes the commit subject; direct
@@ -395,20 +407,22 @@ impl FileTools {
     /// the write is worked out again if another change lands first, so
     /// parallel appends to one note all land. A caller's own `ExpectBlob` is
     /// used as it is, and a mismatch is returned to them.
-    pub async fn write_file_with_mode(
+    pub async fn write_note(
         &self,
         path: &str,
         content: &str,
         mode: WriteMode,
         precondition: Precondition,
         message: &str,
-    ) -> Result<()> {
+    ) -> Result<WrittenNote> {
         let file_path = PathBuf::from(path);
         if mode == WriteMode::Overwrite {
-            return self
-                .manager
+            self.manager
                 .write_file(&file_path, content, precondition, message)
-                .await;
+                .await?;
+            return Ok(WrittenNote {
+                hash: self.manager.hash_bytes(content.as_bytes())?,
+            });
         }
 
         read_modify_write(
@@ -423,13 +437,39 @@ impl FileTools {
                     WriteMode::Prepend => prepended(existing, content),
                     _ => format!("{existing}\n{content}"),
                 };
+                let written = WrittenNote {
+                    hash: self.manager.hash_bytes(combined.as_bytes())?,
+                };
                 Ok(Change::Write {
                     content: combined,
-                    report: (),
+                    report: written,
                 })
             },
         )
         .await
+    }
+
+    /// [`Self::write_note`] for a caller that has no use for the note's new
+    /// version.
+    pub async fn write_file_with_mode(
+        &self,
+        path: &str,
+        content: &str,
+        mode: WriteMode,
+        precondition: Precondition,
+        message: &str,
+    ) -> Result<()> {
+        self.write_note(path, content, mode, precondition, message)
+            .await
+            .map(|_| ())
+    }
+
+    /// The version token of the note at `path` as it is now: what a read
+    /// reports as its `hash` and a write accepts as `expected_hash`, in the
+    /// form this vault's backend uses.
+    pub async fn note_hash(&self, path: &str) -> Result<String> {
+        let content = self.read_file(path).await?;
+        self.manager.hash_bytes(content.as_bytes())
     }
 
     /// Write a file to the vault (creates directories as needed) - backward compatible

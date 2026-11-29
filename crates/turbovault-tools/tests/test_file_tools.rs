@@ -1015,3 +1015,66 @@ async fn test_append_with_a_stale_hash_is_refused() {
         "# Log\n- written since\n"
     );
 }
+
+/// A write says what version of the note it left, so the next change can be
+/// held to it without reading the note again.
+#[tokio::test]
+async fn test_write_note_returns_the_hash_a_read_would_report() {
+    use turbovault_tools::WriteMode;
+
+    let (temp_dir, manager) = setup_test_vault().await;
+    let tools = FileTools::new(manager.clone());
+    let path = temp_dir.path().join("n.md");
+
+    for (mode, content, precondition) in [
+        (
+            WriteMode::Overwrite,
+            "---\ntitle: N\n---\nBody\n",
+            Precondition::ExpectAbsent,
+        ),
+        (WriteMode::Append, "- appended", Precondition::ExpectExists),
+        (
+            WriteMode::Prepend,
+            "> prepended",
+            Precondition::ExpectExists,
+        ),
+        (WriteMode::Overwrite, "Replaced\n", Precondition::Blind),
+    ] {
+        let written = tools
+            .write_note("n.md", content, mode, precondition, "write")
+            .await
+            .unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(
+            written.hash,
+            manager.hash_bytes(&on_disk).unwrap(),
+            "{mode:?}"
+        );
+        assert_eq!(written.hash, tools.note_hash("n.md").await.unwrap());
+
+        // The hash is good for the next write, and only for the next one.
+        tools
+            .write_note(
+                "n.md",
+                "\n",
+                WriteMode::Append,
+                Precondition::ExpectBlob(written.hash.clone()),
+                "write",
+            )
+            .await
+            .unwrap();
+        let stale = tools
+            .write_note(
+                "n.md",
+                "\n",
+                WriteMode::Append,
+                Precondition::ExpectBlob(written.hash),
+                "write",
+            )
+            .await;
+        assert!(
+            matches!(stale, Err(turbovault_core::Error::ConcurrencyError { .. })),
+            "{stale:?}"
+        );
+    }
+}
