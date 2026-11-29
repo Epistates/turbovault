@@ -140,9 +140,10 @@ pub fn concept_id(bundle_root: &Path, path: &Path) -> String {
 /// - **Relative** (`./other.md`, `../x.md`) — `.`/`..` segments dropped.
 ///
 /// Any `#heading` / `#^block` fragment is removed, the `.md` suffix is stripped,
-/// and the result is lowercased into `/`-joined path components for
-/// suffix-matching. Returns `None` for external URLs, pure anchors, or empty
-/// targets (nothing a vault file could resolve to).
+/// and the result is folded ([`crate::fold_link_name`]: lowercased, Unicode
+/// NFC) into `/`-joined path components for suffix-matching. Returns `None`
+/// for external URLs, pure anchors, or empty targets (nothing a vault file
+/// could resolve to).
 ///
 /// # Examples
 /// ```
@@ -169,8 +170,8 @@ pub fn normalize_link_target(target: &str) -> Option<Vec<String>> {
         .split(['/', '\\'])
         .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
         .map(|seg| {
-            let lower = seg.to_lowercase();
-            lower.strip_suffix(".md").unwrap_or(&lower).to_string()
+            let folded = crate::fold_link_name(seg);
+            folded.strip_suffix(".md").unwrap_or(&folded).to_string()
         })
         .collect();
 
@@ -441,6 +442,11 @@ mod tests {
         assert_eq!(
             normalize_link_target("\\tables\\orders.md"),
             Some(vec!["tables".to_string(), "orders".to_string()])
+        );
+        // A name is the same name whichever way its accents are encoded.
+        assert_eq!(
+            normalize_link_target("Notes/Cafe\u{301}.md"),
+            normalize_link_target("notes/CAF\u{c9}")
         );
     }
 

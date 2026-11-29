@@ -85,6 +85,32 @@ pub fn is_external_target(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+/// A file, folder or alias name in the form link resolution compares names
+/// in: lowercased, and in Unicode NFC.
+///
+/// A link names a note whatever its case, as in Obsidian. It also names it
+/// whichever way its accents are encoded: macOS and iCloud Drive often store
+/// `é` in a file name as `e` followed by a combining accent, while a
+/// keyboard types the single character, and the two look the same.
+///
+/// ```
+/// use turbovault_core::fold_link_name;
+///
+/// assert_eq!(fold_link_name("Projects"), "projects");
+/// // One character for the é, or an e and a combining accent.
+/// assert_eq!(fold_link_name("Caf\u{e9}"), fold_link_name("Cafe\u{301}"));
+/// ```
+pub fn fold_link_name(name: &str) -> String {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+
+    let lower = name.to_lowercase();
+    if is_nfc_quick(lower.chars()) == IsNormalized::Yes {
+        lower
+    } else {
+        lower.nfc().collect()
+    }
+}
+
 /// The content hash TurboVault hands out for a note: lowercase hex SHA-256 of
 /// its Unicode NFC form. It is the `expected_hash` a Direct-backed write
 /// checks, the hash `read_note` reports, the before/after hash on an audit
