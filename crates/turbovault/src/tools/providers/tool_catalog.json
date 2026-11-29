@@ -5704,7 +5704,7 @@
       "readOnlyHint": false,
       "title": "Move File"
     },
-    "description": "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is replaced. To move a note, prefer move_note, which never replaces a note unless asked to.",
+    "description": "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. To move a note, use move_note.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5723,6 +5723,13 @@
         "confirm_to": {
           "description": "The same path as `to`, repeated to confirm the move.",
           "type": "string"
+        },
+        "dest_expected_hash": {
+          "description": "What must be at the destination. Default `absent`, so an existing file is never replaced; a file's hash allows replacing that exact version, and `blind` replaces anything.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "expected_hash": {
           "description": "The file's hash from your last read; the move is refused if it changed since. Omit to move whatever is there now.",

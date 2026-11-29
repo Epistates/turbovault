@@ -440,7 +440,7 @@ impl MetadataProvider {
 
     /// Move any file within vault (binary-safe, confirmation-protected)
     #[tool(
-        description = "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is replaced. To move a note, prefer move_note, which never replaces a note unless asked to.",
+        description = "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. To move a note, use move_note.",
         title = "Move File",
         tags = ["write"],
         read_only = false,
@@ -450,7 +450,7 @@ impl MetadataProvider {
         output_schema = StandardResponse<MovedPayload>,
     )]
     // Each argument is one of the tool's MCP parameters; the macro reads the
-    // input schema from this signature.
+    // input schema from this signature, and passes the request as `ctx`.
     #[allow(clippy::too_many_arguments)]
     async fn move_file(
         &self,
@@ -467,6 +467,10 @@ impl MetadataProvider {
         )]
         expected_hash: Option<String>,
         #[description(
+            "What must be at the destination. Default `absent`, so an existing file is never replaced; a file's hash allows replacing that exact version, and `blind` replaces anything."
+        )]
+        dest_expected_hash: Option<String>,
+        #[description(
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the paths."
         )]
         commit_message: Option<String>,
@@ -474,6 +478,7 @@ impl MetadataProvider {
             "Rewrite the links and embeds that point at the file, in notes and canvases, so they follow it. Default true; false leaves them pointing at the old path."
         )]
         update_backlinks: Option<bool>,
+        ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
         // Safety: confirmations must match
         if from != confirm_from {
@@ -491,17 +496,25 @@ impl MetadataProvider {
 
         let vault_name = self.get_active_vault_name().await?;
         let manager = self.get_active_vault_manager().await?;
+        self.confirm_move_replacing(
+            ctx,
+            &manager,
+            &vault_name,
+            &from,
+            &to,
+            dest_expected_hash.as_deref(),
+        )
+        .await?;
         let message = self
             .resolve_commit_message(commit_message, || format!("move_file {from} -> {to}"))
             .await?;
         let updated_sources = if update_backlinks.unwrap_or(true) {
-            // `blind`: this tool replaces whatever is at the destination.
             let updated = BatchTools::new(manager)
                 .move_file_with_link_updates(
                     &from,
                     &to,
                     expected_hash.as_deref(),
-                    Some("blind"),
+                    dest_expected_hash.as_deref(),
                     &message,
                 )
                 .await
@@ -513,7 +526,10 @@ impl MetadataProvider {
                     &from,
                     &to,
                     turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
-                    turbovault_core::Precondition::Blind,
+                    turbovault_core::Precondition::from_wire(
+                        dest_expected_hash.as_deref(),
+                        turbovault_core::Precondition::ExpectAbsent,
+                    ),
                     &message,
                 )
                 .await

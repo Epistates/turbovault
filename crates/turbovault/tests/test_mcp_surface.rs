@@ -572,6 +572,80 @@ async fn a_replacing_move_asks_and_a_plain_one_does_not() {
     );
 }
 
+fn move_file_args(from: &str, to: &str) -> Value {
+    json!({"from": from, "to": to, "confirm_from": from, "confirm_to": to})
+}
+
+/// move_file used to replace whatever was at the destination without a word.
+/// It keeps move_note's guard: a taken destination is refused unless
+/// dest_expected_hash allows it, and then the user is asked.
+#[tokio::test]
+async fn move_file_never_replaces_a_file_unless_asked_to_and_confirmed() {
+    let (vault, server) = server_with_vault().await;
+    std::fs::write(vault.path().join("other.png"), b"other").unwrap();
+    let session = RecordingSession::eliciting(json!({"action": "decline"}));
+    let ctx = context(&session);
+
+    let refused = server
+        .call_tool(
+            "move_file",
+            move_file_args("picture.png", "other.png"),
+            &ctx,
+        )
+        .await;
+    let refused = match refused {
+        Ok(result) => result.is_error(),
+        Err(_) => true,
+    };
+    assert!(refused, "a taken destination is refused by default");
+    assert!(session.requests.lock().unwrap().is_empty(), "nobody asked");
+    assert_eq!(
+        std::fs::read(vault.path().join("other.png")).unwrap(),
+        b"other"
+    );
+
+    let mut replacing = move_file_args("picture.png", "other.png");
+    replacing["dest_expected_hash"] = json!("blind");
+    let declined = server.call_tool("move_file", replacing.clone(), &ctx).await;
+    let declined = match declined {
+        Ok(result) => result.is_error(),
+        Err(_) => true,
+    };
+    assert!(declined);
+    {
+        let requests = session.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "replacing asks");
+        assert!(
+            requests[0].1["message"]
+                .as_str()
+                .unwrap()
+                .contains("replacing the file already at `other.png`")
+        );
+    }
+    assert!(vault.path().join("picture.png").exists(), "nothing changed");
+    assert_eq!(
+        std::fs::read(vault.path().join("other.png")).unwrap(),
+        b"other"
+    );
+
+    let accepted =
+        RecordingSession::eliciting(json!({"action": "accept", "content": {"confirm": true}}));
+    let result = server
+        .call_tool("move_file", replacing, &context(&accepted))
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error(),
+        "{}",
+        result.first_text().unwrap_or_default()
+    );
+    assert!(!vault.path().join("picture.png").exists());
+    assert_eq!(
+        std::fs::read(vault.path().join("other.png")).unwrap(),
+        [0x89, b'P', b'N', b'G']
+    );
+}
+
 #[tokio::test]
 async fn a_batch_asks_before_it_deletes_and_a_declined_one_changes_nothing() {
     let (vault, server) = server_with_vault().await;

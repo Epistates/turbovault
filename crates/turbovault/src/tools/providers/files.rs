@@ -558,23 +558,15 @@ impl FileProvider {
     ) -> McpResult<serde_json::Value> {
         let vault_name = self.get_active_vault_name().await?;
         let manager = self.get_active_vault_manager().await?;
-        // Moving onto a note that's there replaces it, which the caller asked
-        // for with dest_expected_hash; the user is asked too.
-        let replaces = dest_expected_hash
-            .as_deref()
-            .is_some_and(|token| token != "absent")
-            && manager
-                .resolve_path(std::path::Path::new(&to))
-                .is_ok_and(|resolved| resolved.exists());
-        if replaces {
-            self.confirm_destructive(
-                ctx,
-                format!(
-                    "Move `{from}` to `{to}` in the vault `{vault_name}`, replacing the note already at `{to}`?"
-                ),
-            )
-            .await?;
-        }
+        self.confirm_move_replacing(
+            ctx,
+            &manager,
+            &vault_name,
+            &from,
+            &to,
+            dest_expected_hash.as_deref(),
+        )
+        .await?;
         let is_git = self.active_vault_is_git().await?;
         let message = self
             .resolve_commit_message(commit_message, || format!("move_note {from} -> {to}"))

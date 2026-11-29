@@ -923,6 +923,41 @@ impl CoreToolHandler {
         }
     }
 
+    /// Ask the user to confirm a move onto a path that is taken, when the
+    /// caller allowed replacing what is there (`dest_expected_hash` other
+    /// than `absent`). A move that can't replace anything asks nothing.
+    pub(super) async fn confirm_move_replacing(
+        &self,
+        ctx: &RequestContext,
+        manager: &VaultManager,
+        vault_name: &str,
+        from: &str,
+        to: &str,
+        dest_expected_hash: Option<&str>,
+    ) -> McpResult<()> {
+        let allowed = dest_expected_hash.is_some_and(|token| token != "absent");
+        let taken = || {
+            manager
+                .resolve_path(std::path::Path::new(to))
+                .is_ok_and(|resolved| resolved.exists())
+        };
+        if !allowed || !taken() {
+            return Ok(());
+        }
+        let what = if turbovault_core::is_note(std::path::Path::new(to)) {
+            "note"
+        } else {
+            "file"
+        };
+        self.confirm_destructive(
+            ctx,
+            format!(
+                "Move `{from}` to `{to}` in the vault `{vault_name}`, replacing the {what} already at `{to}`?"
+            ),
+        )
+        .await
+    }
+
     /// Lifecycle tools that check paths against this server's root policy.
     pub(super) fn lifecycle_tools(&self) -> VaultLifecycleTools {
         VaultLifecycleTools::new(self.multi_vault_mgr.clone())
