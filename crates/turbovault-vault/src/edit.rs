@@ -36,6 +36,8 @@
 //!
 //! This tolerates minor LLM errors while remaining safe.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use turbovault_core::{Error, Result};
 
@@ -254,8 +256,13 @@ impl EditEngine {
                         ));
                     }
                 }
-                Err(e) => {
-                    return Err(Error::Other(format!("Block {} failed: {}", idx + 1, e)));
+                // A block that can't be applied is something for the caller
+                // to fix in the block, not a fault in the server.
+                Err(reason) => {
+                    return Err(Error::validation_error(format!(
+                        "Block {} failed: {reason}",
+                        idx + 1
+                    )));
                 }
             }
         }
@@ -300,25 +307,60 @@ impl EditEngine {
         ))
     }
 
-    /// Find and replace using cascading fuzzy matching strategies
+    /// Find and replace using cascading fuzzy matching strategies.
+    ///
+    /// The error is the reason the block can't be applied, worded for the
+    /// caller that wrote it.
     fn find_and_replace(
         &self,
         content: &str,
         search: &str,
         replace: &str,
-    ) -> Result<(String, MatchType)> {
+    ) -> std::result::Result<(String, MatchType), String> {
+        // SEARCH text names the passage to change. With none there is no
+        // passage: an empty search used to match at byte 0, which put the
+        // replacement in front of the note's frontmatter and on its first
+        // line, and one of only spaces matched whichever blank line the
+        // whitespace-insensitive strategy came to first.
+        if search.trim().is_empty() {
+            return Err(
+                "the SEARCH text is empty, so there is no passage to change. To add text to \
+                 a note, use write_note with mode `append` or `prepend`. To insert text at a \
+                 particular place, put the line it should follow in SEARCH, and that line \
+                 followed by the new text in REPLACE"
+                    .to_string(),
+            );
+        }
+
         // Every strategy refuses a search that matches in more than one place
         // rather than editing whichever came first: the caller named one
         // passage, and there is no telling which of several it meant.
 
-        // Strategy 1: Exact match. An empty search matches everywhere and has
-        // always meant the start of the note, so it is not counted.
-        if let Some(pos) = content.find(search) {
-            if !search.is_empty() {
-                check_unique(count_exact(content, search), MatchType::Exact)?;
+        // Strategy 1: Exact match. Blocks arrive with their lines joined by
+        // `\n`, so in a note with Windows line endings a search of several
+        // lines is also looked for with `\r\n` between them. Both are the
+        // search text exactly as given.
+        let mut exact: Option<Found> = None;
+        for form in search_forms(content, search) {
+            let count = count_exact(content, &form);
+            if let Some(pos) = content.find(form.as_ref()) {
+                match &mut exact {
+                    Some(found) => found.count += count,
+                    None => {
+                        exact = Some(Found {
+                            span: (pos, form.len()),
+                            count,
+                        });
+                    }
+                }
             }
-            let new_content = Self::replace_at(content, pos, search.len(), replace);
-            return Ok((new_content, MatchType::Exact));
+        }
+        if let Some(found) = exact {
+            let (pos, len) = found.unique(MatchType::Exact)?;
+            return Ok((
+                Self::replace_at(content, pos, len, replace),
+                MatchType::Exact,
+            ));
         }
 
         // Strategy 2: Whitespace-insensitive
@@ -352,17 +394,25 @@ impl EditEngine {
         // whenever byte 100 is not a boundary, which is ordinary in any text
         // that is not ASCII, and panicked while reporting a plain miss.
         let quoted: String = search.chars().take(100).collect();
-        Err(Error::Other(format!(
+        Err(format!(
             "Could not find search text (tried {} strategies). Search: {quoted:?}",
             4
-        )))
+        ))
     }
 
-    /// Replace text at specific position
+    /// Replace `len` bytes of `content` at `pos` with `replacement`, written
+    /// with the line ending the note uses there. A block's lines arrive
+    /// joined by `\n`, and putting that into a note with Windows line endings
+    /// left it with both kinds.
     fn replace_at(content: &str, pos: usize, len: usize, replacement: &str) -> String {
+        let replacement = if line_ending_at(content, pos) == "\r\n" {
+            Cow::Owned(with_crlf(replacement))
+        } else {
+            Cow::Borrowed(replacement)
+        };
         let mut result = String::with_capacity(content.len() + replacement.len());
         result.push_str(&content[..pos]);
-        result.push_str(replacement);
+        result.push_str(&replacement);
         result.push_str(&content[pos + len..]);
         result
     }
@@ -620,8 +670,15 @@ impl Found {
         }
     }
 
-    fn unique(self, match_type: MatchType) -> Result<(usize, usize)> {
-        check_unique(self.count, match_type)?;
+    fn unique(self, match_type: MatchType) -> std::result::Result<(usize, usize), String> {
+        if self.count > 1 {
+            return Err(format!(
+                "Search text matches {} places ({}); include enough surrounding \
+                 lines that it matches exactly one",
+                self.count,
+                match_type.description()
+            ));
+        }
         Ok(self.span)
     }
 }
@@ -639,15 +696,36 @@ fn count_exact(content: &str, search: &str) -> usize {
     count
 }
 
-fn check_unique(count: usize, match_type: MatchType) -> Result<()> {
-    if count > 1 {
-        return Err(Error::Other(format!(
-            "Search text matches {count} places ({}); include enough surrounding \
-             lines that it matches exactly one",
-            match_type.description()
-        )));
+/// The texts an exact search looks for: `search` as given and, when it spans
+/// lines and the note has Windows line endings, `search` with those.
+fn search_forms<'a>(content: &str, search: &'a str) -> Vec<Cow<'a, str>> {
+    let mut forms = vec![Cow::Borrowed(search)];
+    if content.contains("\r\n") && search.contains('\n') {
+        let windows = with_crlf(search);
+        if windows != search {
+            forms.push(Cow::Owned(windows));
+        }
     }
-    Ok(())
+    forms
+}
+
+/// `text` with every line ending written `\r\n`.
+fn with_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// The line ending `content` uses at byte `pos`: that of the line `pos` is
+/// on, or of the line before when `pos` is on the last line and it has none.
+/// `\n` for a note of one line.
+fn line_ending_at(content: &str, pos: usize) -> &'static str {
+    let newline = content[pos..]
+        .find('\n')
+        .map(|at| pos + at)
+        .or_else(|| content[..pos].rfind('\n'));
+    match newline {
+        Some(at) if content[..at].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 /// Compute SHA-256 hash of content (with Unicode NFC normalization). Lives in
@@ -929,13 +1007,115 @@ second new
         assert_eq!(out, "- [ ] one\n- [x] two\n");
     }
 
+    /// An empty search matched at byte 0, so the replacement went in front
+    /// of the note: before the frontmatter's opening `---` and on its line,
+    /// which left the note without frontmatter.
     #[test]
-    fn an_empty_search_still_means_the_start() {
+    fn an_empty_search_is_refused_and_says_how_to_add_text() {
+        let engine = EditEngine::new();
+        let note = "---\ntitle: Plan\n---\n# Plan\n\nBody\n";
+        for search in ["", " ", "\n", "  \n\t"] {
+            let error = engine
+                .apply_blocks(note, &one_block(search, "## Next steps\n- ship it"))
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::ValidationError { .. }),
+                "{search:?}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("SEARCH text is empty"), "{text}");
+            assert!(text.contains("`append` or `prepend`"), "{text}");
+        }
+    }
+
+    /// The empty SEARCH as it arrives from a caller: a block with nothing
+    /// between the SEARCH marker and the divider.
+    #[test]
+    fn a_block_with_nothing_to_search_for_is_refused() {
+        let engine = EditEngine::new();
+        let blocks = engine
+            .parse_blocks("<<<<<<< SEARCH\n=======\n## Next steps\n>>>>>>> REPLACE")
+            .unwrap();
+        assert_eq!(blocks[0].search, "");
+        assert!(engine.apply_edits("# Plan\n", &blocks, false).is_err());
+    }
+
+    /// A block's lines are joined with `\n`. In a note with Windows line
+    /// endings a search of several lines then never matched exactly, the
+    /// whitespace-insensitive strategy matched it instead, and the
+    /// replacement went in with bare `\n` between its lines.
+    #[test]
+    fn a_multi_line_edit_of_a_crlf_note_is_exact_and_keeps_crlf() {
+        let engine = EditEngine::new();
+        let content = "# Tasks\r\n- [ ] one\r\n- [ ] two\r\n- [ ] three\r\n";
+        let (out, warnings) = engine
+            .apply_blocks(
+                content,
+                &one_block(
+                    "- [ ] one\n- [ ] two",
+                    "- [x] one\n- [x] two\n- [ ] two and a half",
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            "# Tasks\r\n- [x] one\r\n- [x] two\r\n- [ ] two and a half\r\n- [ ] three\r\n"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_one_line_search_replaced_by_several_lines_keeps_crlf() {
         let engine = EditEngine::new();
         let (out, _) = engine
-            .apply_blocks("body\n", &one_block("", "head\n"))
+            .apply_blocks("one\r\ntwo\r\nlast", &one_block("last", "last\nand more"))
             .unwrap();
-        assert_eq!(out, "head\nbody\n");
+        assert_eq!(out, "one\r\ntwo\r\nlast\r\nand more");
+    }
+
+    #[test]
+    fn a_close_match_in_a_crlf_note_keeps_crlf() {
+        let engine = EditEngine::new();
+        let content = "one\r\n  hello    world\r\n  foo   bar\r\nafter\r\n";
+        let (out, warnings) = engine
+            .apply_blocks(content, &one_block("hello world\nfoo bar", "a\nb\nc"))
+            .unwrap();
+        assert_eq!(out, "one\r\na\r\nb\r\nc\r\nafter\r\n");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    /// A note with `\n` line endings is written to with `\n`, and so is the
+    /// `\n` part of a note that mixes the two.
+    #[test]
+    fn replaced_text_takes_the_line_ending_where_it_goes() {
+        let engine = EditEngine::new();
+        let (out, _) = engine
+            .apply_blocks("one\ntwo\nthree\n", &one_block("two", "2\n2.5"))
+            .unwrap();
+        assert_eq!(out, "one\n2\n2.5\nthree\n");
+
+        let mixed = "dos one\r\ndos two\r\nunix one\nunix two\n";
+        let (out, _) = engine
+            .apply_blocks(mixed, &one_block("unix one", "unix 1\nunix 1.5"))
+            .unwrap();
+        assert_eq!(out, "dos one\r\ndos two\r\nunix 1\nunix 1.5\nunix two\n");
+        let (out, _) = engine
+            .apply_blocks(mixed, &one_block("dos one\ndos two", "dos 1\ndos 2"))
+            .unwrap();
+        assert_eq!(out, "dos 1\r\ndos 2\r\nunix one\nunix two\n");
+    }
+
+    /// A search of several lines that is in the note twice, once with each
+    /// kind of line ending, is still in the note twice.
+    #[test]
+    fn a_search_matching_under_both_line_endings_is_ambiguous() {
+        let engine = EditEngine::new();
+        let content = "a\r\nb\r\nmiddle\r\na\nb\n";
+        let error = engine
+            .apply_blocks(content, &one_block("a\nb", "x"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("matches 2 places"), "{error}");
     }
 
     #[test]
