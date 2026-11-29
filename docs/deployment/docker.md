@@ -40,6 +40,8 @@ docker run -d --name turbovault -p 127.0.0.1:3000:3000 \
   --auth-mode bearer --auth-token-file /run/secrets/tokens
 ```
 
+The token file has to be private to the user the server runs as, which is uid 1000 in the image: `sudo chown 1000 /etc/turbovault/tokens && sudo chmod 600 /etc/turbovault/tokens`. A file other users can read or write is refused. Where the file can't be owned that way, as with a Kubernetes secret volume, pass one token in `TURBOVAULT_AUTH_TOKEN` instead.
+
 If a reverse proxy in front already authenticates every request, use `--allow-unauthenticated-network` instead, and publish the port only to that proxy.
 
 There's no HTTP health endpoint; probe the port (a Kubernetes `tcpSocket` probe, for example) or send an MCP `ping`.

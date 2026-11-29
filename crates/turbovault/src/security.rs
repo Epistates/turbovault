@@ -246,9 +246,31 @@ pub fn expand_operator_path(path: &Path) -> Result<PathBuf, String> {
 /// Read static bearer tokens from `path`: one per line, blank lines and
 /// lines starting with `#` ignored. Each must be at least
 /// [`MIN_BEARER_TOKEN_LENGTH`] characters.
+///
+/// On Unix the file must be private to its owner: a file other users can
+/// read gives them a token, and one they can write lets them add their own,
+/// so a group- or world-accessible one is refused.
 pub fn read_bearer_tokens(path: &Path) -> Result<Vec<String>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read token file {}: {error}", path.display()))?;
+    use std::io::Read;
+
+    let cannot_read =
+        |error: std::io::Error| format!("cannot read token file {}: {error}", path.display());
+    let mut file = std::fs::File::open(path).map_err(cannot_read)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().map_err(cannot_read)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "token file {} can be opened by other users (mode {mode:03o}). \
+                 Make it private to the user the server runs as: chmod 600 {}",
+                path.display(),
+                path.display()
+            ));
+        }
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(cannot_read)?;
     parse_bearer_tokens(&text).map_err(|error| format!("token file {}: {error}", path.display()))
 }
 

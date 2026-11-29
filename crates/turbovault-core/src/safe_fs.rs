@@ -90,6 +90,60 @@ pub fn read_regular_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Make `options` create a file only its owner can read and write (0600 on
+/// Unix). An existing file keeps its mode. Elsewhere it changes nothing.
+pub fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// Create the folder `dir`, and any parents it is missing, so only their
+/// owner can open them (0700 on Unix), then make `dir` itself owner-only if
+/// it was already there. Elsewhere it creates them as usual.
+///
+/// For folders that hold what the server keeps about vaults, which other
+/// users on the machine have no business reading. Tightening a folder that
+/// was already there is best effort: a filesystem without Unix modes, or a
+/// folder someone else owns, keeps the mode it has, with a warning.
+pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    if let Err(error) = restrict_to_owner(dir) {
+        tracing::warn!(
+            "Could not make {} private to its owner: {error}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Make the file or folder at `path` accessible to its owner only: 0600 for
+/// a file and 0700 for a folder on Unix. Elsewhere it does nothing.
+pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path)?;
+        let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
+        if metadata.permissions().mode() & 0o777 != mode {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn not_a_regular_file(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why)
 }
@@ -154,6 +208,34 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_folders_and_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("a/b");
+        create_private_dir_all(&nested).unwrap();
+        assert_eq!(mode(&nested), 0o700);
+        assert_eq!(mode(&dir.path().join("a")), 0o700);
+
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir_all(&open).unwrap();
+        assert_eq!(mode(&open), 0o700);
+
+        let file = nested.join("f");
+        owner_only(OpenOptions::new().write(true).create_new(true))
+            .open(&file)
+            .unwrap();
+        assert_eq!(mode(&file), 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        restrict_to_owner(&file).unwrap();
+        assert_eq!(mode(&file), 0o600);
     }
 
     /// `/dev/zero` reports a length of zero and never ends.

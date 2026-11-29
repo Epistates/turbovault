@@ -102,6 +102,12 @@ impl SnapshotStore {
             // A temporary file renamed into place replaces what is at the
             // path, a symlink included, rather than writing through it.
             turbovault_core::write_atomic(&path, &bytes)?;
+            // Owner-only: a snapshot is a copy of a note, which may be private.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
             Ok(true)
         })
         .await

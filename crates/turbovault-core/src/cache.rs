@@ -44,6 +44,17 @@ pub struct CacheMetadata {
     pub working_dir: String,
 }
 
+/// Make a registry file owner-only, warning rather than failing where the
+/// filesystem won't.
+fn restrict_or_warn(path: &Path) {
+    if let Err(error) = crate::safe_fs::restrict_to_owner(path) {
+        tracing::warn!(
+            "Could not make {} private to its owner: {error}",
+            path.display()
+        );
+    }
+}
+
 /// Persistent cache for vault state - PROJECT-AWARE
 pub struct VaultCache {
     cache_dir: PathBuf,
@@ -66,13 +77,7 @@ impl VaultCache {
         let working_dir = std::env::current_dir().map_err(Error::io)?;
         let project_id = Self::get_project_id(&working_dir)?;
         let project_cache_dir = cache_dir.join("projects").join(&project_id);
-
-        // Create project cache directory if it doesn't exist
-        if !project_cache_dir.exists() {
-            fs::create_dir_all(&project_cache_dir)
-                .await
-                .map_err(Error::io)?;
-        }
+        Self::create_private_dirs(&cache_dir, &project_cache_dir).await?;
 
         Ok(Self {
             cache_dir,
@@ -100,13 +105,7 @@ impl VaultCache {
     ) -> Result<Self> {
         let project_id = Self::get_project_id(project_root)?;
         let project_cache_dir = cache_dir.join("projects").join(&project_id);
-
-        // Create project cache directory if it doesn't exist
-        if !project_cache_dir.exists() {
-            fs::create_dir_all(&project_cache_dir)
-                .await
-                .map_err(Error::io)?;
-        }
+        Self::create_private_dirs(&cache_dir, &project_cache_dir).await?;
 
         Ok(Self {
             cache_dir,
@@ -117,6 +116,24 @@ impl VaultCache {
             working_dir: project_root.to_path_buf(),
             synced: Arc::default(),
         })
+    }
+
+    /// Create the project's cache folder, and make it and the folders above
+    /// it up to the cache root owner-only: the registry names every vault
+    /// and where it is, which other users on the machine needn't learn.
+    async fn create_private_dirs(cache_dir: &Path, project_cache_dir: &Path) -> Result<()> {
+        let dirs = [
+            cache_dir.to_path_buf(),
+            cache_dir.join("projects"),
+            project_cache_dir.to_path_buf(),
+        ];
+        tokio::task::spawn_blocking(move || {
+            dirs.iter()
+                .try_for_each(|dir| crate::safe_fs::create_private_dir_all(dir))
+        })
+        .await
+        .map_err(|e| Error::other(format!("vault cache setup failed: {e}")))?
+        .map_err(Error::io)
     }
 
     /// Detect project by looking for markers in parent directories
@@ -300,12 +317,14 @@ impl VaultCache {
         };
 
         let registry = tokio::task::spawn_blocking(move || {
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock_file)
-                .map_err(Error::io)?;
+            let lock = crate::safe_fs::owner_only(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true),
+            )
+            .open(&lock_file)
+            .map_err(Error::io)?;
             lock.lock().map_err(Error::io)?;
 
             // A corrupt registry has been set aside by now; start afresh.
@@ -315,9 +334,11 @@ impl VaultCache {
             let vaults_yaml = yaml_serde::to_string(&registry)
                 .map_err(|e| Error::other(format!("Failed to serialize vaults: {}", e)))?;
             crate::write_atomic(&vaults_file, vaults_yaml.as_bytes()).map_err(Error::io)?;
+            restrict_or_warn(&vaults_file);
             let metadata_json = serde_json::to_string_pretty(&metadata)
                 .map_err(|e| Error::other(format!("Failed to serialize metadata: {}", e)))?;
             crate::write_atomic(&metadata_file, metadata_json.as_bytes()).map_err(Error::io)?;
+            restrict_or_warn(&metadata_file);
             Ok::<_, Error>(registry)
         })
         .await
@@ -506,6 +527,37 @@ mod tests {
         let h1 = VaultCache::hash_path(Path::new("/home/user/vault-a"));
         let h2 = VaultCache::hash_path(Path::new("/home/user/vault-b"));
         assert_ne!(h1, h2, "different paths must produce different hashes");
+    }
+
+    /// The registry names every vault and where it is, so other users on
+    /// the machine can't read it, nor list the folders it is kept in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_registry_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let temp = TempDir::new().unwrap();
+        // A cache root from before, made with the default mode.
+        let root = temp.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = make_cache(&temp).await;
+        cache
+            .save_vaults(&[make_vault_config("v", temp.path())], "v")
+            .await
+            .unwrap();
+
+        for dir in [
+            root.clone(),
+            root.join("projects"),
+            cache.project_cache_dir.clone(),
+        ] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+        for file in ["vaults.yaml", "metadata.json", "registry.lock"] {
+            assert_eq!(mode(&cache.project_cache_dir.join(file)), 0o600, "{file}");
+        }
     }
 
     #[tokio::test]

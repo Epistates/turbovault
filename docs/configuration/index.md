@@ -82,7 +82,7 @@ security:
 
 **Network exposure.** The HTTP transport listens beyond loopback only with authentication. WebSocket and TCP have no authentication, so they listen on loopback only. `--allow-unauthenticated-network` lifts both refusals for a deployment that authenticates in front of TurboVault.
 
-**Authentication (HTTP).** With `--auth-mode bearer` or `jwt`, every request needs `Authorization: Bearer <token>`, and the server publishes OAuth protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource`. `bearer` accepts one of a fixed set of shared secrets of at least 32 characters, from `--auth-token-file` or one token in `TURBOVAULT_AUTH_TOKEN`. `jwt` checks the issuer, audience (`--auth-resource` unless `--auth-audience` says otherwise), expiry and signature against the issuer's JWKS, and requires `--auth-required-scopes`.
+**Authentication (HTTP).** With `--auth-mode bearer` or `jwt`, every request needs `Authorization: Bearer <token>`, and the server publishes OAuth protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource`. `bearer` accepts one of a fixed set of shared secrets of at least 32 characters, from `--auth-token-file` or one token in `TURBOVAULT_AUTH_TOKEN`. On Unix the token file must be private to its owner (`chmod 600`); one other users can open is refused. `jwt` checks the issuer, audience (`--auth-resource` unless `--auth-audience` says otherwise), expiry and signature against the issuer's JWKS, and requires `--auth-required-scopes`.
 
 **Rate limiting.** Per client: off on loopback, 600 requests a minute beyond it, unless `--rate-limit` says otherwise (`0` turns it off). Behind a reverse proxy, list it in `--trusted-proxies` so clients are told apart by their forwarded address.
 

@@ -219,6 +219,12 @@ async fn http_bearer_auth_refuses_requests_without_the_token() {
     let dir = tempfile::TempDir::new().unwrap();
     let token_file = dir.path().join("tokens");
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
+    // A token file other users can open is refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let settings = SecuritySettings {
         auth: AuthSettings {
             mode: AuthMode::Bearer,

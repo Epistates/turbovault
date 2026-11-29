@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use turbovault_core::Result;
 use turbovault_core::error::Error;
-use turbovault_core::safe_fs::{no_follow, require_real_dir};
+use turbovault_core::safe_fs::{no_follow, owner_only, require_real_dir, restrict_to_owner};
 use uuid::Uuid;
 
 /// Type of operation tracked in the audit log:
@@ -308,12 +308,12 @@ fn line_hash(line: &[u8]) -> String {
 fn append_chained(path: &Path, mut entry: AuditEntry) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    let mut file = no_follow(
+    let mut file = no_follow(owner_only(
         std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .append(true),
-    )
+    ))
     .open(path)
     .map_err(Error::io)?;
     if !file.metadata().map_err(Error::io)?.is_file() {
@@ -363,11 +363,28 @@ fn append_chained(path: &Path, mut entry: AuditEntry) -> Result<()> {
 }
 
 /// Create `dir` if it is missing, and check it is a folder rather than a
-/// symlink to one.
-fn real_dir(dir: &Path) -> std::io::Result<()> {
-    match std::fs::DirBuilder::new().create(dir) {
+/// symlink to one. A `private` folder is created owner-only (0700 on Unix),
+/// and made so if it was already there: it holds copies of notes, which
+/// other users on the machine may not be able to read in the vault itself.
+fn real_dir(dir: &Path, private: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => require_real_dir(dir),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            require_real_dir(dir)?;
+            if private && let Err(error) = restrict_to_owner(dir) {
+                tracing::warn!(
+                    "Could not make {} private to its owner: {error}",
+                    dir.display()
+                );
+            }
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -393,19 +410,32 @@ impl AuditLog {
         let log_file = audit_dir.join("operations.jsonl");
         let snapshot_dir = audit_dir.join("snapshots");
 
+        // `.turbovault` also holds the write lock other processes take, so
+        // only the audit folders below it are made private.
         let dirs = [
-            vault_path.join(".turbovault"),
-            audit_dir.clone(),
-            snapshot_dir.clone(),
+            (vault_path.join(".turbovault"), false),
+            (audit_dir.clone(), true),
+            (snapshot_dir.clone(), true),
         ];
-        tokio::task::spawn_blocking(move || dirs.iter().try_for_each(|dir| real_dir(dir)))
-            .await
-            .map_err(|e| Error::Other(format!("audit setup task failed: {e}")))?
-            .map_err(|error| {
-                Error::Other(format!(
-                    "Can't use the vault's .turbovault/audit folder: {error}"
-                ))
-            })?;
+        let log = log_file.clone();
+        tokio::task::spawn_blocking(move || {
+            dirs.iter()
+                .try_for_each(|(dir, private)| real_dir(dir, *private))?;
+            // A log from before logs were created owner-only.
+            if std::fs::symlink_metadata(&log).is_ok_and(|meta| meta.is_file())
+                && let Err(error) = restrict_to_owner(&log)
+            {
+                tracing::warn!("Could not make the audit log private to its owner: {error}");
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .map_err(|e| Error::Other(format!("audit setup task failed: {e}")))?
+        .map_err(|error| {
+            Error::Other(format!(
+                "Can't use the vault's .turbovault/audit folder: {error}"
+            ))
+        })?;
 
         Ok(Self {
             audit_dir,
