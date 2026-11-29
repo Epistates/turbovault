@@ -152,7 +152,8 @@ pub use standalone::{ParseOptions, ParsedContent};
 
 // Block-level parsing (for treemd integration)
 pub use blocks::{
-    MAX_DETAILS_DEPTH, MAX_LIST_DEPTH, parse_blocks, parse_blocks_from_line, slugify, to_plain_text,
+    MAX_DETAILS_DEPTH, MAX_LIST_DEPTH, MAX_QUOTE_DEPTH, parse_blocks, parse_blocks_from_line,
+    slugify, to_plain_text,
 };
 
 // OKF citation parsing (`# Citations` convention)

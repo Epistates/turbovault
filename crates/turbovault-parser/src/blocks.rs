@@ -233,6 +233,67 @@ fn preprocess_links_with_spaces(markdown: &str) -> String {
     })
 }
 
+/// `text`, decoded from a quote, written back as markdown that decodes to it
+/// again: a backslash that would escape the next character, and an `&` that
+/// would start a character reference, are escaped themselves, and so is a `>`
+/// or `<` that would open a block when the text starts a line
+/// (`at_block_start`).
+///
+/// Writing decoded text back as it was turned `&gt;` into a quote marker on
+/// the quote's re-parse, `&amp;gt;` into one on the parse after that, and so
+/// on, one level of recursion per marker.
+fn escape_quoted_text(text: &str, at_block_start: bool) -> Cow<'_, str> {
+    let opens_block = at_block_start && text.trim_start().starts_with(['>', '<']);
+    if !opens_block && !text.contains(['\\', '&']) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    let mut leading = opens_block;
+    for (at, c) in text.char_indices() {
+        let rest = &text[at + c.len_utf8()..];
+        let escape = match c {
+            '\\' => rest.starts_with(|next: char| next.is_ascii_punctuation()),
+            '&' => starts_character_reference(rest),
+            '>' | '<' => leading,
+            _ => false,
+        };
+        if !c.is_whitespace() {
+            leading = false;
+        }
+        if escape {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    Cow::Owned(escaped)
+}
+
+/// Whether `rest`, the text after an `&`, completes a character reference:
+/// `name;`, `#123;` or `#x1F;`.
+fn starts_character_reference(rest: &str) -> bool {
+    // The longest entity name is 31 characters.
+    let Some(end) = rest.bytes().take(34).position(|byte| byte == b';') else {
+        return false;
+    };
+    let body = &rest[..end];
+    match body.strip_prefix('#') {
+        Some(number) => match number.strip_prefix(['x', 'X']) {
+            Some(hex) => {
+                !hex.is_empty() && hex.len() <= 6 && hex.chars().all(|c| c.is_ascii_hexdigit())
+            }
+            None => {
+                !number.is_empty()
+                    && number.len() <= 7
+                    && number.chars().all(|c| c.is_ascii_digit())
+            }
+        },
+        None => {
+            body.starts_with(|c: char| c.is_ascii_alphabetic())
+                && body.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+    }
+}
+
 // ============================================================================
 // Details block extraction (HTML <details><summary>)
 // ============================================================================
@@ -502,6 +563,8 @@ struct Context {
     cells: Cells,
     /// How many `<details>` blocks the fragment is inside.
     details_depth: usize,
+    /// How many quotes the fragment is inside. See [`MAX_QUOTE_DEPTH`].
+    quote_depth: usize,
 }
 
 impl Context {
@@ -512,6 +575,7 @@ impl Context {
             outer_item_line: None,
             cells: Cells::Markdown,
             details_depth: 0,
+            quote_depth: 0,
         }
     }
 }
@@ -527,6 +591,17 @@ impl Context {
 /// size. Every consumer that walks the tree recursively also pays for its
 /// depth on the stack. Thirty-two levels is far past anything written by hand.
 pub const MAX_LIST_DEPTH: usize = 32;
+
+/// Deepest a quote's text is parsed again as blocks of its own. A quote
+/// nested deeper keeps its text as one paragraph.
+///
+/// A quote is rebuilt as markdown and parsed again, and quotes nested in the
+/// source share one buffer, so a second level only comes from a quote inside
+/// a `<details>` block or a list item inside a quote. Text that decodes to
+/// markup is escaped as it is rebuilt, and this bound holds whatever else
+/// gets through: each level is one more parse on the stack, and a stack
+/// overflow ends the process.
+pub const MAX_QUOTE_DEPTH: usize = 16;
 
 /// One list level open inside a blockquote that is still buffering.
 ///
@@ -607,6 +682,15 @@ struct BlockParserState {
     /// had accumulated, so `- item ![a](a.png)` lost its "item " prefix.
     image_title: String,
     blockquote_buffer: String,
+    /// Where `blockquote_buffer` ends in an `&` or `\` that the next text
+    /// decides the meaning of. See [`BlockParserState::push_quoted_text`].
+    quoted_pending_escape: Option<usize>,
+    /// Whether the buffer's last line, up to `quoted_line_scanned`, holds
+    /// only indentation and block markers, so text written next starts a
+    /// block. Kept as the buffer grows, as `quoted_newlines` is, so a long
+    /// line isn't scanned again for every piece of text written to it.
+    quoted_line_open: bool,
+    quoted_line_scanned: usize,
     /// How many quotes are open, the buffering one included. Only the
     /// outermost one's end flushes the buffer.
     blockquote_depth: usize,
@@ -666,6 +750,9 @@ impl BlockParserState {
             html_buffer: String::new(),
             image_title: String::new(),
             blockquote_buffer: String::new(),
+            quoted_pending_escape: None,
+            quoted_line_open: true,
+            quoted_line_scanned: 0,
             blockquote_depth: 0,
             quoted_newlines: 0,
             quoted_scanned: 0,
@@ -787,15 +874,28 @@ impl BlockParserState {
         // item starts on, so a link inside the quote reports its
         // `line_offset` on the same scale as every other element the item
         // collects, rather than none at all.
-        let nested_blocks = parse_fragment(
-            &content,
-            Context {
-                start_line: self.blockquote_start_line,
-                outer_item_line: self.item_anchor(),
-                ..self.context
-            },
-        );
+        let nested_blocks = if self.context.quote_depth >= MAX_QUOTE_DEPTH {
+            vec![ContentBlock::Paragraph {
+                content: content.clone(),
+                inline: vec![InlineElement::Text {
+                    value: content.clone(),
+                }],
+            }]
+        } else {
+            parse_fragment(
+                &content,
+                Context {
+                    start_line: self.blockquote_start_line,
+                    outer_item_line: self.item_anchor(),
+                    quote_depth: self.context.quote_depth + 1,
+                    ..self.context
+                },
+            )
+        };
         self.blockquote_buffer.clear();
+        self.quoted_pending_escape = None;
+        self.quoted_line_open = true;
+        self.quoted_line_scanned = 0;
         self.quoted_newlines = 0;
         self.quoted_scanned = 0;
         self.in_blockquote = false;
@@ -803,6 +903,41 @@ impl BlockParserState {
             content,
             blocks: nested_blocks,
         })
+    }
+
+    /// Writes decoded quote text to the buffer as markdown that decodes to it
+    /// again (see [`escape_quoted_text`]).
+    ///
+    /// pulldown-cmark hands a decoded reference over as text of its own, so
+    /// `&amp;gt;` arrives as `&` and then `gt;`. A trailing `&` or `\` is
+    /// remembered, and escaped once the text after it shows what it starts.
+    fn push_quoted_text(&mut self, text: &str) {
+        if let Some(at) = self.quoted_pending_escape.take()
+            && at + 1 == self.blockquote_buffer.len()
+        {
+            let escape = match self.blockquote_buffer.as_bytes()[at] {
+                b'&' => starts_character_reference(text),
+                _ => text.starts_with(|next: char| next.is_ascii_punctuation()),
+            };
+            if escape {
+                self.blockquote_buffer.insert(at, '\\');
+                // The line already holds the `&` or backslash, so it was not open.
+                self.quoted_line_scanned += 1;
+            }
+        }
+        for &byte in &self.blockquote_buffer.as_bytes()[self.quoted_line_scanned..] {
+            if byte == b'\n' {
+                self.quoted_line_open = true;
+            } else if !(byte.is_ascii_digit() || b" \t-*+.)>".contains(&byte)) {
+                self.quoted_line_open = false;
+            }
+        }
+        self.quoted_line_scanned = self.blockquote_buffer.len();
+        let escaped = escape_quoted_text(text, self.quoted_line_open);
+        self.blockquote_buffer.push_str(&escaped);
+        if escaped.ends_with(['&', '\\']) {
+            self.quoted_pending_escape = Some(self.blockquote_buffer.len() - 1);
+        }
     }
 
     fn flush_blockquote(&mut self, blocks: &mut Vec<ContentBlock>) {
@@ -1650,7 +1785,7 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                 // destination inside a quote: the re-parse saw bare text.
                 state.link_text.push_str(&text);
             } else if state.in_blockquote && !state.in_table {
-                state.blockquote_buffer.push_str(&text);
+                state.push_quoted_text(&text);
             } else if state.in_heading && (state.in_image || state.in_link) {
                 // An image's alt or a link's label inside a heading. Held for
                 // the end tag like everywhere else, because letting it fall
