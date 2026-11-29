@@ -50,14 +50,6 @@ static CALLOUT: LazyLock<Regex> =
 /// Callout continuation: > content
 static CALLOUT_CONT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*>\s*(.*)$").unwrap());
 
-/// Non-CommonMark Obsidian task states not emitted by pulldown-cmark.
-static EXTENDED_TASK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?P<indent>[ \t]*)(?P<bullet>[-*+])[ \t]+\[(?P<marker>[/\-])\][ \t]*(?P<content>.*)$",
-    )
-    .unwrap()
-});
-
 // ============================================================================
 // Fast pre-filters (skip regex if pattern not present)
 // ============================================================================
@@ -75,11 +67,6 @@ fn has_tag(content: &str) -> bool {
 #[inline]
 fn has_callout(content: &str) -> bool {
     content.contains("[!")
-}
-
-#[inline]
-fn has_extended_task(content: &str) -> bool {
-    content.contains("[/]") || content.contains("[-]")
 }
 
 // ============================================================================
@@ -488,10 +475,6 @@ impl<'a> ParseEngine<'a> {
         // Phase 2: OFM-specific regex pass (respecting excluded ranges)
         let body = &self.content[body_start..];
 
-        if options.parse_tasks {
-            self.parse_extended_tasks(body, body_start, &excluded, &mut result);
-        }
-
         if options.parse_wikilinks {
             self.parse_wikilinks(body, body_start, &excluded, &mut result);
             self.parse_embeds(body, body_start, &excluded, &mut result);
@@ -551,8 +534,11 @@ impl<'a> ParseEngine<'a> {
         let mut heading_text = String::new();
         let mut heading_start: usize = 0;
 
-        let mut in_task_item: bool = false;
-        let mut task_builder: TaskBuilder = TaskBuilder::default();
+        // One entry per open list item, innermost last: the task the item
+        // is, when it opens with a checkbox. A stack, because an item can
+        // hold a list of its own, and each item is its own task.
+        let mut open_items: Vec<Option<OpenTask>> = Vec::new();
+        let mut tasks: Vec<(usize, TaskItem)> = Vec::new();
 
         let mut current_link: Option<(String, CmLinkType)> = None;
         let mut link_text = String::new();
@@ -561,6 +547,26 @@ impl<'a> ParseEngine<'a> {
         let mut markdown_image_range_start: Option<usize> = None;
 
         for (event, range) in parser {
+            // A task's text is its item's first block. What the item holds
+            // after that, a sub-list or a second paragraph, is not part of
+            // it.
+            if let Some(Some(task)) = open_items.last_mut()
+                && matches!(
+                    event,
+                    Event::End(TagEnd::Paragraph | TagEnd::Heading(_))
+                        | Event::Start(
+                            Tag::List(_)
+                                | Tag::BlockQuote(_)
+                                | Tag::CodeBlock(_)
+                                | Tag::HtmlBlock
+                                | Tag::Table(_)
+                        )
+                        | Event::Rule
+                )
+            {
+                task.reading = false;
+            }
+
             match event {
                 // === Code blocks (fenced and indented) ===
                 Event::Start(Tag::CodeBlock(_)) => {
@@ -573,13 +579,18 @@ impl<'a> ParseEngine<'a> {
                 }
 
                 // === Inline code ===
-                Event::Code(text) if current_heading.is_some() => {
+                // Code is text of whatever holds it: a heading, a task, a
+                // link's label.
+                Event::Code(text) => {
                     if in_heading_text(&current_heading, &range) {
                         heading_text.push_str(&text);
                     }
-                    excluded.add(range.clone());
-                }
-                Event::Code(_) => {
+                    if let Some(task) = task_reading(&mut open_items, &range) {
+                        task.text.push_str(&text);
+                    }
+                    if current_link.is_some() {
+                        link_text.push_str(&text);
+                    }
                     excluded.add(range.clone());
                 }
 
@@ -630,62 +641,68 @@ impl<'a> ParseEngine<'a> {
                         });
                     }
                 }
-                // A heading's text is what it renders as, the label the block
-                // parser gives it too: an image's alt is not part of it, so
-                // `# Title ![a](a.png)` is `Title`, not `Title a` with an
-                // anchor of `title-a` (#78, which 2.2.0 fixed in the block
-                // parser only).
-                Event::Text(text)
-                    if current_heading.is_some() && markdown_image_range_start.is_none() =>
-                {
-                    let text_end = current_heading.as_ref().map_or(range.end, |h| h.2);
-                    if range.end <= text_end {
-                        heading_text.push_str(&text);
-                    } else if range.start < text_end {
-                        // The text runs into the attribute block. Plain text
-                        // is its source byte for byte, so it cuts where the
-                        // block starts.
-                        let kept = text_end - range.start;
-                        if text.len() == range.len() && text.is_char_boundary(kept) {
-                            heading_text.push_str(&text[..kept]);
+
+                // === Text ===
+                // One piece of text can belong to a heading, a task and a
+                // link at once, as in `- [ ] read [the docs](docs.md)`, so
+                // each of them takes it. Routing it to the first one that
+                // wanted it left such a link with an empty label.
+                Event::Text(text) => {
+                    // A heading's text is what it renders as, the label the
+                    // block parser gives it too: an image's alt is not part
+                    // of it, so `# Title ![a](a.png)` is `Title`, not
+                    // `Title a` with an anchor of `title-a` (#78, which 2.2.0
+                    // fixed in the block parser only).
+                    if let Some((_, _, text_end)) = current_heading
+                        && markdown_image_range_start.is_none()
+                    {
+                        if range.end <= text_end {
+                            heading_text.push_str(&text);
+                        } else if range.start < text_end {
+                            // The text runs into the attribute block. Plain
+                            // text is its source byte for byte, so it cuts
+                            // where the block starts.
+                            let kept = text_end - range.start;
+                            if text.len() == range.len() && text.is_char_boundary(kept) {
+                                heading_text.push_str(&text[..kept]);
+                            }
                         }
                     }
+                    if let Some(task) = task_reading(&mut open_items, &range) {
+                        task.text.push_str(&text);
+                    }
+                    if current_link.is_some() {
+                        link_text.push_str(&text);
+                    }
                 }
-                // A setext heading can span lines; its lines are one heading.
-                Event::SoftBreak | Event::HardBreak if current_heading.is_some() => {
+                // A line break inside a heading, a task or a link's label
+                // separates two words. A setext heading can span lines, and
+                // so can a wrapped task.
+                Event::SoftBreak | Event::HardBreak => {
                     if in_heading_text(&current_heading, &range) {
                         heading_text.push(' ');
+                    }
+                    if let Some(task) = task_reading(&mut open_items, &range) {
+                        task.text.push(' ');
+                    }
+                    if current_link.is_some() {
+                        link_text.push(' ');
                     }
                 }
 
                 // === Tasks ===
-                Event::TaskListMarker(_checked) if options.parse_tasks => {
-                    in_task_item = true;
-                    // Read raw marker byte to detect extended states [/] [-]
-                    let raw_marker = self
-                        .content
-                        .get(range.start + 1..)
-                        .and_then(|rest| rest.chars().next())
-                        .unwrap_or(' ');
-                    task_builder.is_completed =
-                        crate::models::TaskStatus::from_marker(raw_marker).is_completed();
-                    task_builder.status = Some(raw_marker);
-                    task_builder.position = SourcePosition::from_offset_indexed(
-                        &self.index,
-                        task_line_start_for_marker(&self.content, &self.index, range.start),
-                        task_line_length_for_marker(&self.content, &self.index, range.start),
-                    );
+                // The checkbox is read from the item's source, the one way
+                // for every status. pulldown-cmark reports a marker only for
+                // `[ ]` and `[x]`; Obsidian takes any character.
+                Event::Start(Tag::Item) if options.parse_tasks => {
+                    open_items.push(self.task_at(range.start));
                 }
-
-                Event::End(TagEnd::Item) if in_task_item => {
-                    in_task_item = false;
-                    if !task_builder.content.is_empty() {
-                        result.tasks.push(task_builder.build());
+                Event::End(TagEnd::Item) if options.parse_tasks => {
+                    if let Some(Some(task)) = open_items.pop()
+                        && !task.text.trim().is_empty()
+                    {
+                        tasks.push((range.start, task.build()));
                     }
-                }
-
-                Event::Text(text) if in_task_item => {
-                    task_builder.content.push_str(&text);
                 }
 
                 // === Markdown Links ===
@@ -697,6 +714,14 @@ impl<'a> ParseEngine<'a> {
                     if is_reference(link_type)
                         && self.content[..range.start].ends_with('[')
                         && self.content[range.end..].starts_with(']') => {}
+                // `- [a] text` is a task even when the note defines
+                // `[a]: ...`, which has CommonMark read the checkbox as a
+                // shortcut reference.
+                Event::Start(Tag::Link { .. })
+                    if matches!(
+                        open_items.last(),
+                        Some(Some(task)) if range.end <= task.text_start
+                    ) => {}
                 Event::Start(Tag::Link {
                     link_type,
                     dest_url,
@@ -745,10 +770,6 @@ impl<'a> ParseEngine<'a> {
                     }
                     link_text.clear();
                 }
-                Event::Text(text) if current_link.is_some() => {
-                    link_text.push_str(&text);
-                }
-
                 // Markdown image alt text and destinations should not leak OFM tags.
                 Event::Start(Tag::Image { .. }) if !in_code_block => {
                     markdown_image_range_start = Some(range.start);
@@ -763,8 +784,30 @@ impl<'a> ParseEngine<'a> {
             }
         }
 
+        // An item closes after the items nested in it, so tasks were
+        // collected innermost first. They are reported as written.
+        tasks.sort_by_key(|(item_start, _)| *item_start);
+        result.tasks.extend(tasks.into_iter().map(|(_, task)| task));
+
         excluded.optimize();
         excluded
+    }
+
+    /// The task the list item at `item_start` is, when it opens with a
+    /// checkbox.
+    fn task_at(&self, item_start: usize) -> Option<OpenTask> {
+        let (status, checkbox_len) = checkbox(&self.content[item_start..])?;
+        Some(OpenTask {
+            status,
+            text_start: item_start + checkbox_len,
+            position: SourcePosition::from_offset_indexed(
+                &self.index,
+                task_line_start_for_marker(&self.content, &self.index, item_start),
+                task_line_length_for_marker(&self.content, &self.index, item_start),
+            ),
+            text: String::new(),
+            reading: true,
+        })
     }
 
     /// Parse wikilinks, respecting excluded ranges.
@@ -1040,60 +1083,6 @@ impl<'a> ParseEngine<'a> {
         }
     }
 
-    /// Parse Obsidian task states that pulldown-cmark's GFM task parser ignores.
-    fn parse_extended_tasks(
-        &self,
-        body: &str,
-        body_offset: usize,
-        excluded: &ExcludedRanges,
-        result: &mut ParseResult,
-    ) {
-        if !has_extended_task(body) {
-            return;
-        }
-
-        let mut offset = 0;
-
-        for line in body.lines() {
-            let line_start = offset;
-            let global_line_start = body_offset + line_start;
-            let line_end_size = line_ending_size_at(body, line_start + line.len());
-            offset += line.len() + line_end_size;
-
-            if excluded.contains(global_line_start) {
-                continue;
-            }
-
-            let Some(caps) = EXTENDED_TASK.captures(line) else {
-                continue;
-            };
-
-            let content = caps.name("content").map(|m| m.as_str()).unwrap_or("");
-            if content.is_empty() {
-                continue;
-            }
-
-            let indent = caps.name("indent").map(|m| m.as_str()).unwrap_or("");
-            let marker = caps
-                .name("marker")
-                .and_then(|m| m.as_str().chars().next())
-                .unwrap_or(' ');
-            let task_start = global_line_start + indent.len();
-            let mut task_builder = TaskBuilder {
-                content: content.to_string(),
-                is_completed: crate::models::TaskStatus::from_marker(marker).is_completed(),
-                status: Some(marker),
-                position: SourcePosition::from_offset_indexed(
-                    &self.index,
-                    task_start,
-                    line.len() - indent.len(),
-                ),
-            };
-
-            result.tasks.push(task_builder.build());
-        }
-    }
-
     /// Parse callouts (line-based, with excluded range awareness).
     fn parse_callouts(
         &self,
@@ -1262,6 +1251,75 @@ fn add_wikilink_exclusions(body: &str, body_offset: usize, excluded: &mut Exclud
     for mat in EMBED.find_iter(body) {
         excluded.add(body_offset + mat.start()..body_offset + mat.end());
     }
+}
+
+/// A task whose list item is still open.
+struct OpenTask {
+    /// The character in the checkbox.
+    status: char,
+    /// Where the checkbox ends. Inline events before this are the checkbox
+    /// itself, which pulldown-cmark reports as text unless it is `[ ]` or
+    /// `[x]`.
+    text_start: usize,
+    /// The task's line.
+    position: SourcePosition,
+    /// The task's text so far.
+    text: String,
+    /// Whether the item's first block, which is the task's text, is still
+    /// being read.
+    reading: bool,
+}
+
+impl OpenTask {
+    fn build(self) -> TaskItem {
+        TaskBuilder {
+            content: self.text.trim().to_string(),
+            is_completed: crate::models::TaskStatus::from_marker(self.status).is_completed(),
+            status: Some(self.status),
+            position: self.position,
+        }
+        .build()
+    }
+}
+
+/// The task an inline at `range` is text of: the innermost open item's,
+/// while its first block is being read.
+fn task_reading<'a>(
+    open_items: &'a mut [Option<OpenTask>],
+    range: &Range<usize>,
+) -> Option<&'a mut OpenTask> {
+    open_items
+        .last_mut()?
+        .as_mut()
+        .filter(|task| task.reading && range.start >= task.text_start)
+}
+
+/// The checkbox a list item opens with, given the item's source from its
+/// marker on: the character between the brackets, and the length of the
+/// item up to the end of the checkbox.
+///
+/// A checkbox follows the list marker (a bullet, or a number and its `.` or
+/// `)`), holds exactly one character, and is followed by whitespace or the
+/// end of the line, as GFM asks of `[ ]` and `[x]`. Obsidian takes any
+/// character as the status: `- [/] started`, `1. [?] unsure`.
+fn checkbox(item: &str) -> Option<(char, usize)> {
+    let after_marker = item.strip_prefix(['-', '*', '+']).or_else(|| {
+        let after_number = item.trim_start_matches(|c: char| c.is_ascii_digit());
+        (after_number.len() < item.len())
+            .then(|| after_number.strip_prefix(['.', ')']))
+            .flatten()
+    })?;
+    let mut inside = after_marker
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('[')?
+        .chars();
+    let status = inside.next().filter(|c| !matches!(c, '\n' | '\r'))?;
+    let after = inside.as_str().strip_prefix(']')?;
+    after
+        .chars()
+        .next()
+        .is_none_or(char::is_whitespace)
+        .then_some((status, item.len() - after.len()))
 }
 
 /// Whether an inline at `range` is part of the text of the heading being

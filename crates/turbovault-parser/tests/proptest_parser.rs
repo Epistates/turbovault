@@ -53,6 +53,9 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just("> [!note] ".to_string()),
         Just("- ".to_string()),
         Just("- [ ] ".to_string()),
+        Just("- [/] ".to_string()),
+        Just("  - [x] ".to_string()),
+        Just("2. [?] ".to_string()),
         Just("    ".to_string()),
         Just("%%".to_string()),
         Just("%20".to_string()),
@@ -92,6 +95,28 @@ fn check_note(text: &str) {
     for tag in &file.tags {
         assert_span(text, tag.position.offset, tag.position.length, "tag");
     }
+    // A task is one line of the note, the line holds a checkbox with the
+    // task's status, and tasks come in the order they are written.
+    for task in &file.tasks {
+        assert_span(text, task.position.offset, task.position.length, "task");
+        let line = &text[task.position.offset..task.position.offset + task.position.length];
+        assert!(
+            !line.contains('\n'),
+            "task {line:?} spans lines in {text:?}"
+        );
+        assert!(
+            line.contains(&format!("[{}]", task.status)),
+            "task {line:?} has no checkbox holding {:?} in {text:?}",
+            task.status
+        );
+        assert!(!task.content.trim().is_empty(), "empty task in {text:?}");
+    }
+    assert!(
+        file.tasks
+            .windows(2)
+            .all(|pair| pair[0].position.offset <= pair[1].position.offset),
+        "tasks out of order in {text:?}"
+    );
     for definition in parse_reference_definitions(text) {
         assert!(
             text.get(definition.destination.clone()).is_some(),
