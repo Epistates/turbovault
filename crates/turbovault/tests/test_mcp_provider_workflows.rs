@@ -2457,3 +2457,38 @@ async fn get_vault_context_reports_the_vaults_conventions_and_immutable_folders(
     .await;
     assert!(refused.contains("immutable"), "{refused}");
 }
+
+/// A client lets a model call only the tools it listed, so a result never
+/// suggests one it doesn't list.
+#[tokio::test]
+async fn results_suggest_only_listed_tools() {
+    let (_temp, server) = registered_server("listed").await;
+    server.set_listed_tools(
+        ["get_vault_context", "read_note", "search", "vault_health"]
+            .into_iter()
+            .map(String::from),
+    );
+
+    let health = call(&server, "vault_health", json!({})).await;
+    for step in health["next_steps"].as_array().into_iter().flatten() {
+        assert!(
+            ["get_vault_context", "read_note", "search", "vault_health"]
+                .contains(&step.as_str().expect("name")),
+            "{health}"
+        );
+    }
+    let context = call(&server, "get_vault_context", json!({})).await;
+    let groups = context["data"]["tools"].as_object().expect("tool groups");
+    let named: Vec<&str> = groups
+        .values()
+        .flat_map(|names| names.as_array().expect("names"))
+        .map(|name| name.as_str().expect("name"))
+        .collect();
+    assert!(!named.is_empty());
+    assert!(
+        named.iter().all(
+            |name| ["get_vault_context", "read_note", "search", "vault_health"].contains(name)
+        ),
+        "{named:?}"
+    );
+}

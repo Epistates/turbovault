@@ -122,15 +122,15 @@ struct OfmPointers {
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct ToolGroups {
-    file_operations: [&'static str; 8],
-    search: [&'static str; 4],
-    link_analysis: [&'static str; 4],
-    analysis: [&'static str; 4],
-    vault_management: [&'static str; 4],
-    templates: [&'static str; 3],
-    metadata: [&'static str; 3],
-    obsidian: [&'static str; 5],
-    batch: [&'static str; 1],
+    file_operations: &'static [&'static str],
+    search: &'static [&'static str],
+    link_analysis: &'static [&'static str],
+    analysis: &'static [&'static str],
+    vault_management: &'static [&'static str],
+    templates: &'static [&'static str],
+    metadata: &'static [&'static str],
+    obsidian: &'static [&'static str],
+    batch: &'static [&'static str],
 }
 
 const MARKDOWN_DIALECT: MarkdownDialect = MarkdownDialect {
@@ -161,7 +161,7 @@ const MARKDOWN_DIALECT: MarkdownDialect = MarkdownDialect {
 };
 
 const TOOL_GROUPS: ToolGroups = ToolGroups {
-    file_operations: [
+    file_operations: &[
         "read_note",
         "write_note",
         "edit_note",
@@ -171,44 +171,44 @@ const TOOL_GROUPS: ToolGroups = ToolGroups {
         "get_notes_info",
         "diff_notes",
     ],
-    search: [
+    search: &[
         "search",
         "find_similar",
         "query_metadata",
         "query_frontmatter_sql",
     ],
-    link_analysis: [
+    link_analysis: &[
         "get_links",
         "get_related_notes",
         "suggest_links",
         "graph_report",
     ],
-    analysis: [
+    analysis: &[
         "vault_health",
         "explain_vault",
         "note_quality",
         "find_stale_notes",
     ],
-    vault_management: [
+    vault_management: &[
         "list_vaults",
         "add_vault",
         "set_active_vault",
         "remove_vault",
     ],
-    templates: [
+    templates: &[
         "list_templates",
         "create_from_template",
         "find_notes_from_template",
     ],
-    metadata: ["update_frontmatter", "manage_tags", "inspect_frontmatter"],
-    obsidian: [
+    metadata: &["update_frontmatter", "manage_tags", "inspect_frontmatter"],
+    obsidian: &[
         "read_canvas",
         "write_canvas",
         "query_base",
         "query_tasks",
         "get_periodic_note",
     ],
-    batch: ["batch_execute"],
+    batch: &["batch_execute"],
 };
 
 #[turbomcp::server(name = "obsidian-vault", version = env!("CARGO_PKG_VERSION"))]

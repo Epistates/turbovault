@@ -137,9 +137,12 @@ const UNSCOPED_TOOLS: &[&str] = &[
 ];
 
 /// What the `vault` argument every vault-scoped tool takes says to a caller.
-const VAULT_PARAMETER_DESCRIPTION: &str = "Name of a registered vault to run this call against \
-    (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, \
-    so concurrent sessions can each work on their own.";
+///
+/// Forty-odd tools carry it, so every word costs forty-odd times over in the
+/// catalog a client loads. What naming a vault does not do (change the
+/// active one) is in `list_vaults`'s description.
+const VAULT_PARAMETER_DESCRIPTION: &str =
+    "Registered vault to run against (see list_vaults). Default: the active vault.";
 
 /// `tool` with an optional `vault` argument naming the vault the call runs
 /// against. The dispatcher takes it back out before the tool sees its
@@ -583,6 +586,11 @@ pub struct ObsidianMcpServer {
     prompt_routes: Arc<HashMap<String, String>>,
     /// Core tools that take the optional `vault` argument.
     vault_scoped: Arc<std::collections::HashSet<String>>,
+    /// The tools a client is shown, once the binary has applied its
+    /// visibility rules ([`Self::set_listed_tools`]). Results never point a
+    /// caller at a tool outside it: a client lets a model call only what it
+    /// listed. Unset, nothing is filtered.
+    listed_tools: Arc<std::sync::OnceLock<std::collections::HashSet<String>>>,
     #[cfg(feature = "plugin-api")]
     hooks: HookBus,
     /// Mounted plugins, retained so the server can start and stop each
@@ -882,6 +890,7 @@ impl ObsidianMcpServer {
             resource_templates: Arc::new(resource_templates),
             prompts: Arc::new(prompts),
             tool_routes: Arc::new(tool_routes),
+            listed_tools: Arc::new(std::sync::OnceLock::new()),
             resource_routes: Arc::new(resource_routes),
             prompt_routes: Arc::new(prompt_routes),
             vault_scoped: Arc::new(vault_scoped),
@@ -1082,6 +1091,46 @@ impl ObsidianMcpServer {
     #[doc(hidden)]
     pub async fn clear_active_fanout_test(&self, base_vault: &str) {
         self.core.clear_active_fanout_test(base_vault).await;
+    }
+}
+
+impl ObsidianMcpServer {
+    /// Tell the server which tools its clients are shown, after visibility
+    /// rules (hidden, disabled, advanced) are applied. From then on the tool
+    /// names a result suggests (`next_steps`, the tool groups
+    /// `get_vault_context` returns) are only listed ones. Takes effect once;
+    /// later calls change nothing.
+    pub fn set_listed_tools(&self, names: impl IntoIterator<Item = String>) {
+        let _ = self.listed_tools.set(names.into_iter().collect());
+    }
+
+    /// `result` with every tool name it suggests that isn't listed taken
+    /// out: `next_steps`, and the tool groups and OKF tools in
+    /// `get_vault_context`.
+    fn without_unlisted_tools(&self, mut result: ToolResult) -> ToolResult {
+        let Some(listed) = self.listed_tools.get() else {
+            return result;
+        };
+        let Some(structured) = result.structured_content.as_mut() else {
+            return result;
+        };
+        let keep = |names: &mut serde_json::Value| {
+            if let Some(names) = names.as_array_mut() {
+                names.retain(|name| name.as_str().is_none_or(|name| listed.contains(name)));
+            }
+        };
+        if let Some(next_steps) = structured.get_mut("next_steps") {
+            keep(next_steps);
+        }
+        if let Some(data) = structured.get_mut("data") {
+            if let Some(groups) = data.get_mut("tools").and_then(|g| g.as_object_mut()) {
+                groups.values_mut().for_each(keep);
+            }
+            if let Some(tools) = data.get_mut("okf").and_then(|okf| okf.get_mut("tools")) {
+                keep(tools);
+            }
+        }
+        result
     }
 }
 
@@ -1460,6 +1509,7 @@ impl ObsidianMcpServer {
         if self.plugin_owning_name(name).is_some() {
             return Ok(result);
         }
+        let result = self.without_unlisted_tools(result);
         let result = CoreToolHandler::compact_json_text(result);
         if RESOURCE_LINK_TOOLS.contains(&name) {
             return Ok(with_note_links(result));

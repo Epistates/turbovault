@@ -419,6 +419,12 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let server = tool_visibility.apply_to_layer(VisibilityLayer::new(server));
+    // Results suggest only tools the client is shown.
+    shutdown_handle.set_listed_tools(
+        turbomcp::McpHandler::list_tools(&server)
+            .into_iter()
+            .map(|tool| tool.name),
+    );
 
     match args.transport.as_str() {
         "stdio" => {

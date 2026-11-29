@@ -469,7 +469,7 @@ fn okf_context_block(bundle: &turbovault_core::okf::BundleInfo) -> Option<OkfCon
         } else {
             "This vault is an OKF bundle but has no root index.md. Run generate_index to create progressive-disclosure entry points (OKF §6)."
         },
-        tools: ["okf_validate", "generate_index", "append_log_entry"],
+        tools: &["okf_validate", "generate_index", "append_log_entry"],
     })
 }
 
@@ -484,7 +484,7 @@ struct OkfContext {
     has_root_log: bool,
     top_types: Vec<OkfTypeCount>,
     guidance: &'static str,
-    tools: [&'static str; 3],
+    tools: &'static [&'static str],
 }
 
 /// One OKF concept `type` and how many notes carry it.
