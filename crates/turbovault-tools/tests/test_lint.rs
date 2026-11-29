@@ -460,3 +460,39 @@ async fn a_tidy_vault_has_nothing_to_report() {
         .unwrap();
     assert_eq!(shown(&issues), []);
 }
+
+/// A page that cites its sources the way pages written in Obsidian do (a
+/// link to the captured source, or `sources` frontmatter) is grounded.
+#[tokio::test]
+async fn grounding_counts_links_to_sources_and_sources_frontmatter() {
+    use turbovault_tools::GroundingTools;
+    let (_dir, manager) = vault(&[
+        (".turbovault.yaml", "immutable: raw\n"),
+        ("raw/whitlock.md", "The plant stores forty megawatt hours of energy in total.\n"),
+        ("index.md", "* [[linked]] and [[fielded]] and [[bare]]\n"),
+        ("log.md", "## 2026-11-29\n* **Update**: Ingested the Whitlock report into three pages.\n"),
+        (
+            "linked.md",
+            "The pilot plant stores forty megawatt hours of energy. [[raw/whitlock|Whitlock 2024]]\n",
+        ),
+        (
+            "fielded.md",
+            "---\nsources:\n  - resource: /raw/whitlock.md\n    title: Whitlock 2024\n---\nThe pilot plant stores forty megawatt hours of energy.\n",
+        ),
+        ("bare.md", "The pilot plant stores forty megawatt hours of energy, people say.\n"),
+    ])
+    .await;
+    let tools = GroundingTools::new(manager);
+
+    let linked = tools.analyze_note("linked.md").await.unwrap();
+    assert!(!linked.uncited, "{linked:?}");
+    assert_eq!(linked.citations[0].url, "raw/whitlock.md");
+    let fielded = tools.analyze_note("fielded.md").await.unwrap();
+    assert_eq!(fielded.citations[0].text, "Whitlock 2024");
+
+    // The index, the log and the source itself aren't asked for citations.
+    let report = tools.find_ungrounded_notes(50).await.unwrap();
+    let paths: Vec<&str> = report.notes.iter().map(|note| note.path.as_str()).collect();
+    assert_eq!(paths, ["bare.md"]);
+    assert_eq!(report.total_notes, 3);
+}
