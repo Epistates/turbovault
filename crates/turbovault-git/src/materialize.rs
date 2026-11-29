@@ -17,6 +17,7 @@ use crate::repo::VaultRepo;
 use git2::Oid;
 use std::path::Path;
 use tracing::instrument;
+use turbovault_core::Precondition;
 
 /// A marker in the git directory naming a commit's parent and its paths,
 /// written just before the ref moves and removed once the commit is in the
@@ -107,7 +108,7 @@ impl VaultRepo {
             let new_entry = entry_at(new_tree.as_ref(), rel)?;
             let target = workdir.join(rel);
 
-            let on_disk = working_blob(&target)?;
+            let on_disk = self.working_blob(rel, &target)?;
             let file_is_new = if on_disk == Some(new_entry.map(|e| e.0)) {
                 true
             } else if on_disk == Some(old_entry.map(|e| e.0)) {
@@ -135,6 +136,21 @@ impl VaultRepo {
         }
         index.write()?;
         Ok(())
+    }
+
+    /// What working-tree path `rel` (at `target`) holds: `Some(Some(blob))`
+    /// for a regular file, the blob Git would store for it, `Some(None)` for
+    /// nothing, and `None` for anything else (a directory or a symlink),
+    /// which is never overwritten.
+    fn working_blob(&self, rel: &str, target: &Path) -> Result<Option<Option<Oid>>> {
+        match std::fs::symlink_metadata(target) {
+            Ok(metadata) if metadata.file_type().is_file() => Ok(Some(Some(
+                self.content_token(rel, &std::fs::read(target)?)?,
+            ))),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(None)),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The repository's index as `.git/index` holds it now.
@@ -182,15 +198,11 @@ impl VaultRepo {
             .ok_or_else(|| Error::other("bare repository has no working tree"))?;
 
         for rel in paths {
-            let expected = match tree.as_ref() {
-                Some(tree) => match tree.get_path(Path::new(rel)) {
-                    Ok(entry) => Some(repo.find_blob(entry.id())?.content().to_vec()),
-                    Err(error) if error.code() == git2::ErrorCode::NotFound => None,
-                    Err(error) => return Err(Error::Git(error)),
-                },
-                None => None,
-            };
+            let expected = entry_at(tree.as_ref(), rel)?.map(|(blob, _)| blob);
             let target = workdir.join(rel);
+            // Compared as Git compares them, through the path's clean
+            // filters: a note checked out with CRLF from an LF commit is
+            // unchanged, as `git status` says.
             let actual = match std::fs::symlink_metadata(&target) {
                 // A path the commit doesn't have, opening a file stored under
                 // another spelling of its name: on a filesystem that folds
@@ -198,7 +210,9 @@ impl VaultRepo {
                 // and this path is as absent here as it is in the commit,
                 // which is what lets a note be renamed by case.
                 Ok(_) if expected.is_none() && !stored_under_this_name(&target) => None,
-                Ok(metadata) if metadata.file_type().is_file() => Some(std::fs::read(&target)?),
+                Ok(metadata) if metadata.file_type().is_file() => {
+                    Some(self.content_token(rel, &std::fs::read(&target)?)?)
+                }
                 Ok(_) => {
                     return Err(Error::other(format!(
                         "working-tree path '{rel}' is not a regular file; refusing to overwrite it"
@@ -216,6 +230,59 @@ impl VaultRepo {
         Ok(())
     }
 
+    /// `preconditions` with each `ExpectBlob` token taken from the working
+    /// tree put in the commit's terms. A caller's token is the blob id of the
+    /// bytes it read from the working file (`read_note` hashes what it
+    /// returns). Where a clean filter makes an unchanged working file differ
+    /// from its blob (a CRLF checkout of an LF commit), that token isn't the
+    /// HEAD blob, so it is translated to the HEAD blob when the working file
+    /// still holds exactly the bytes it names and Git calls it unchanged.
+    /// Call under the commit lock, after the working-tree check.
+    pub(crate) fn preconditions_as_committed(
+        &self,
+        base_tree: Option<Oid>,
+        preconditions: &[(String, Precondition)],
+    ) -> Result<Vec<(String, Precondition)>> {
+        let repo = self.git();
+        let tree = base_tree.map(|oid| repo.find_tree(oid)).transpose()?;
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| Error::other("bare repository has no working tree"))?;
+        let mut out = Vec::with_capacity(preconditions.len());
+        for (path, precondition) in preconditions {
+            let committed = match precondition {
+                Precondition::ExpectBlob(hex) => {
+                    let head = entry_at(tree.as_ref(), path)?.map(|(blob, _)| blob);
+                    match (Oid::from_str(hex), head) {
+                        (Ok(token), Some(head)) if token != head => {
+                            let target = workdir.join(path);
+                            let is_file = std::fs::symlink_metadata(&target)
+                                .is_ok_and(|metadata| metadata.file_type().is_file());
+                            let read = if is_file {
+                                Some(std::fs::read(&target)?)
+                            } else {
+                                None
+                            };
+                            match read {
+                                Some(bytes)
+                                    if Self::blob_oid_of(&bytes)? == token
+                                        && self.content_token(path, &bytes)? == head =>
+                                {
+                                    Precondition::ExpectBlob(head.to_string())
+                                }
+                                _ => precondition.clone(),
+                            }
+                        }
+                        _ => precondition.clone(),
+                    }
+                }
+                other => other.clone(),
+            };
+            out.push((path.clone(), committed));
+        }
+        Ok(out)
+    }
+
     /// Materialize `paths` from `commit`'s tree into the working tree, and sync
     /// the index to that tree. For each path: present in the tree → write its
     /// blob atomically (temp + rename, parent dirs created); absent → remove the
@@ -226,6 +293,20 @@ impl VaultRepo {
         name = "git_materialize"
     )]
     pub fn materialize(&self, commit: Oid, paths: &[String]) -> Result<()> {
+        self.materialize_written(commit, paths, &[])
+    }
+
+    /// [`Self::materialize`], writing `written`'s bytes for the paths it
+    /// names instead of their blobs: the content a write was asked to put
+    /// there. They differ only where a clean filter changed what was stored
+    /// (CRLF content in a checkout that converts line endings), and there
+    /// the file should hold what was written, as it does after a `git add`.
+    pub(crate) fn materialize_written(
+        &self,
+        commit: Oid,
+        paths: &[String],
+        written: &[(&str, &[u8])],
+    ) -> Result<()> {
         let repo = self.git();
         let workdir = repo
             .workdir()
@@ -240,9 +321,12 @@ impl VaultRepo {
             let target = workdir.join(rel);
             let entry = entry_at(Some(&tree), rel)?;
             match entry {
-                Some((blob, _)) => {
-                    turbovault_core::write_atomic(&target, repo.find_blob(blob)?.content())?;
-                }
+                Some((blob, _)) => match written.iter().find(|(path, _)| path == rel) {
+                    Some((_, bytes)) => turbovault_core::write_atomic(&target, bytes)?,
+                    None => {
+                        turbovault_core::write_atomic(&target, repo.find_blob(blob)?.content())?
+                    }
+                },
                 // Removed in this commit: delete the working-tree file if present.
                 None if target.exists() => std::fs::remove_file(&target)?,
                 None => {}
@@ -294,20 +378,6 @@ fn entry_at(tree: Option<&git2::Tree<'_>>, rel: &str) -> Result<Option<Entry>> {
         Ok(entry) => Ok(Some((entry.id(), entry.filemode()))),
         Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
         Err(error) => Err(Error::Git(error)),
-    }
-}
-
-/// What a working-tree path holds: `Some(Some(blob))` for a regular file,
-/// `Some(None)` for nothing, and `None` for anything else (a directory or a
-/// symlink), which is never overwritten.
-fn working_blob(target: &Path) -> Result<Option<Option<Oid>>> {
-    match std::fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            Ok(Some(Some(Oid::hash_file(git2::ObjectType::Blob, target)?)))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(None)),
-        Err(error) => Err(error.into()),
     }
 }
 

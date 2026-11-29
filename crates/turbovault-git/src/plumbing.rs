@@ -60,7 +60,7 @@ impl VaultRepo {
         for change in changes {
             match change {
                 TreeChange::Upsert { path, content } => {
-                    let blob = repo.blob(content)?;
+                    let blob = self.clean_blob(path, content)?;
                     index.add(&IndexEntry {
                         ctime: IndexTime::new(0, 0),
                         mtime: IndexTime::new(0, 0),
@@ -82,6 +82,31 @@ impl VaultRepo {
             }
         }
         Ok(index.write_tree_to(repo)?)
+    }
+
+    /// Write `content` as the blob Git would store for `path`: through the
+    /// clean filters its attributes and config ask for (`text`/`eol`,
+    /// `core.autocrlf`, `ident`), as `git add` does. A note written with
+    /// CRLF in a checkout that converts line endings is stored with LF, so
+    /// `git status` agrees with the commit.
+    pub(crate) fn clean_blob(&self, path: &str, content: &[u8]) -> Result<Oid> {
+        let repo = self.git();
+        if !may_be_filtered(content) {
+            return Ok(repo.blob(content)?);
+        }
+        let mut writer = repo.blob_writer(Some(Path::new(path)))?;
+        std::io::Write::write_all(&mut writer, content)?;
+        Ok(writer.commit()?)
+    }
+
+    /// The blob id Git would store for `content` at `path`
+    /// ([`Self::clean_blob`]): the HEAD blob, for a working file `git status`
+    /// calls unchanged, whatever its line endings on disk.
+    pub(crate) fn content_token(&self, path: &str, content: &[u8]) -> Result<Oid> {
+        if !may_be_filtered(content) {
+            return Self::blob_oid_of(content);
+        }
+        self.clean_blob(path, content)
     }
 
     /// Create a commit object from `tree` and `parents` **without moving any
@@ -138,6 +163,14 @@ impl VaultRepo {
     fn author_signature(&self) -> Result<Signature<'static>> {
         Ok(Signature::now("TurboVault", "turbovault@localhost")?)
     }
+}
+
+/// Whether a clean filter could change `content`. The filters libgit2 runs
+/// are the line-ending conversion, which only removes carriage returns, and
+/// `ident`, which only collapses `$Id: ...$`; content with neither is stored
+/// as is, and hashing it needs no attribute lookup and no object write.
+fn may_be_filtered(content: &[u8]) -> bool {
+    content.contains(&b'\r') || content.windows(3).any(|window| window == b"$Id")
 }
 
 #[cfg(test)]

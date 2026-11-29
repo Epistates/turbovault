@@ -150,7 +150,9 @@ impl VaultRepo {
                 // stale read aborts loudly (the reconsideration domino) even
                 // when the resulting tree would be identical, because the
                 // read was against a now-changed base.
-                self.check_preconditions(base_tree, &plan.preconditions)?;
+                let preconditions =
+                    self.preconditions_as_committed(base_tree, &plan.preconditions)?;
+                self.check_preconditions(base_tree, &preconditions)?;
                 let tree_changes = self.resolve_tree_changes(base_tree, &plan.changes)?;
                 let tree = self.build_tree(base_tree, &tree_changes)?;
                 // turbovault-4nc: identity-tree short-circuit. If the changes
@@ -200,7 +202,15 @@ impl VaultRepo {
             // The commit is the write, so if this fails it has still landed;
             // the marker stays, and the next write (or the next process to
             // open the repository) finishes it.
-            if let Err(error) = self.materialize(commit, &changed) {
+            let written: Vec<(&str, &[u8])> = plan
+                .changes
+                .iter()
+                .filter_map(|change| match change {
+                    Change::Upsert { path, content } => Some((path.as_str(), content.as_slice())),
+                    _ => None,
+                })
+                .collect();
+            if let Err(error) = self.materialize_written(commit, &changed, &written) {
                 return Err(Error::other(format!(
                     "commit {commit} landed, but writing it to the working tree failed: \
                      {error}. It will be written out before the next write"
@@ -339,6 +349,45 @@ mod tests {
             .unwrap_err();
         assert!(!vr.git().path().join(RESYNC_MARKER).exists());
         assert_eq!(read_wt(&vr, "note.md"), "v1");
+    }
+
+    /// `core.autocrlf=true` (Git for Windows' default) checks an LF commit
+    /// out with CRLF. The note is unchanged as far as Git is concerned, so a
+    /// write holding the token of what was read goes ahead, the commit keeps
+    /// LF and the file keeps the CRLF it was written with.
+    #[test]
+    fn a_crlf_checkout_under_autocrlf_can_be_written() {
+        let (tmp, vr) = open_unborn();
+        drop(vr);
+        Repository::open(tmp.path())
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
+        let vr = VaultRepo::open(tmp.path()).unwrap();
+        vr.commit_changeset(&ChangePlan::new("seed").create("note.md", "a\nb\n"))
+            .unwrap();
+        std::fs::write(workfile(&vr, "note.md"), "a\r\nb\r\n").unwrap();
+
+        let read = VaultRepo::blob_oid_of(b"a\r\nb\r\n").unwrap();
+        let result = vr
+            .commit_changeset(&ChangePlan::new("u").update(
+                "note.md",
+                "a\r\nc\r\n",
+                read.to_string(),
+            ))
+            .unwrap();
+        assert_eq!(read_wt(&vr, "note.md"), "a\r\nc\r\n");
+        let blob = vr
+            .blob_oid_at(
+                vr.git().find_commit(result.commit).unwrap().tree_id(),
+                "note.md",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(vr.read_blob(blob).unwrap(), b"a\nc\n");
+        assert_eq!(status(&vr, "note.md"), git2::Status::CURRENT);
     }
 
     #[test]
