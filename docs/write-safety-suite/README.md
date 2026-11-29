@@ -172,7 +172,7 @@ transaction suite's job.
 
 Corollary: `BatchWorld`'s isolation invokers use `plan` + `apply_changes`, not
 the `batch_execute` wire tool, on purpose. `batch_execute` returns
-`Ok(BatchResult { success: false, errors: [e.to_string()] })` on failure — it
+`Ok(BatchReport { success: false, errors: [..], .. })` on failure, which
 **stringifies the typed error kind** the `Outcome` assertions need. That
 envelope (and its atomicity semantics) is the transaction suite's concern, not
 WSS's.

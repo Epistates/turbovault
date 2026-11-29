@@ -23,9 +23,14 @@
 //!   the link-aware / metadata / template ops (translated via the domain
 //!   tools' `compute_*` helpers, per design §5.4)
 //!
-//! ### BatchResult
+//! ### BatchReport and BatchResult
 //!
-//! [`BatchResult`] describes an execution outcome:
+//! [`BatchReport`] is what the `batch_execute` tool returns: whether the
+//! batch landed, which operation stopped it, whether it stopped partway, and
+//! one compact [`OperationReport`] per operation (type, path,
+//! [`OperationStatus`] and the note's new hash, never its content).
+//!
+//! [`BatchResult`], the older shape, describes an execution outcome:
 //! - Overall success/failure status
 //! - Count of executed operations
 //! - First failure point (if any)

@@ -10,7 +10,7 @@ TurboVault is a Rust workspace of 14 crates. The MCP server is `turbovault`; the
 | [turbovault-vault](../../crates/turbovault-vault/README.md) | The note cache, the freshness gate and the write path | `VaultManager`, `WriteSubstrate`, `EditEngine` |
 | [turbovault-git](../../crates/turbovault-git/README.md) | Git write substrate: one commit per write or batch, fanout worktrees | `VaultRepo`, `CommitLocks`, `FanoutWorktree` |
 | [turbovault-audit](../../crates/turbovault-audit/README.md) | Hash-chained audit log, snapshots, rollback | `AuditLog`, `AuditEntry`, `SnapshotStore`, `RollbackEngine` |
-| [turbovault-batch](../../crates/turbovault-batch/README.md) | Batch operation types and validation | `BatchOperation`, `BatchResult` |
+| [turbovault-batch](../../crates/turbovault-batch/README.md) | Batch operation types and validation | `BatchOperation`, `BatchReport`, `BatchResult` |
 | [turbovault-export](../../crates/turbovault-export/README.md) | JSON and CSV reports | `HealthReportExporter`, `VaultStatsExporter`, `BrokenLinksExporter` |
 | [turbovault-sql](../../crates/turbovault-sql/README.md) | SQL over frontmatter with GlueSQL | `FrontmatterSqlEngine` |
 | [turbovault-tools](../../crates/turbovault-tools/README.md) | The logic behind the MCP tools | `SearchEngine`, `SimilarityEngine`, `GraphTools`, `BatchTools`, `TemplateEngine`, the Bases evaluator, task queries, periodic notes |
