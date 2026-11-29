@@ -142,13 +142,13 @@ impl Op<WireWorld> for WriteNote {
 /// (token undefined for the state) and SKIP duplicates (WORKDIR == HEAD/INDEX)
 /// are omitted.
 ///
-/// On git every dirty state refuses, whatever the precondition: even proof of the
-/// current bytes (`Index`/`Workdir`) does not license writing over uncommitted work,
-/// and `Blind`, the force hatch, is off by default (`dirty-tree-policy.md`). The
-/// `e---u`/Untracked cells split the two backends with DIFFERENT `expected`, straight
-/// from the CSV's `backend` column: on git it is a dirty untracked tree (refuse), on
-/// direct it is merely a present file (direct is git-blind), and `just wss-audit`
-/// checks both arms.
+/// On git a staged change refuses whatever the precondition, and so does an unstaged
+/// outside edit (`etc-u`, `e---u`) unless the caller proves its current bytes
+/// (`Workdir`): then the edit is committed first, on its own, and the write lands on
+/// top (`dirty-tree-policy.md`). `Blind`, the force hatch, is off by default. The
+/// `e---u`/Untracked cells split the two backends with DIFFERENT `expected` where the
+/// CSV's `backend` column says so: on git it is a dirty untracked tree, on direct
+/// merely a present file (direct is git-blind), and `just wss-audit` checks both arms.
 const CASES: &[Case] = &[
     // ── Blind (no precondition) → OK on clean/absent; git dirty states refuse ──
     Case::new(P::Blind, S::Absent, O::Ok),
@@ -183,11 +183,11 @@ const CASES: &[Case] = &[
     Case::new(P::Index, S::NewStaged, O::ConcurrencyError),
     Case::new(P::Index, S::NewStagedUnstaged, O::ConcurrencyError),
     // ── ExpectBlob(WORKDIR) — proving the on-disk bytes; SKIP where ==HEAD/INDEX ─
-    Case::new(P::Workdir, S::CommittedUnstaged, O::ConcurrencyError),
+    Case::new(P::Workdir, S::CommittedUnstaged, O::Ok),
     Case::new(P::Workdir, S::CommittedStagedUnstaged, O::ConcurrencyError),
     Case::new(P::Workdir, S::IntentToAdd, O::ConcurrencyError),
     Case::new(P::Workdir, S::NewStagedUnstaged, O::ConcurrencyError),
-    Case::new(P::Workdir, S::Untracked, O::ConcurrencyError).on(Backend::Git),
+    Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Git),
     Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Direct),
     // ── ExpectBlob(WRONG) → refuse in every state ────────────────────────────
     Case::new(P::Wrong, S::Absent, O::ConcurrencyError),

@@ -53,6 +53,32 @@ pub struct ChangesetResult {
 }
 
 impl VaultRepo {
+    /// Commit `edits`, a person's uncommitted changes to working files, on
+    /// their own on top of `tip` (whose tree is `base_tree`), as the
+    /// configured author, without moving any ref. Returns the commit.
+    fn commit_outside_edits(
+        &self,
+        tip: Option<Oid>,
+        base_tree: Option<Oid>,
+        edits: &[(String, Vec<u8>)],
+    ) -> Result<Oid> {
+        let changes: Vec<TreeChange> = edits
+            .iter()
+            .map(|(path, content)| TreeChange::Upsert {
+                path: path.clone(),
+                content: content.clone(),
+            })
+            .collect();
+        let tree = self.build_tree(base_tree, &changes)?;
+        let paths: Vec<&str> = edits.iter().map(|(path, _)| path.as_str()).collect();
+        let message = match paths.as_slice() {
+            [one] => format!("Outside edit to {one}"),
+            many => format!("Outside edits to {}", many.join(", ")),
+        };
+        let parents: Vec<Oid> = tip.into_iter().collect();
+        self.commit_tree(tree, &parents, &message)
+    }
+
     /// Fold a plan's [`Change`]s into [`TreeChange`]s the object-DB plumbing
     /// understands: `Upsert`/`Remove` map straight through; `Rename` reads
     /// `from`'s bytes off `base_tree` (the CAS-resolved base, under the
@@ -126,6 +152,14 @@ impl VaultRepo {
         // Errors if HEAD is detached, or not on the configured branch.
         let refname = self.commit_ref()?;
         let changed = plan.touched_paths();
+        let carried: Vec<&str> = plan
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Rename { from, .. } => Some(from.as_str()),
+                _ => None,
+            })
+            .collect();
 
         self.with_commit_lock(|| {
             // An earlier write that landed its commit but did not finish
@@ -146,7 +180,20 @@ impl VaultRepo {
                     None => None,
                 };
                 self.refuse_submodule_paths(base_tree, &changed)?;
-                self.ensure_worktree_matches_commit(tip, &changed)?;
+                // A person's uncommitted edit the caller read and wrote on
+                // top of is committed first, on its own, and the plan is
+                // checked and built on that commit. Both land with one ref
+                // move, so nothing can come between them.
+                let edits = self.outside_edits(tip, &changed, &plan.preconditions, &carried)?;
+                let (parent, base_tree) = if edits.is_empty() {
+                    (tip, base_tree)
+                } else {
+                    let commit = self.commit_outside_edits(tip, base_tree, &edits)?;
+                    (
+                        Some(commit),
+                        Some(self.git().find_commit(commit)?.tree_id()),
+                    )
+                };
                 // Abort the whole plan if any precondition is stale. This
                 // MUST run before the identity-tree short-circuit below: a
                 // stale read aborts loudly (the reconsideration domino) even
@@ -164,12 +211,21 @@ impl VaultRepo {
                 // skips the ref CAS. The working tree already matches HEAD, so
                 // materialize + the reindex hook are skipped below too.
                 if Some(tree) == base_tree {
-                    return Ok(None);
+                    // With outside edits, the plan wrote what the person
+                    // had already written: their commit is the write.
+                    if edits.is_empty() {
+                        return Ok(None);
+                    }
+                    self.mark_resync(tip, &changed)?;
+                    return Ok(parent);
                 }
-                let parents: Vec<Oid> = tip.into_iter().collect();
+                let parents: Vec<Oid> = parent.into_iter().collect();
                 let commit = self.commit_tree(tree, &parents, &plan.message)?;
                 // From here the ref may move; record what to finish if the
-                // working tree is not written after it does.
+                // working tree is not written after it does. Recorded against
+                // `tip`, not the outside edit's commit: finishing then never
+                // takes a person's edit on disk for TurboVault's own, so it
+                // never overwrites one.
                 self.mark_resync(tip, &changed)?;
                 Ok(Some(commit))
             });
@@ -447,6 +503,96 @@ mod tests {
         ));
         assert_eq!(vr.head_oid(), head_before, "ref did not advance");
         assert_eq!(read_wt(&vr, "note.md"), "manual edit");
+    }
+
+    /// A person edited the note and the caller read their edit: the edit is
+    /// committed on its own, as the configured author, and the write lands
+    /// on top of it.
+    #[test]
+    fn a_write_holding_the_hash_of_an_outside_edit_commits_the_edit_first() {
+        let (tmp, vr) = open_unborn();
+        drop(vr);
+        let vr = VaultRepo::open(tmp.path())
+            .unwrap()
+            .with_author("Vault Bot", "bot@example.com");
+        vr.commit_changeset(&ChangePlan::new("seed").create("note.md", "v1"))
+            .unwrap();
+        let seed = vr.head_oid().unwrap();
+        std::fs::write(workfile(&vr, "note.md"), "v1 and a person's edit").unwrap();
+        let read = VaultRepo::blob_oid_of(b"v1 and a person's edit").unwrap();
+
+        let result = vr
+            .commit_changeset(&ChangePlan::new("agent").update(
+                "note.md",
+                "the agent's version",
+                read.to_string(),
+            ))
+            .unwrap();
+        assert_eq!(read_wt(&vr, "note.md"), "the agent's version");
+        assert_eq!(status(&vr, "note.md"), git2::Status::CURRENT);
+
+        let write = vr.git().find_commit(result.commit).unwrap();
+        let outside = write.parent(0).unwrap();
+        assert_eq!(outside.parent_id(0).unwrap(), seed);
+        assert_eq!(outside.message().ok(), Some("Outside edit to note.md"));
+        assert_eq!(outside.author().name().ok(), Some("Vault Bot"));
+        assert_eq!(
+            vr.read_at(outside.id(), "note.md").unwrap().as_deref(),
+            Some(b"v1 and a person's edit".as_slice())
+        );
+    }
+
+    /// The same for a note a person created and never committed.
+    #[test]
+    fn a_write_holding_the_hash_of_an_untracked_note_commits_it_first() {
+        let (_tmp, vr) = open_unborn();
+        vr.commit_changeset(&ChangePlan::new("seed").create("seed.md", "s"))
+            .unwrap();
+        std::fs::write(workfile(&vr, "draft.md"), "a person's draft").unwrap();
+        let read = VaultRepo::blob_oid_of(b"a person's draft").unwrap();
+
+        let result = vr
+            .commit_changeset(&ChangePlan::new("agent").update(
+                "draft.md",
+                "the agent's version",
+                read.to_string(),
+            ))
+            .unwrap();
+        let outside = vr
+            .git()
+            .find_commit(result.commit)
+            .unwrap()
+            .parent(0)
+            .unwrap();
+        assert_eq!(outside.message().ok(), Some("Outside edit to draft.md"));
+        assert_eq!(
+            vr.read_at(outside.id(), "draft.md").unwrap().as_deref(),
+            Some(b"a person's draft".as_slice())
+        );
+        assert_eq!(read_wt(&vr, "draft.md"), "the agent's version");
+    }
+
+    /// Without the hash of the person's edit the write is refused, and the
+    /// refusal says which hash would let it go ahead.
+    #[test]
+    fn a_write_over_an_unread_outside_edit_names_the_hash_to_use() {
+        let (_tmp, vr) = open_unborn();
+        vr.commit_changeset(&ChangePlan::new("seed").create("note.md", "v1"))
+            .unwrap();
+        let head = vr.head_oid();
+        std::fs::write(workfile(&vr, "note.md"), "a person's edit").unwrap();
+        let v1 = VaultRepo::blob_oid_of(b"v1").unwrap();
+        let read = VaultRepo::blob_oid_of(b"a person's edit").unwrap();
+
+        let error = vr
+            .commit_changeset(&ChangePlan::new("agent").update("note.md", "v2", v1.to_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outside TurboVault"), "{error}");
+        assert!(error.contains(&read.to_string()), "{error}");
+        assert!(error.contains("read_note"), "{error}");
+        assert_eq!(vr.head_oid(), head);
+        assert_eq!(read_wt(&vr, "note.md"), "a person's edit");
     }
 
     #[test]

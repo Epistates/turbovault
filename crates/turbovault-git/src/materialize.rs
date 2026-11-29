@@ -177,6 +177,30 @@ impl VaultRepo {
         base: Option<Oid>,
         paths: &[String],
     ) -> Result<()> {
+        self.outside_edits(base, paths, &[], &[]).map(|_| ())
+    }
+
+    /// The changes made outside TurboVault, and not committed, to the
+    /// working files of `paths` (a person editing a note in Obsidian, or
+    /// creating one), that the write may commit first: `(path, bytes)` for
+    /// each touched path whose working file differs from `base` (a commit)
+    /// and whose precondition is an `ExpectBlob` naming the file's bytes as
+    /// they are now, or which is in `carried`, the sources of the plan's
+    /// renames, whose bytes move as they are. Either way the write is based
+    /// on the person's edit and loses none of it, so the edit is committed
+    /// on its own and the write lands after it.
+    ///
+    /// Anything else in the way refuses the write, leaving the working tree
+    /// as it is: a change staged anywhere (the user's `git add` means "not
+    /// yet"), a working file that differs with any other precondition, and
+    /// a path that isn't a regular file. Call while holding the commit lock.
+    pub(crate) fn outside_edits(
+        &self,
+        base: Option<Oid>,
+        paths: &[String],
+        preconditions: &[(String, Precondition)],
+        carried: &[&str],
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let repo = self.git();
         let tree = match base {
             Some(oid) => Some(repo.find_commit(oid)?.tree()?),
@@ -197,22 +221,18 @@ impl VaultRepo {
             .workdir()
             .ok_or_else(|| Error::other("bare repository has no working tree"))?;
 
+        let mut edits = Vec::new();
         for rel in paths {
             let expected = entry_at(tree.as_ref(), rel)?.map(|(blob, _)| blob);
             let target = workdir.join(rel);
-            // Compared as Git compares them, through the path's clean
-            // filters: a note checked out with CRLF from an LF commit is
-            // unchanged, as `git status` says.
-            let actual = match std::fs::symlink_metadata(&target) {
+            let bytes = match std::fs::symlink_metadata(&target) {
                 // A path the commit doesn't have, opening a file stored under
                 // another spelling of its name: on a filesystem that folds
                 // names, `Plan.md` opens `plan.md`. That file is `plan.md`'s,
                 // and this path is as absent here as it is in the commit,
                 // which is what lets a note be renamed by case.
                 Ok(_) if expected.is_none() && !stored_under_this_name(&target) => None,
-                Ok(metadata) if metadata.file_type().is_file() => {
-                    Some(self.content_token(rel, &std::fs::read(&target)?)?)
-                }
+                Ok(metadata) if metadata.file_type().is_file() => Some(std::fs::read(&target)?),
                 Ok(_) => {
                     return Err(Error::other(format!(
                         "working-tree path '{rel}' is not a regular file; refusing to overwrite it"
@@ -221,13 +241,39 @@ impl VaultRepo {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
             };
-            if actual != expected {
+            // Compared as Git compares them, through the path's clean
+            // filters: a note checked out with CRLF from an LF commit is
+            // unchanged, as `git status` says.
+            let actual = bytes
+                .as_deref()
+                .map(|bytes| self.content_token(rel, bytes))
+                .transpose()?;
+            if actual == expected {
+                continue;
+            }
+            let Some(bytes) = bytes else {
                 return Err(Error::concurrency(format!(
-                    "working-tree path '{rel}' differs from HEAD; commit, restore, or move the local change before retrying"
+                    "'{rel}' was deleted outside TurboVault and the deletion isn't committed, \
+                     so nothing was written. Commit or undo the deletion, then write again"
+                )));
+            };
+            let read = Self::blob_oid_of(&bytes)?;
+            let names_these_bytes = preconditions.iter().any(|(path, precondition)| {
+                path == rel
+                    && matches!(precondition, Precondition::ExpectBlob(hex)
+                        if Oid::from_str(hex).is_ok_and(|token| token == read || Some(token) == actual))
+            });
+            if !names_these_bytes && !carried.contains(&rel.as_str()) {
+                return Err(Error::concurrency(format!(
+                    "'{rel}' has changes made outside TurboVault (a person editing it, say) that \
+                     aren't committed, so it wasn't written over. Read it again to see them: \
+                     read_note returns the hash {read}, and an expected_hash of {read} lets the \
+                     write go ahead, committing those changes first"
                 )));
             }
+            edits.push((rel.clone(), bytes));
         }
-        Ok(())
+        Ok(edits)
     }
 
     /// `preconditions` with each `ExpectBlob` token taken from the working

@@ -3,8 +3,9 @@
 //! `update_frontmatter`.
 //!
 //! `invoke` passes the [`Precondition`] straight to the tools-layer surface, which
-//! takes one since the qae.9.1 cutover. On git a dirty path refuses even with proof
-//! of its current bytes: the strict dirty-tree default (`dirty-tree-policy.md`).
+//! takes one since the qae.9.1 cutover. On git a dirty path refuses unless the
+//! caller proves its current bytes (`Workdir`), when an unstaged outside edit is
+//! committed first and the tag edit goes ahead (`dirty-tree-policy.md`).
 
 use crate::harness::backend::{
     Backend, BatchWorld, Layer, MSG, ToolsWorld, WireWorld, observe, observe_outcome,
@@ -112,11 +113,11 @@ const CASES: &[Case] = &[
     Case::new(P::Index, S::NewStaged, O::ConcurrencyError),
     Case::new(P::Index, S::NewStagedUnstaged, O::ConcurrencyError),
     // ── ExpectBlob(WORKDIR) — proving on-disk bytes; SKIP where == HEAD/INDEX ─
-    Case::new(P::Workdir, S::CommittedUnstaged, O::ConcurrencyError),
+    Case::new(P::Workdir, S::CommittedUnstaged, O::Ok),
     Case::new(P::Workdir, S::CommittedStagedUnstaged, O::ConcurrencyError),
     Case::new(P::Workdir, S::IntentToAdd, O::ConcurrencyError),
     Case::new(P::Workdir, S::NewStagedUnstaged, O::ConcurrencyError),
-    Case::new(P::Workdir, S::Untracked, O::ConcurrencyError).on(Backend::Git),
+    Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Git),
     Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Direct),
     // ── ExpectBlob(WRONG) → refuse everywhere; NoFile on absent ──────────────
     Case::new(P::Wrong, S::Absent, O::NoFile),
