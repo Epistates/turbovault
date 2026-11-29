@@ -3,6 +3,7 @@
 use crate::file_tools::{
     deep_merge, reconstruct_content, split_editable_frontmatter, split_frontmatter,
 };
+use crate::read_modify_write::{Change, read_modify_write};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -180,6 +181,11 @@ impl MetadataTools {
     /// * `path` - Relative path to note in vault
     /// * `frontmatter` - JSON object with frontmatter keys to set
     /// * `merge` - If true, deep-merge into existing frontmatter. If false, replace entirely.
+    /// * `precondition` - A caller's `ExpectBlob` is checked as it is. One
+    ///   that doesn't name the note's content (`ExpectExists`, `Blind`) is
+    ///   tightened to the text this call read, and the update is worked out
+    ///   again if another change lands first, so parallel updates of one
+    ///   note all land.
     pub async fn update_frontmatter(
         &self,
         path: &str,
@@ -188,14 +194,19 @@ impl MetadataTools {
         precondition: Precondition,
         message: &str,
     ) -> Result<Value> {
-        let (new_content, info) = self
-            .compute_update_frontmatter(path, frontmatter, merge)
-            .await?;
-        let file_path = PathBuf::from(path);
-        self.manager
-            .write_file(&file_path, &new_content, precondition, message)
-            .await?;
-        Ok(info)
+        read_modify_write(
+            &self.manager,
+            &PathBuf::from(path),
+            &precondition,
+            message,
+            |existing| {
+                let content = existing.ok_or_else(|| Error::file_not_found(path))?;
+                let (content, report) =
+                    updated_frontmatter(path, content, frontmatter.clone(), merge)?;
+                Ok(Change::Write { content, report })
+            },
+        )
+        .await
     }
 
     /// turbovault-gje: pure compute variant of [`Self::update_frontmatter`]
@@ -212,38 +223,7 @@ impl MetadataTools {
     ) -> Result<(String, Value)> {
         let file_path = PathBuf::from(path);
         let content = self.manager.read_file(&file_path).await?;
-
-        let (existing_yaml, body) = split_editable_frontmatter(path, &content)?;
-
-        let existing_fm: serde_json::Map<String, Value> = if let Some(yaml_str) = &existing_yaml {
-            turbovault_parser::parse_frontmatter_yaml(yaml_str).map_err(|e| {
-                Error::parse_error(format!("Failed to parse existing frontmatter YAML: {}", e))
-            })?
-        } else {
-            serde_json::Map::new()
-        };
-
-        let final_fm = if merge {
-            let overlay = Value::Object(frontmatter);
-            let mut base = Value::Object(existing_fm);
-            deep_merge(&mut base, overlay);
-            match base {
-                Value::Object(map) => map,
-                _ => serde_json::Map::new(),
-            }
-        } else {
-            frontmatter
-        };
-
-        let new_content = reconstruct_content(Some(&final_fm), &body);
-
-        let info = json!({
-            "path": path,
-            "status": "updated",
-            "merge": merge,
-            "keys_set": final_fm.keys().collect::<Vec<_>>()
-        });
-        Ok((new_content, info))
+        updated_frontmatter(path, &content, frontmatter, merge)
     }
 
     /// Manage tags on a note (add, remove, list)
@@ -251,6 +231,9 @@ impl MetadataTools {
     /// - "list": Returns both frontmatter tags AND inline #tags from content
     /// - "add": Adds tags to frontmatter tags array (creates if missing)
     /// - "remove": Removes tags from frontmatter tags array
+    ///
+    /// `precondition` is handled as [`Self::update_frontmatter`] handles it,
+    /// so parallel tag changes to one note all land.
     pub async fn manage_tags(
         &self,
         path: &str,
@@ -259,14 +242,20 @@ impl MetadataTools {
         precondition: Precondition,
         message: &str,
     ) -> Result<Value> {
-        let (maybe_write, info) = self.compute_manage_tags(path, operation, tags).await?;
-        if let Some(new_content) = maybe_write {
-            let file_path = PathBuf::from(path);
-            self.manager
-                .write_file(&file_path, &new_content, precondition, message)
-                .await?;
-        }
-        Ok(info)
+        read_modify_write(
+            &self.manager,
+            &PathBuf::from(path),
+            &precondition,
+            message,
+            |existing| {
+                let content = existing.ok_or_else(|| Error::file_not_found(path))?;
+                Ok(match managed_tags(path, content, operation, tags)? {
+                    (Some(content), report) => Change::Write { content, report },
+                    (None, report) => Change::Unchanged(report),
+                })
+            },
+        )
+        .await
     }
 
     /// turbovault-gje: pure compute variant of [`Self::manage_tags`].
@@ -281,145 +270,7 @@ impl MetadataTools {
     ) -> Result<(Option<String>, Value)> {
         let file_path = PathBuf::from(path);
         let content = self.manager.read_file(&file_path).await?;
-
-        match operation {
-            "list" => {
-                // Get frontmatter tags
-                let (yaml_str, body) = split_frontmatter(&content);
-                let fm_tags: Vec<String> = if let Some(yaml) = &yaml_str {
-                    let fm: serde_json::Map<String, Value> =
-                        turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
-                            Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
-                        })?;
-                    property_tags(fm.get("tags"))
-                } else {
-                    vec![]
-                };
-
-                // Get inline tags from content
-                let parsed_tags = parse_tags(&body);
-                let inline_tags: Vec<String> = parsed_tags.into_iter().map(|t| t.name).collect();
-
-                // Deduplicate, preserving order
-                let mut seen = HashSet::new();
-                let mut all_tags = Vec::new();
-                for tag in fm_tags.iter().chain(inline_tags.iter()) {
-                    let normalized = tag.strip_prefix('#').unwrap_or(tag).to_string();
-                    if seen.insert(normalized.clone()) {
-                        all_tags.push(normalized);
-                    }
-                }
-
-                Ok((
-                    None,
-                    json!({
-                        "path": path,
-                        "frontmatter_tags": fm_tags,
-                        "inline_tags": inline_tags,
-                        "all_tags": all_tags
-                    }),
-                ))
-            }
-            "add" => {
-                let tags_to_add = tags.ok_or_else(|| {
-                    Error::validation_error("Tags array required for 'add' operation".to_string())
-                })?;
-
-                let (yaml_str, body) = split_editable_frontmatter(path, &content)?;
-                let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
-                    turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
-                        Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
-                    })?
-                } else {
-                    serde_json::Map::new()
-                };
-
-                // Get or create tags array
-                let mut existing_tags = tags_to_rewrite(fm.get("tags"));
-                for tag in tags_to_add {
-                    let normalized = tag.strip_prefix('#').unwrap_or(tag).to_string();
-                    if !existing_tags.contains(&normalized) {
-                        existing_tags.push(normalized);
-                    }
-                }
-
-                fm.insert(
-                    "tags".to_string(),
-                    Value::Array(
-                        existing_tags
-                            .iter()
-                            .map(|t| Value::String(t.clone()))
-                            .collect(),
-                    ),
-                );
-
-                let new_content = reconstruct_content(Some(&fm), &body);
-                Ok((
-                    Some(new_content),
-                    json!({
-                        "path": path,
-                        "operation": "add",
-                        "tags": existing_tags,
-                        "status": "updated"
-                    }),
-                ))
-            }
-            "remove" => {
-                let tags_to_remove = tags.ok_or_else(|| {
-                    Error::validation_error(
-                        "Tags array required for 'remove' operation".to_string(),
-                    )
-                })?;
-
-                let (yaml_str, body) = split_editable_frontmatter(path, &content)?;
-                let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
-                    turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
-                        Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
-                    })?
-                } else {
-                    return Ok((
-                        None,
-                        json!({
-                            "path": path,
-                            "operation": "remove",
-                            "tags": [],
-                            "status": "no_frontmatter"
-                        }),
-                    ));
-                };
-
-                let existing_tags = tags_to_rewrite(fm.get("tags"));
-                let remove_set: HashSet<String> = tags_to_remove
-                    .iter()
-                    .map(|t| t.strip_prefix('#').unwrap_or(t).to_string())
-                    .collect();
-
-                let remaining: Vec<String> = existing_tags
-                    .into_iter()
-                    .filter(|t| !remove_set.contains(t))
-                    .collect();
-
-                fm.insert(
-                    "tags".to_string(),
-                    Value::Array(remaining.iter().map(|t| Value::String(t.clone())).collect()),
-                );
-
-                let new_content = reconstruct_content(Some(&fm), &body);
-                Ok((
-                    Some(new_content),
-                    json!({
-                        "path": path,
-                        "operation": "remove",
-                        "tags": remaining,
-                        "status": "updated"
-                    }),
-                ))
-            }
-            other => Err(Error::validation_error(format!(
-                "Invalid tag operation '{}'. Must be 'add', 'remove', or 'list'",
-                other
-            ))),
-        }
+        managed_tags(path, &content, operation, tags)
     }
 
     /// Get metadata value from a file by key (supports dot notation for nested keys)
@@ -451,6 +302,195 @@ impl MetadataTools {
             "key": key,
             "value": current
         }))
+    }
+}
+
+/// The text of the note `content` with `frontmatter` applied, and the
+/// summary `update_frontmatter` reports. Pure: reads and writes nothing.
+fn updated_frontmatter(
+    path: &str,
+    content: &str,
+    frontmatter: serde_json::Map<String, Value>,
+    merge: bool,
+) -> Result<(String, Value)> {
+    let (existing_yaml, body) = split_editable_frontmatter(path, content)?;
+
+    let existing_fm: serde_json::Map<String, Value> = if let Some(yaml_str) = &existing_yaml {
+        turbovault_parser::parse_frontmatter_yaml(yaml_str).map_err(|e| {
+            Error::parse_error(format!("Failed to parse existing frontmatter YAML: {}", e))
+        })?
+    } else {
+        serde_json::Map::new()
+    };
+
+    let final_fm = if merge {
+        let overlay = Value::Object(frontmatter);
+        let mut base = Value::Object(existing_fm);
+        deep_merge(&mut base, overlay);
+        match base {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        }
+    } else {
+        frontmatter
+    };
+
+    let new_content = reconstruct_content(Some(&final_fm), &body);
+
+    let info = json!({
+        "path": path,
+        "status": "updated",
+        "merge": merge,
+        "keys_set": final_fm.keys().collect::<Vec<_>>()
+    });
+    Ok((new_content, info))
+}
+
+/// What `manage_tags` does to the note `content`: its new text when the
+/// operation changes it (`None` for `list`, and for a remove from a note with
+/// no frontmatter), and the summary to report. Pure: reads and writes
+/// nothing.
+fn managed_tags(
+    path: &str,
+    content: &str,
+    operation: &str,
+    tags: Option<&[String]>,
+) -> Result<(Option<String>, Value)> {
+    match operation {
+        "list" => {
+            // Get frontmatter tags
+            let (yaml_str, body) = split_frontmatter(content);
+            let fm_tags: Vec<String> = if let Some(yaml) = &yaml_str {
+                let fm: serde_json::Map<String, Value> =
+                    turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
+                        Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
+                    })?;
+                property_tags(fm.get("tags"))
+            } else {
+                vec![]
+            };
+
+            // Get inline tags from content
+            let parsed_tags = parse_tags(&body);
+            let inline_tags: Vec<String> = parsed_tags.into_iter().map(|t| t.name).collect();
+
+            // Deduplicate, preserving order
+            let mut seen = HashSet::new();
+            let mut all_tags = Vec::new();
+            for tag in fm_tags.iter().chain(inline_tags.iter()) {
+                let normalized = tag.strip_prefix('#').unwrap_or(tag).to_string();
+                if seen.insert(normalized.clone()) {
+                    all_tags.push(normalized);
+                }
+            }
+
+            Ok((
+                None,
+                json!({
+                    "path": path,
+                    "frontmatter_tags": fm_tags,
+                    "inline_tags": inline_tags,
+                    "all_tags": all_tags
+                }),
+            ))
+        }
+        "add" => {
+            let tags_to_add = tags.ok_or_else(|| {
+                Error::validation_error("Tags array required for 'add' operation".to_string())
+            })?;
+
+            let (yaml_str, body) = split_editable_frontmatter(path, content)?;
+            let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
+                turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
+                    Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
+                })?
+            } else {
+                serde_json::Map::new()
+            };
+
+            // Get or create tags array
+            let mut existing_tags = tags_to_rewrite(fm.get("tags"));
+            for tag in tags_to_add {
+                let normalized = tag.strip_prefix('#').unwrap_or(tag).to_string();
+                if !existing_tags.contains(&normalized) {
+                    existing_tags.push(normalized);
+                }
+            }
+
+            fm.insert(
+                "tags".to_string(),
+                Value::Array(
+                    existing_tags
+                        .iter()
+                        .map(|t| Value::String(t.clone()))
+                        .collect(),
+                ),
+            );
+
+            let new_content = reconstruct_content(Some(&fm), &body);
+            Ok((
+                Some(new_content),
+                json!({
+                    "path": path,
+                    "operation": "add",
+                    "tags": existing_tags,
+                    "status": "updated"
+                }),
+            ))
+        }
+        "remove" => {
+            let tags_to_remove = tags.ok_or_else(|| {
+                Error::validation_error("Tags array required for 'remove' operation".to_string())
+            })?;
+
+            let (yaml_str, body) = split_editable_frontmatter(path, content)?;
+            let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
+                turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
+                    Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
+                })?
+            } else {
+                return Ok((
+                    None,
+                    json!({
+                        "path": path,
+                        "operation": "remove",
+                        "tags": [],
+                        "status": "no_frontmatter"
+                    }),
+                ));
+            };
+
+            let existing_tags = tags_to_rewrite(fm.get("tags"));
+            let remove_set: HashSet<String> = tags_to_remove
+                .iter()
+                .map(|t| t.strip_prefix('#').unwrap_or(t).to_string())
+                .collect();
+
+            let remaining: Vec<String> = existing_tags
+                .into_iter()
+                .filter(|t| !remove_set.contains(t))
+                .collect();
+
+            fm.insert(
+                "tags".to_string(),
+                Value::Array(remaining.iter().map(|t| Value::String(t.clone())).collect()),
+            );
+
+            let new_content = reconstruct_content(Some(&fm), &body);
+            Ok((
+                Some(new_content),
+                json!({
+                    "path": path,
+                    "operation": "remove",
+                    "tags": remaining,
+                    "status": "updated"
+                }),
+            ))
+        }
+        other => Err(Error::validation_error(format!(
+            "Invalid tag operation '{}'. Must be 'add', 'remove', or 'list'",
+            other
+        ))),
     }
 }
 

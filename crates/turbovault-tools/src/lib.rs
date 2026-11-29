@@ -178,6 +178,7 @@ pub mod output_formatter;
 pub mod periodic;
 mod plain_text;
 pub mod quality_tools;
+mod read_modify_write;
 pub mod relationship_tools;
 mod search_directory;
 pub mod search_engine;

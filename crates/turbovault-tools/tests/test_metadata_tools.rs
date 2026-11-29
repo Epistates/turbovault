@@ -1107,3 +1107,147 @@ async fn test_frontmatter_writes_refuse_toml_front_matter() {
         .unwrap();
     assert_eq!(after, original);
 }
+
+// ==================== Parallel changes to one note ====================
+
+/// Each call sets its own key. Every call used to merge into the same text
+/// and write the whole block, so the last write kept one key of six.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_parallel_frontmatter_updates_of_one_note_all_land() {
+    const CALLS: usize = 12;
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    std::fs::write(temp_dir.path().join("n.md"), "---\ntitle: N\n---\nBody\n").unwrap();
+    let tools = Arc::new(MetadataTools::new(manager.clone()));
+
+    let handles: Vec<_> = (0..CALLS)
+        .map(|i| {
+            let tools = Arc::clone(&tools);
+            tokio::spawn(async move {
+                let mut keys = serde_json::Map::new();
+                keys.insert(format!("key{i}"), serde_json::json!(i));
+                tools
+                    .update_frontmatter(
+                        "n.md",
+                        keys,
+                        true,
+                        Precondition::ExpectExists,
+                        "update_frontmatter n.md",
+                    )
+                    .await
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.await.unwrap().expect("every update lands");
+    }
+
+    let frontmatter = manager
+        .parse_file(std::path::Path::new("n.md"))
+        .await
+        .unwrap()
+        .frontmatter
+        .unwrap();
+    assert_eq!(frontmatter.data["title"], "N");
+    for i in 0..CALLS {
+        assert_eq!(frontmatter.data[&format!("key{i}")], i, "key{i}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_parallel_tag_adds_to_one_note_all_land() {
+    const CALLS: usize = 12;
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    std::fs::write(
+        temp_dir.path().join("n.md"),
+        "---\ntags: [seed]\n---\nBody\n",
+    )
+    .unwrap();
+    let tools = Arc::new(MetadataTools::new(manager));
+
+    let handles: Vec<_> = (0..CALLS)
+        .map(|i| {
+            let tools = Arc::clone(&tools);
+            tokio::spawn(async move {
+                tools
+                    .manage_tags(
+                        "n.md",
+                        "add",
+                        Some(&[format!("tag{i}")]),
+                        Precondition::ExpectExists,
+                        "manage_tags add n.md",
+                    )
+                    .await
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.await.unwrap().expect("every tag add lands");
+    }
+
+    let (_, listed) = tools
+        .compute_manage_tags("n.md", "list", None)
+        .await
+        .unwrap();
+    let tags: Vec<&str> = listed["frontmatter_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tag| tag.as_str())
+        .collect();
+    assert_eq!(tags.len(), CALLS + 1, "{tags:?}");
+    assert!(tags.contains(&"seed"));
+    for i in 0..CALLS {
+        assert!(
+            tags.contains(&format!("tag{i}").as_str()),
+            "tag{i}: {tags:?}"
+        );
+    }
+}
+
+/// A caller that passes the hash from its read is told when the note has
+/// changed since, and the note is left as the other writer made it.
+#[tokio::test]
+async fn test_frontmatter_and_tag_edits_with_a_stale_hash_are_refused() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("n.md");
+    std::fs::write(&path, "---\nstatus: draft\n---\nBody\n").unwrap();
+    let read_hash = manager
+        .hash_bytes(b"---\nstatus: draft\n---\nBody\n")
+        .unwrap();
+    let since = "---\nstatus: draft\n---\nBody\n\nA paragraph typed in Obsidian.\n";
+    std::fs::write(&path, since).unwrap();
+    let tools = MetadataTools::new(manager);
+
+    let mut keys = serde_json::Map::new();
+    keys.insert("status".into(), serde_json::json!("done"));
+    let error = tools
+        .update_frontmatter(
+            "n.md",
+            keys,
+            true,
+            Precondition::ExpectBlob(read_hash.clone()),
+            "update_frontmatter n.md",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, turbovault_core::Error::ConcurrencyError { .. }),
+        "got {error:?}"
+    );
+
+    let error = tools
+        .manage_tags(
+            "n.md",
+            "add",
+            Some(&["work".to_string()]),
+            Precondition::ExpectBlob(read_hash),
+            "manage_tags add n.md",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, turbovault_core::Error::ConcurrencyError { .. }),
+        "got {error:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), since);
+}

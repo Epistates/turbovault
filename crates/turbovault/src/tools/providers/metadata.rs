@@ -236,32 +236,41 @@ impl MetadataProvider {
             )));
         }
         let (vault_name, manager) = self.get_vault_pair().await?;
-        let tools = MetadataTools::new(manager.clone());
+        let tools = MetadataTools::new(manager);
 
-        // A remove from a note without frontmatter changes nothing, and must
-        // not demand a commit message on a require-message vault.
-        let (maybe_content, result) = tools
-            .compute_manage_tags(&path, &operation, Some(&tags))
-            .await
-            .map_err(to_mcp_error)?;
-
-        if let Some(content) = maybe_content {
-            let message = self
-                .resolve_commit_message(commit_message, || {
-                    format!("manage_tags {operation} {path}")
-                })
-                .await?;
-            manager
-                .write_file(
-                    std::path::Path::new(&path),
-                    &content,
+        let message = self
+            .resolve_commit_message(commit_message, || format!("manage_tags {operation} {path}"))
+            .await;
+        let result = match message {
+            Ok(message) => tools
+                .manage_tags(
+                    &path,
+                    &operation,
+                    Some(&tags),
                     // Sentinel-or-oid `expected_hash` (qae.6.4); omitted →
                     // in-place default `ExpectExists`.
                     turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
                     &message,
                 )
                 .await
-                .map_err(to_mcp_error)?;
+                .map_err(to_mcp_error)?,
+            // The vault requires a commit message and none was given. That
+            // only matters when there is something to commit: a call that
+            // changes nothing, such as a remove from a note without
+            // frontmatter, is answered without one.
+            Err(message_required) => {
+                let (pending, unchanged) = tools
+                    .compute_manage_tags(&path, &operation, Some(&tags))
+                    .await
+                    .map_err(to_mcp_error)?;
+                if pending.is_some() {
+                    return Err(message_required);
+                }
+                unchanged
+            }
+        };
+
+        if result["status"] == "updated" {
             self.after_write_one(
                 &vault_name,
                 VaultChange::Modified { path: path.clone() },

@@ -9,6 +9,8 @@ use turbovault_core::Precondition;
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
 
+use crate::read_modify_write::{Change, read_modify_write};
+
 /// Write mode for write_file operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WriteMode {
@@ -386,6 +388,13 @@ impl FileTools {
     /// vaults ignore it. Threaded from the MCP layer's `resolve_commit_message`
     /// so a caller-supplied `commit_message` reaches the commit (write-
     /// substrate-layering M4d / R9) instead of a hardcoded auto-subject.
+    ///
+    /// `Append` and `Prepend` read the note and write it back with the new
+    /// text added. A `precondition` that doesn't name the note's content
+    /// (`ExpectExists`, `Blind`) is tightened to the text that was read, and
+    /// the write is worked out again if another change lands first, so
+    /// parallel appends to one note all land. A caller's own `ExpectBlob` is
+    /// used as it is, and a mismatch is returned to them.
     pub async fn write_file_with_mode(
         &self,
         path: &str,
@@ -394,71 +403,33 @@ impl FileTools {
         precondition: Precondition,
         message: &str,
     ) -> Result<()> {
-        match mode {
-            WriteMode::Overwrite => {
-                let file_path = PathBuf::from(path);
-                self.manager
-                    .write_file(&file_path, content, precondition, message)
-                    .await
-            }
-            WriteMode::Append => {
-                let existing = self.read_existing(path).await?;
-                let combined = if existing.is_empty() {
-                    content.to_string()
-                } else {
-                    format!("{}\n{}", existing, content)
-                };
-                let file_path = PathBuf::from(path);
-                self.manager
-                    .write_file(&file_path, &combined, precondition, message)
-                    .await
-            }
-            WriteMode::Prepend => {
-                let existing = self.read_existing(path).await?;
-                if existing.is_empty() {
-                    let file_path = PathBuf::from(path);
-                    return self
-                        .manager
-                        .write_file(&file_path, content, precondition, message)
-                        .await;
-                }
-
-                // New content goes after the front matter block, which has
-                // to stay first to be front matter at all. A byte order mark
-                // belongs at the very start for the same reason, so without
-                // a block it is dropped rather than left mid-file.
-                let combined = match turbovault_parser::frontmatter_block(&existing) {
-                    Some(block) => {
-                        let (frontmatter, body) = existing.split_at(block.body_start);
-                        format!(
-                            "{}\n{}\n{}",
-                            frontmatter.trim_end(),
-                            content,
-                            body.trim_start()
-                        )
-                    }
-                    None => format!("{}\n{}", content, without_byte_order_mark(&existing)),
-                };
-                let file_path = PathBuf::from(path);
-                self.manager
-                    .write_file(&file_path, &combined, precondition, message)
-                    .await
-            }
+        let file_path = PathBuf::from(path);
+        if mode == WriteMode::Overwrite {
+            return self
+                .manager
+                .write_file(&file_path, content, precondition, message)
+                .await;
         }
-    }
 
-    /// The note's text for a write that adds to it, empty when there is no
-    /// note yet.
-    ///
-    /// Only a missing note reads as empty. A note that can't be read (it
-    /// isn't UTF-8, or it is over `max_file_size`) is an error: treating it
-    /// as empty made an append write the new text alone over the note.
-    async fn read_existing(&self, path: &str) -> Result<String> {
-        match self.read_file(path).await {
-            Ok(text) => Ok(text),
-            Err(Error::FileNotFound { .. }) => Ok(String::new()),
-            Err(error) => Err(error),
-        }
+        read_modify_write(
+            &self.manager,
+            &file_path,
+            &precondition,
+            message,
+            |existing| {
+                let existing = existing.unwrap_or_default();
+                let combined = match mode {
+                    _ if existing.is_empty() => content.to_string(),
+                    WriteMode::Prepend => prepended(existing, content),
+                    _ => format!("{existing}\n{content}"),
+                };
+                Ok(Change::Write {
+                    content: combined,
+                    report: (),
+                })
+            },
+        )
+        .await
     }
 
     /// Write a file to the vault (creates directories as needed) - backward compatible
@@ -651,6 +622,27 @@ pub fn obsidian_uri(vault_name: &str, file_path: &str) -> String {
         urlencoding::encode(vault_name),
         urlencoding::encode(file)
     )
+}
+
+/// `existing` with `content` added at the start of its body.
+///
+/// New content goes after the front matter block, which has to stay first to
+/// be front matter at all. A byte order mark belongs at the very start for
+/// the same reason, so without a block it is dropped rather than left
+/// mid-file.
+fn prepended(existing: &str, content: &str) -> String {
+    match turbovault_parser::frontmatter_block(existing) {
+        Some(block) => {
+            let (frontmatter, body) = existing.split_at(block.body_start);
+            format!(
+                "{}\n{}\n{}",
+                frontmatter.trim_end(),
+                content,
+                body.trim_start()
+            )
+        }
+        None => format!("{}\n{}", content, without_byte_order_mark(existing)),
+    }
 }
 
 /// `content` without a leading UTF-8 byte order mark.

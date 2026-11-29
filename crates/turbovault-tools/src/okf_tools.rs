@@ -26,6 +26,8 @@ use turbovault_core::okf::{self, ReservedFile};
 use turbovault_parser::parse_citations;
 use turbovault_vault::VaultManager;
 
+use crate::read_modify_write::{Change, read_modify_write};
+
 /// OKF metadata and conformance for a single document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -487,26 +489,26 @@ impl OkfTools {
         let log_rel = log_rel_for(directory);
         let log_path = std::path::PathBuf::from(&log_rel);
 
-        // Read the existing log, distinguishing "absent" (create fresh) from
-        // "present but unreadable" (propagate — never clobber a log we failed to
-        // read). resolve_path enforces the vault boundary.
-        let resolved = self.manager.resolve_path(&log_path)?;
-        let existing = match tokio::fs::read_to_string(&resolved).await {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(turbovault_core::Error::io(e)),
-        };
-        let (content, created_file, created_section) =
-            build_log_content(&existing, &date, kind, text);
+        // The log is read, the entry filed into it and the result written
+        // back. A missing log is created; one that can't be read is an error,
+        // never a log to replace. Each write is held to the text it was
+        // built from, so entries filed at the same moment all land.
         let auto_message = format!("append_log_entry {log_rel}");
-        self.manager
-            .write_file(
-                &log_path,
-                &content,
-                Precondition::for_replace(None, true),
-                commit_message.unwrap_or(&auto_message),
-            )
-            .await?;
+        let (created_file, created_section) = read_modify_write(
+            &self.manager,
+            &log_path,
+            &Precondition::Blind,
+            commit_message.unwrap_or(&auto_message),
+            |existing| {
+                let (content, created_file, created_section) =
+                    build_log_content(existing.unwrap_or_default(), &date, kind, text);
+                Ok(Change::Write {
+                    content,
+                    report: (created_file, created_section),
+                })
+            },
+        )
+        .await?;
 
         Ok(LogEntryResult {
             path: log_rel,
@@ -861,6 +863,86 @@ mod tests {
         let written = std::fs::read_to_string(temp.path().join("log.md")).unwrap();
         assert_eq!(written.matches("## 2026-06-13").count(), 1);
         assert!(written.contains("* **Update**: Refined."));
+    }
+
+    /// Entries filed at the same moment each read the log, added their line
+    /// and wrote the whole log back without looking, so one of six survived.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn log_entries_filed_in_parallel_all_land() {
+        const CALLS: usize = 12;
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = make_manager(temp.path());
+        manager.initialize().await.unwrap();
+        let tools = Arc::new(OkfTools::new(manager));
+        tools
+            .append_log_entry(None, None, "seed", Some("2026-11-28"), None)
+            .await
+            .unwrap();
+
+        let handles: Vec<_> = (0..CALLS)
+            .map(|i| {
+                let tools = Arc::clone(&tools);
+                tokio::spawn(async move {
+                    tools
+                        .append_log_entry(
+                            None,
+                            None,
+                            &format!("decision {i}."),
+                            Some("2026-11-29"),
+                            None,
+                        )
+                        .await
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.await.unwrap().expect("every entry lands");
+        }
+
+        let log = std::fs::read_to_string(temp.path().join("log.md")).unwrap();
+        assert!(log.contains("* **Update**: seed"), "{log}");
+        assert_eq!(log.matches("## 2026-11-29").count(), 1, "{log}");
+        for i in 0..CALLS {
+            assert_eq!(log.matches(&format!("decision {i}.")).count(), 1, "{log}");
+        }
+    }
+
+    /// Two first entries filed at once: the log does not exist for either
+    /// read. The second write is held to the log still being absent, so it
+    /// builds on the first instead of replacing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn first_log_entries_filed_in_parallel_all_land() {
+        const CALLS: usize = 6;
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = make_manager(temp.path());
+        manager.initialize().await.unwrap();
+        let tools = Arc::new(OkfTools::new(manager));
+
+        let handles: Vec<_> = (0..CALLS)
+            .map(|i| {
+                let tools = Arc::clone(&tools);
+                tokio::spawn(async move {
+                    tools
+                        .append_log_entry(
+                            None,
+                            None,
+                            &format!("decision {i}."),
+                            Some("2026-11-29"),
+                            None,
+                        )
+                        .await
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.await.unwrap().expect("every entry lands");
+        }
+
+        let log = std::fs::read_to_string(temp.path().join("log.md")).unwrap();
+        assert_eq!(log.matches("# Update Log").count(), 1, "{log}");
+        for i in 0..CALLS {
+            assert_eq!(log.matches(&format!("decision {i}.")).count(), 1, "{log}");
+        }
     }
 
     #[tokio::test]

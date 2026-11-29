@@ -939,3 +939,79 @@ async fn test_append_to_a_note_over_the_size_limit_fails_and_leaves_it_alone() {
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
+
+/// An agent that issues several `write_note` appends to one note in one turn
+/// used to get `written` for each and find one entry in the note: every call
+/// built on the same text, and each write replaced the one before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_parallel_appends_to_one_note_all_land() {
+    const CALLS: usize = 12;
+    for precondition in [Precondition::ExpectExists, Precondition::Blind] {
+        let (temp_dir, manager) = setup_test_vault().await;
+        std::fs::write(temp_dir.path().join("log.md"), "# Log\n").unwrap();
+        let tools = FileTools::new(manager);
+
+        let handles: Vec<_> = (0..CALLS)
+            .map(|i| {
+                let tools = tools.clone();
+                let precondition = precondition.clone();
+                tokio::spawn(async move {
+                    tools
+                        .write_file_with_mode(
+                            "log.md",
+                            &format!("- entry {i}"),
+                            turbovault_tools::WriteMode::Append,
+                            precondition,
+                            "write_note log.md",
+                        )
+                        .await
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.await.unwrap().expect("every append lands");
+        }
+
+        let after = std::fs::read_to_string(temp_dir.path().join("log.md")).unwrap();
+        assert!(after.starts_with("# Log\n"), "{after:?}");
+        for i in 0..CALLS {
+            assert_eq!(
+                after.matches(&format!("- entry {i}\n")).count()
+                    + usize::from(after.ends_with(&format!("- entry {i}"))),
+                1,
+                "entry {i} under {precondition:?}: {after:?}"
+            );
+        }
+    }
+}
+
+/// A caller that passes the hash from its read asked for the note as it was
+/// then. An append on a note that has moved on is refused, not retried.
+#[tokio::test]
+async fn test_append_with_a_stale_hash_is_refused() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    let path = temp_dir.path().join("log.md");
+    std::fs::write(&path, "# Log\n").unwrap();
+    let read_hash = manager.hash_bytes(b"# Log\n").unwrap();
+    std::fs::write(&path, "# Log\n- written since\n").unwrap();
+
+    let error = FileTools::new(manager)
+        .write_file_with_mode(
+            "log.md",
+            "- entry",
+            turbovault_tools::WriteMode::Append,
+            Precondition::ExpectBlob(read_hash),
+            "write_note log.md",
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, turbovault_core::Error::ConcurrencyError { .. }),
+        "got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# Log\n- written since\n"
+    );
+}
