@@ -2,6 +2,7 @@
 //! finds the note a path names, and what it answers while notes change.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 use turbovault_core::{ConfigProfile, Error, VaultConfig};
 use turbovault_tools::SimilarityEngine;
@@ -138,4 +139,108 @@ async fn a_note_is_found_by_its_resolved_path_or_not_found() {
             .is_empty()
     );
     assert!(engine.similar_to("image.png", 10).unwrap().is_empty());
+}
+
+const NOTES: usize = 900;
+
+fn body(i: usize) -> String {
+    // Notes of very different lengths, so their norms differ, all sharing
+    // some words with note 0.
+    let mut words = Vec::new();
+    for j in 0..(5 + (i * 7) % 90) {
+        words.push(format!("word{}", (i * 31 + j * 17) % 400));
+    }
+    format!(
+        "# Note {i}\n\nshared topic alpha beta {}\n",
+        words.join(" ")
+    )
+}
+
+/// A query used to refresh the norms under the write lock, let go of it,
+/// and take the read lock. A re-index waiting on the lock got in between
+/// and moved documents without their norms, so the query ranked one note by
+/// another's norm: wrong order, and scores above 1.0.
+///
+/// The vault's content never changes here, so every answer has to be the
+/// one given before the re-indexing started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_query_during_a_reindex_gets_the_same_answer() {
+    let notes: Vec<(String, String)> = (0..NOTES)
+        .map(|i| (format!("n{i:03}.md"), body(i)))
+        .collect();
+    let (_temp, manager) = vault(&notes).await;
+    let engine = Arc::new(SimilarityEngine::new(manager).await.unwrap());
+    let answer = |engine: &SimilarityEngine| {
+        engine
+            .find_similar_notes("n000.md", 10)
+            .into_iter()
+            .map(|r| (r.path, r.score))
+            .collect::<Vec<_>>()
+    };
+    let baseline = answer(&engine);
+    assert_eq!(baseline.len(), 10);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    // Re-index notes whose content has not changed, one at a time, as the
+    // change listener does after a write.
+    let writers: Vec<_> = (0..8)
+        .map(|w| {
+            let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+            tokio::spawn(async move {
+                let mut i = 1 + w * 37;
+                while !stop.load(Ordering::Relaxed) {
+                    engine
+                        .apply_changes(vec![(format!("n{i:03}.md"), true)])
+                        .await
+                        .unwrap();
+                    i = 1 + (i % (NOTES - 1));
+                }
+            })
+        })
+        .collect();
+
+    let readers: Vec<_> = (0..6)
+        .map(|_| {
+            let (engine, baseline) = (Arc::clone(&engine), baseline.clone());
+            tokio::task::spawn_blocking(move || {
+                let (mut queries, mut wrong, mut panicked) = (0u32, 0u32, 0u32);
+                let started = std::time::Instant::now();
+                while started.elapsed() < std::time::Duration::from_secs(2) {
+                    queries += 1;
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&engine)))
+                    {
+                        Ok(got) if got == baseline => {}
+                        Ok(got) => {
+                            wrong += 1;
+                            if wrong == 1 {
+                                println!("baseline: {baseline:?}\ngot:      {got:?}");
+                            }
+                        }
+                        Err(_) => panicked += 1,
+                    }
+                }
+                (queries, wrong, panicked)
+            })
+        })
+        .collect();
+
+    let (mut queries, mut wrong, mut panicked) = (0, 0, 0);
+    for reader in readers {
+        let (q, w, p) = reader.await.unwrap();
+        queries += q;
+        wrong += w;
+        panicked += p;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writers {
+        writer.await.unwrap();
+    }
+
+    assert!(queries > 0);
+    assert_eq!(
+        (wrong, panicked),
+        (0, 0),
+        "of {queries} queries while re-indexing unchanged notes"
+    );
+    assert_eq!(answer(&engine), baseline);
 }

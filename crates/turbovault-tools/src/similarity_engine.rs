@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
 
@@ -76,6 +76,25 @@ struct Document {
 pub struct SimilarityEngine {
     manager: Arc<VaultManager>,
     corpus: RwLock<Corpus>,
+}
+
+/// The corpus with its norms current, under the lock that made them so.
+enum Current<'a> {
+    /// They were current already.
+    Read(RwLockReadGuard<'a, Corpus>),
+    /// They were refreshed, and the write lock that took is still held.
+    Refreshed(RwLockWriteGuard<'a, Corpus>),
+}
+
+impl std::ops::Deref for Current<'_> {
+    type Target = Corpus;
+
+    fn deref(&self) -> &Corpus {
+        match self {
+            Self::Read(corpus) => corpus,
+            Self::Refreshed(corpus) => corpus,
+        }
+    }
 }
 
 /// A term key for word `w` alone. Bigram keys put a real word id in the
@@ -424,7 +443,7 @@ impl Corpus {
                 candidates.into_iter().filter_map(move |other| {
                     let other = other as usize;
                     let dot = self.dot_with(&vector, other, |_, _| {});
-                    let score = dot / (self.norms[index] * self.norms[other]);
+                    let score = cosine(dot, self.norms[index], self.norms[other]);
                     (dot > 0.0 && score >= threshold).then_some((index, other, score))
                 })
             })
@@ -459,7 +478,7 @@ impl Corpus {
             .filter(|&index| Some(index) != exclude && self.norms[index] >= f64::EPSILON)
             .filter_map(|index| {
                 let (dot, _) = self.dot(vector, index);
-                (dot > 0.0).then(|| (dot / (query_norm * self.norms[index]), index))
+                (dot > 0.0).then(|| (cosine(dot, query_norm, self.norms[index]), index))
             })
             .collect();
         scored.sort_by(|a, b| {
@@ -488,6 +507,13 @@ impl Corpus {
             })
             .collect()
     }
+}
+
+/// The cosine similarity of two vectors from their dot product and norms.
+/// Their weights are never negative, so it is at least 0, and it is held to
+/// at most 1.0: two copies of a note can round a hair above it.
+fn cosine(dot: f64, a_norm: f64, b_norm: f64) -> f64 {
+    (dot / (a_norm * b_norm)).clamp(0.0, 1.0)
 }
 
 /// A term's TF-IDF weight in `document`.
@@ -572,18 +598,27 @@ impl SimilarityEngine {
     }
 
     /// The corpus with norms current.
-    fn read(&self) -> RwLockReadGuard<'_, Corpus> {
+    ///
+    /// When a change left them stale they are refreshed under the write
+    /// lock, and the caller reads under that same hold of it. Letting go of
+    /// it to take the read lock would let another change in between, which
+    /// moves documents without their norms, and the caller would then rank
+    /// one note by another's norm.
+    fn read(&self) -> Current<'_> {
         {
             let corpus = self.corpus.read().unwrap_or_else(|p| p.into_inner());
             if corpus.norms_current {
-                return corpus;
+                return Current::Read(corpus);
             }
         }
-        self.write().refresh_norms();
-        self.corpus.read().unwrap_or_else(|p| p.into_inner())
+        let mut corpus = self.write();
+        if !corpus.norms_current {
+            corpus.refresh_norms();
+        }
+        Current::Refreshed(corpus)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Corpus> {
+    fn write(&self) -> RwLockWriteGuard<'_, Corpus> {
         // Every mutation leaves the corpus whole between statements, so a
         // panic elsewhere can't have left it half-updated.
         self.corpus.write().unwrap_or_else(|p| p.into_inner())
@@ -613,7 +648,7 @@ impl SimilarityEngine {
             return None;
         }
         let (dot, shared) = corpus.dot(&corpus.document_vector(a), b);
-        (dot > 0.0).then(|| (dot / (a_norm * b_norm), corpus.shared_names(shared)))
+        (dot > 0.0).then(|| (cosine(dot, a_norm, b_norm), corpus.shared_names(shared)))
     }
 
     /// Find notes similar to a query string
