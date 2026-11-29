@@ -7,7 +7,8 @@
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 use turbovault_parser::{
-    Parser, frontmatter_block, parse_blocks, parse_reference_definitions, to_plain_text,
+    Parser, frontmatter_block, parse_blocks, parse_reference_definitions, parse_wikilinks,
+    to_plain_text,
 };
 
 /// Text made of the pieces Markdown and Obsidian syntax are built from, so
@@ -32,6 +33,10 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just(">".to_string()),
         Just("![".to_string()),
         Just("]: ".to_string()),
+        Just("[^1]".to_string()),
+        Just("\n[^1]: ".to_string()),
+        Just("<a@b.co>".to_string()),
+        Just(" # ".to_string()),
         Just("[]".to_string()),
         Just("`".to_string()),
         Just("```\n".to_string()),
@@ -85,6 +90,18 @@ fn check_note(text: &str) {
         .expect("parse_file does not fail on text");
     for link in &file.links {
         assert_span(text, link.position.offset, link.position.length, "link");
+    }
+    // A wikilink is `[[...]]` on one line with no bracket inside, so an
+    // unclosed `[[` never swallows the text after it.
+    for link in parse_wikilinks(text) {
+        let span = &text[link.position.offset..link.position.offset + link.position.length];
+        let inner = span
+            .strip_prefix("[[")
+            .and_then(|rest| rest.strip_suffix("]]"));
+        assert!(
+            inner.is_some_and(|inner| !inner.is_empty() && !inner.contains(['[', ']', '\n'])),
+            "wikilink span {span:?} in {text:?}"
+        );
     }
     for heading in &file.headings {
         assert_span(

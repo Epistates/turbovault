@@ -22,7 +22,8 @@ use turbovault_core::{
 use crate::ParseOptions;
 use crate::blocks::slugify;
 use crate::frontmatter::{
-    BYTE_ORDER_MARK, FrontmatterBlock, FrontmatterFormat, frontmatter_block, lone_cr_to_lf,
+    BYTE_ORDER_MARK, FrontmatterBlock, FrontmatterFormat, front_matter_comments, frontmatter_block,
+    lone_cr_to_lf,
 };
 use crate::parsers::link_utils::{
     classify_url, classify_wikilink, link_destination_end, markdown_link_target, split_wikilink,
@@ -33,11 +34,20 @@ use crate::parsers::link_utils::{
 // Only for Obsidian-specific syntax not handled by pulldown-cmark
 // ============================================================================
 
-/// Wikilink: [[target]] or [[target|display]]
-static WIKILINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]]+)\]\]").unwrap());
+/// Wikilink: `[[target]]` or `[[target|display]]`.
+///
+/// A link sits on one line and holds no bracket, so a `[[` that is never
+/// closed is text and does not swallow what follows it: in
+/// `[[ and then [[Real]]` the link is `Real`.
+static WIKILINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\[\]\n]+)\]\]").unwrap());
 
-/// Embed: ![[target]] or ![[target|display]]
-static EMBED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[\[([^\]]+)\]\]").unwrap());
+/// Embed: `![[target]]` or `![[target|display]]`, under the rule for
+/// [`WIKILINK`].
+static EMBED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[\[([^\[\]\n]+)\]\]").unwrap());
+
+/// A wikilink or embed at the very start of the text.
+static OPENS_WITH_WIKILINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^!?\[\[[^\[\]\n]+\]\]").unwrap());
 
 /// Tag: `#tag` or `#parent/child`, at the start of the text or after
 /// whitespace, `[` or `(`, so not inside a word or a URL.
@@ -262,13 +272,20 @@ fn is_reference(link_type: CmLinkType) -> bool {
 
 /// The CommonMark extensions the engine reads a document's body with.
 ///
+/// Footnotes are on because Obsidian has them. Without them a definition
+/// whose text is one word, `[^1]: Ibid.`, is a CommonMark reference
+/// definition, and every `[^1]` in the note is a link to that word.
+///
 /// Front matter and heading attributes are read here rather than by
 /// pulldown-cmark, whose versions of both take too much: a metadata block
 /// anywhere in the document, so two rules around a line of text mid-note
 /// became the note's frontmatter, and any trailing `{...}` on a heading, so
 /// `## GET /users/{id}` lost its `{id}`.
 fn markdown_options() -> Options {
-    Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES
+    Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
 }
 
 /// How a document divides into front matter and body.
@@ -478,11 +495,16 @@ impl<'a> ParseEngine<'a> {
             // Area: "[[Hub]]" and Links: ["[[Doc A]]", "[[Doc B]]"].
             // These are invisible to the body-only regex pass, so we scan them here.
             let frontmatter_text = &self.content[..block.range.end];
-            if options.parse_wikilinks {
-                self.parse_frontmatter_wikilinks(frontmatter_text, &mut result);
-            }
-            if options.parse_markdown_links {
-                self.parse_frontmatter_markdown_links(frontmatter_text, &mut result);
+            if options.parse_wikilinks || options.parse_markdown_links {
+                let comments = ExcludedRanges {
+                    ranges: front_matter_comments(frontmatter_text),
+                };
+                if options.parse_wikilinks {
+                    self.parse_frontmatter_wikilinks(frontmatter_text, &comments, &mut result);
+                }
+                if options.parse_markdown_links {
+                    self.parse_frontmatter_markdown_links(frontmatter_text, &comments, &mut result);
+                }
             }
         }
 
@@ -728,6 +750,12 @@ impl<'a> ParseEngine<'a> {
                     if is_reference(link_type)
                         && self.content[..range.start].ends_with('[')
                         && self.content[range.end..].starts_with(']') => {}
+                // `[[Smith]](2020)` is the wikilink `Smith` and then a
+                // parenthesis, as Obsidian reads it. CommonMark reads a link
+                // to `2020` whose text is `[Smith]`, which hid the wikilink
+                // and reported a note called `2020`.
+                Event::Start(Tag::Link { .. })
+                    if OPENS_WITH_WIKILINK.is_match(&self.content[range.clone()]) => {}
                 // `- [a] text` is a task even when the note defines
                 // `[a]: ...`, which has CommonMark read the checkbox as a
                 // shortcut reference.
@@ -762,8 +790,15 @@ impl<'a> ParseEngine<'a> {
                     if let Some(start) = markdown_link_range_start.take() {
                         excluded.add(start..end);
                     }
-                    if let Some((url, _)) = current_link.take() {
-                        let link_type = classify_url(&url);
+                    if let Some((url, written_as)) = current_link.take() {
+                        // An email autolink, `<someone@example.com>`, has no
+                        // scheme to mark it external, but it is an address,
+                        // not a file in the vault.
+                        let (link_type, target) = if written_as == CmLinkType::Email {
+                            (LinkType::ExternalLink, url)
+                        } else {
+                            (classify_url(&url), markdown_link_target(&url))
+                        };
 
                         result.markdown_links.push(Link {
                             type_: link_type,
@@ -771,7 +806,7 @@ impl<'a> ParseEngine<'a> {
                                 .source_file
                                 .map(|p| p.to_path_buf())
                                 .unwrap_or_default(),
-                            target: markdown_link_target(&url),
+                            target,
                             display_text: Some(link_text.trim().to_string()),
                             position: SourcePosition::from_offset_indexed(
                                 &self.index,
@@ -934,7 +969,16 @@ impl<'a> ParseEngine<'a> {
     ///
     /// The body parser skips frontmatter entirely, so these links would be
     /// invisible to the link graph without this dedicated extraction pass.
-    fn parse_frontmatter_wikilinks(&self, frontmatter_text: &str, result: &mut ParseResult) {
+    ///
+    /// A value is scanned whether or not it is quoted. Obsidian asks for
+    /// quotes, but people write `up: [[Note]]` too and mean the same link.
+    /// A comment is not a value, so a link in one is not a link.
+    fn parse_frontmatter_wikilinks(
+        &self,
+        frontmatter_text: &str,
+        comments: &ExcludedRanges,
+        result: &mut ParseResult,
+    ) {
         if !has_wikilink(frontmatter_text) {
             return;
         }
@@ -954,8 +998,17 @@ impl<'a> ParseEngine<'a> {
             {
                 continue;
             }
+            if comments.contains(global_start) {
+                continue;
+            }
 
             let raw_target = caps.get(1).unwrap().as_str();
+            // Unquoted, `coords: [[10, 20]]` is YAML for a list of two
+            // numbers, and nobody names a note `10, 20`.
+            let quoted = frontmatter_text[..global_start].ends_with(['"', '\'']);
+            if !quoted && is_number_list(raw_target) {
+                continue;
+            }
             let (target, display_text) = split_wikilink(raw_target);
             let link_type = classify_wikilink(&target);
 
@@ -978,6 +1031,9 @@ impl<'a> ParseEngine<'a> {
         for caps in EMBED.captures_iter(frontmatter_text) {
             let full_match = caps.get(0).unwrap();
             let global_start = full_match.start();
+            if comments.contains(global_start) {
+                continue;
+            }
 
             let raw_target = caps.get(1).unwrap().as_str();
             let (target, display_text) = split_wikilink(raw_target);
@@ -1005,7 +1061,12 @@ impl<'a> ParseEngine<'a> {
     /// like any in the body. Each line is parsed on its own, without its
     /// indentation: YAML nests with indentation that CommonMark would read
     /// as a code block, and a property value never spans a link across lines.
-    fn parse_frontmatter_markdown_links(&self, frontmatter_text: &str, result: &mut ParseResult) {
+    fn parse_frontmatter_markdown_links(
+        &self,
+        frontmatter_text: &str,
+        comments: &ExcludedRanges,
+        result: &mut ParseResult,
+    ) {
         let source = self
             .source_file
             .map(|p| p.to_path_buf())
@@ -1025,7 +1086,9 @@ impl<'a> ParseEngine<'a> {
             let mut text = String::new();
             for (event, range) in Parser::new(value).into_offset_iter() {
                 match event {
-                    Event::Start(Tag::Link { dest_url, .. }) => {
+                    Event::Start(Tag::Link { dest_url, .. })
+                        if !comments.contains(value_start + range.start) =>
+                    {
                         current = Some((dest_url.to_string(), range.start));
                         text.clear();
                     }
@@ -1341,6 +1404,15 @@ fn checkbox(item: &str) -> Option<(char, usize)> {
         .next()
         .is_none_or(char::is_whitespace)
         .then_some((status, item.len() - after.len()))
+}
+
+/// Whether `inner` is two or more numbers with commas between them, the
+/// inside of a YAML list such as `[10, 20]`.
+fn is_number_list(inner: &str) -> bool {
+    inner.contains(',')
+        && inner
+            .split(',')
+            .all(|part| part.trim().parse::<f64>().is_ok())
 }
 
 /// Whether an inline at `range` is part of the text of the heading being
