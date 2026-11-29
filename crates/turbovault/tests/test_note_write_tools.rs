@@ -560,6 +560,31 @@ async fn a_call_that_changes_nothing_needs_no_commit_message() {
     .await;
     assert_eq!(unchanged["data"]["status"], "unchanged");
 
+    // The hash a caller gave still holds when nothing needs committing.
+    let stale = "0".repeat(40);
+    for (tool, arguments) in [
+        (
+            "update_frontmatter",
+            json!({"path": "plan.md", "frontmatter": {"status": "draft"}, "expected_hash": stale}),
+        ),
+        (
+            "manage_tags",
+            json!({"path": "plan.md", "operation": "add", "tags": ["work"], "expected_hash": stale}),
+        ),
+    ] {
+        let (text, category) = call_failure(&server, tool, arguments).await;
+        assert_eq!(category, "conflict", "{tool}: {text}");
+    }
+    let current =
+        call(&server, "read_note", json!({"path": "plan.md"})).await["data"]["hash"].clone();
+    let unchanged = call(
+        &server,
+        "update_frontmatter",
+        json!({"path": "plan.md", "frontmatter": {"status": "draft"}, "expected_hash": current}),
+    )
+    .await;
+    assert_eq!(unchanged["data"]["status"], "unchanged");
+
     // A dry run commits nothing either, and leaves the note as it was.
     let preview = call(
         &server,

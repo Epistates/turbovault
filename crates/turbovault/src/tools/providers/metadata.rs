@@ -97,6 +97,35 @@ struct NoteTags {
 #[derive(Clone)]
 pub(super) struct MetadataProvider(CoreToolHandler);
 
+/// The answer to a frontmatter or tag change that turned out to change
+/// nothing, worked out without a commit message on a vault that requires
+/// one. The caller's `expected_hash` still holds: a stale one is a conflict,
+/// as it is when a message is given. `absent` can only be answered by the
+/// write itself, so it still needs the message.
+fn answered_without_a_commit(
+    unchanged: serde_json::Value,
+    precondition: &turbovault_core::Precondition,
+    message_required: McpError,
+) -> McpResult<serde_json::Value> {
+    use turbovault_core::Precondition;
+    match precondition {
+        Precondition::ExpectBlob(expected) => {
+            let actual = unchanged["hash"].as_str().unwrap_or_default();
+            if expected != actual {
+                return Err(to_mcp_error(turbovault_core::Error::concurrency_error(
+                    format!(
+                        "File modified since read. Expected hash: {expected}, actual: {actual}. \
+                         Re-read the file and try again."
+                    ),
+                )));
+            }
+            Ok(unchanged)
+        }
+        Precondition::ExpectAbsent => Err(message_required),
+        Precondition::ExpectExists | Precondition::Blind => Ok(unchanged),
+    }
+}
+
 impl MetadataProvider {
     pub(super) fn new(core: CoreToolHandler) -> Self {
         Self(core)
@@ -191,20 +220,15 @@ impl MetadataProvider {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = MetadataTools::new(manager);
         let merge = merge.unwrap_or(true);
+        // Sentinel-or-oid `expected_hash` (qae.6.4); omitted → the in-place
+        // default `ExpectExists`.
+        let precondition = turbovault_core::Precondition::for_in_place(expected_hash.as_deref());
         let message = self
             .resolve_commit_message(commit_message, || format!("update_frontmatter {path}"))
             .await;
         let result = match message {
             Ok(message) => tools
-                .update_frontmatter(
-                    &path,
-                    frontmatter,
-                    merge,
-                    // Sentinel-or-oid `expected_hash` (qae.6.4); omitted → the
-                    // in-place default `ExpectExists`.
-                    turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
-                    &message,
-                )
+                .update_frontmatter(&path, frontmatter, merge, precondition, &message)
                 .await
                 .map_err(to_mcp_error)?,
             // The vault requires a commit message and none was given. That
@@ -218,7 +242,7 @@ impl MetadataProvider {
                 if unchanged["status"] != "unchanged" {
                     return Err(message_required);
                 }
-                unchanged
+                answered_without_a_commit(unchanged, &precondition, message_required)?
             }
         };
 
@@ -274,20 +298,15 @@ impl MetadataProvider {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = MetadataTools::new(manager);
 
+        // Sentinel-or-oid `expected_hash` (qae.6.4); omitted → the in-place
+        // default `ExpectExists`.
+        let precondition = turbovault_core::Precondition::for_in_place(expected_hash.as_deref());
         let message = self
             .resolve_commit_message(commit_message, || format!("manage_tags {operation} {path}"))
             .await;
         let result = match message {
             Ok(message) => tools
-                .manage_tags(
-                    &path,
-                    &operation,
-                    Some(&tags),
-                    // Sentinel-or-oid `expected_hash` (qae.6.4); omitted →
-                    // in-place default `ExpectExists`.
-                    turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
-                    &message,
-                )
+                .manage_tags(&path, &operation, Some(&tags), precondition, &message)
                 .await
                 .map_err(to_mcp_error)?,
             // The vault requires a commit message and none was given. That
@@ -302,7 +321,7 @@ impl MetadataProvider {
                 if pending.is_some() {
                     return Err(message_required);
                 }
-                unchanged
+                answered_without_a_commit(unchanged, &precondition, message_required)?
             }
         };
 
