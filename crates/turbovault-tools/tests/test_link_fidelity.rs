@@ -96,7 +96,10 @@ async fn a_markdown_style_embed_of_a_missing_note_is_broken() {
         "![gone](Missing.md) ![chart](missing.png) ![web](https://example.com/a.png)\n",
     )])
     .await;
-    assert_eq!(broken_targets(&manager).await, ["Missing.md", "missing.png"]);
+    assert_eq!(
+        broken_targets(&manager).await,
+        ["Missing.md", "missing.png"]
+    );
 }
 
 /// A footnote whose text is one word is not a link, so it is not a broken
