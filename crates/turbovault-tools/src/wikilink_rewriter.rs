@@ -220,13 +220,25 @@ fn repath(content: &str, links: &[Link], new_path: impl Fn(&Written) -> Option<S
         );
     }
 
-    splice(content, spans, |span, kind| {
+    // A link in a property sits inside a YAML scalar, and the new path has
+    // to be written the way that scalar is quoted.
+    let properties = turbovault_parser::frontmatter_block(content)
+        .filter(|block| block.format == turbovault_parser::FrontmatterFormat::Yaml)
+        .map(|block| block.content);
+    let quoting_at = |start: usize| match &properties {
+        Some(yaml) if yaml.contains(&start) => {
+            Quoting::at(&content[yaml.clone()], start - yaml.start)
+        }
+        _ => Quoting::None,
+    };
+    let edit = |span: &str, start: usize, kind: Span| {
+        let quoting = quoting_at(start);
         if kind == Span::Destination {
-            return repath_destination(span, &new_path);
+            return repath_destination(span, quoting, &new_path);
         }
         let Some((open, inner)) = open_bracket(span) else {
             let (start, end) = markdown_destination(span)?;
-            let destination = repath_destination(&span[start..end], &new_path)?;
+            let destination = repath_destination(&span[start..end], quoting, &new_path)?;
             return Some(format!("{}{destination}{}", &span[..start], &span[end..]));
         };
         let inner = inner.strip_suffix("]]")?;
@@ -235,8 +247,32 @@ fn repath(content: &str, links: &[Link], new_path: impl Fn(&Written) -> Option<S
             path: &inner[..path_end],
             markdown: false,
         })?;
-        Some(format!("{open}{path}{}]]", &inner[path_end..]))
-    })
+        Some(format!(
+            "{open}{}{}]]",
+            quoting.escape(path),
+            &inner[path_end..]
+        ))
+    };
+
+    let rewritten = splice(content, spans.clone(), edit);
+    // The quoting above is read off the text, not parsed. Should a rewrite
+    // ever leave properties that parsed unreadable, the links in them stay
+    // as they were: a stale link is one broken link, and broken YAML costs
+    // the note every property and tag it has.
+    let Some(yaml) = &properties else {
+        return rewritten;
+    };
+    let parses = |note: &str| {
+        turbovault_parser::frontmatter_block(note).is_none_or(|block| {
+            turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(&note[block.content])
+                .is_ok()
+        })
+    };
+    if parses(&rewritten) || !parses(content) {
+        return rewritten;
+    }
+    spans.retain(|(span, _)| !yaml.contains(&span.start));
+    splice(content, spans, edit)
 }
 
 /// [`repath`] for a Markdown link destination as written: `old.md`,
@@ -244,6 +280,7 @@ fn repath(content: &str, links: &[Link], new_path: impl Fn(&Written) -> Option<S
 /// old one was, and a fragment is kept as written.
 fn repath_destination(
     destination: &str,
+    quoting: Quoting,
     new_path: &impl Fn(&Written) -> Option<String>,
 ) -> Option<String> {
     let (angled, written) = match destination.strip_prefix('<') {
@@ -263,10 +300,121 @@ fn repath_destination(
         markdown: true,
     })?;
     Some(if angled {
-        format!("<{new_destination}{fragment}>")
+        format!("<{}{fragment}>", quoting.escape(new_destination))
     } else {
-        format!("{}{fragment}", markdown_link_path(&new_destination))
+        format!(
+            "{}{fragment}",
+            quoting.escape(markdown_link_path(&new_destination))
+        )
     })
+}
+
+/// How the YAML scalar a link sits in is quoted, which decides how text
+/// written into it has to be escaped. A new note name holding the quote
+/// character would otherwise end the scalar early, and the note's whole
+/// front matter would stop parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quoting {
+    /// Not in front matter, or in a plain or block scalar, where text is
+    /// written as it is.
+    None,
+    /// In a single-quoted scalar, where `'` is written `''`.
+    Single,
+    /// In a double-quoted scalar, where `"` and `\` take a backslash.
+    Double,
+}
+
+impl Quoting {
+    /// `text`, as this kind of scalar writes it.
+    fn escape(self, text: String) -> String {
+        match self {
+            Quoting::None => text,
+            Quoting::Single => text.replace('\'', "''"),
+            Quoting::Double => text.replace('\\', "\\\\").replace('"', "\\\""),
+        }
+    }
+
+    /// The quoting of the scalar holding byte `at` of `yaml`, the text of a
+    /// YAML front matter block.
+    ///
+    /// This reads only as much YAML as that takes: where a quoted scalar
+    /// opens and closes, comments, and block scalars (`|`, `>`), whose text
+    /// is literal. A quote opens a scalar only where a value can start, so
+    /// the apostrophe in `title: Parent's notes` is text.
+    fn at(yaml: &str, at: usize) -> Self {
+        let mut quoting = Quoting::None;
+        // The indentation of the line that opened a block scalar, inside one.
+        let mut block: Option<usize> = None;
+        let mut line_start = 0;
+        for line in yaml.split_inclusive('\n') {
+            let text = line.trim_end_matches(['\n', '\r']);
+            let indent = text.len() - text.trim_start_matches(' ').len();
+            if quoting == Quoting::None
+                && let Some(parent) = block
+            {
+                if text.trim().is_empty() || indent > parent {
+                    if at < line_start + line.len() {
+                        return Quoting::None;
+                    }
+                    line_start += line.len();
+                    continue;
+                }
+                block = None;
+            }
+
+            let mut value_start = true;
+            let mut chars = text.char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if line_start + i >= at {
+                    return quoting;
+                }
+                let next = chars.peek().map(|&(_, next)| next);
+                match quoting {
+                    Quoting::Single if c == '\'' && next == Some('\'') => {
+                        chars.next();
+                    }
+                    Quoting::Single if c == '\'' => quoting = Quoting::None,
+                    Quoting::Double if c == '\\' => {
+                        chars.next();
+                    }
+                    Quoting::Double if c == '"' => quoting = Quoting::None,
+                    Quoting::Single | Quoting::Double => {}
+                    Quoting::None => match c {
+                        '\'' if value_start => quoting = Quoting::Single,
+                        '"' if value_start => quoting = Quoting::Double,
+                        '|' | '>' if value_start && opens_block_scalar(&text[i..]) => {
+                            block = Some(indent);
+                            break;
+                        }
+                        // A comment runs to the end of the line.
+                        '#' if i == 0 || text[..i].ends_with([' ', '\t']) => break,
+                        ' ' | '\t' => {}
+                        ',' | '[' | '{' => value_start = true,
+                        ':' | '-' | '?' if next.is_none_or(|next| next == ' ' || next == '\t') => {
+                            value_start = true
+                        }
+                        _ => value_start = false,
+                    },
+                }
+            }
+            line_start += line.len();
+            if at < line_start {
+                return quoting;
+            }
+        }
+        quoting
+    }
+}
+
+/// Whether `rest`, from a `|` or `>` to the end of its line, is a block
+/// scalar header: the indicator, an optional chomping sign and indentation
+/// digit in either order, then nothing but a comment.
+fn opens_block_scalar(rest: &str) -> bool {
+    let header = rest[1..].split(" #").next().unwrap_or_default().trim();
+    header.len() <= 2
+        && header
+            .chars()
+            .all(|c| c == '+' || c == '-' || c.is_ascii_digit())
 }
 
 /// The path a link that names the note `old_parts` takes once the note is at
@@ -412,7 +560,7 @@ pub fn wrap_links_as_stale(content: &str, links: &[Link]) -> String {
         content.get(span.clone()).is_some()
             && !(content[..span.start].ends_with("~~") && content[span.end..].starts_with("~~"))
     });
-    splice(content, spans, |span, _| {
+    splice(content, spans, |span, _, _| {
         // A wikilink, embed or Markdown link of any form starts with a
         // bracket, after the `!` of an embed; anything else is not a span
         // the parser reported as a link.
@@ -458,14 +606,15 @@ fn link_spans(links: &[Link]) -> Vec<(Range<usize>, Span)> {
         .collect()
 }
 
-/// Replace each span with `edit(text, kind)`, where it returns one. Spans
+/// Replace each span with `edit(text, start, kind)`, where it returns one
+/// (`start` is the span's byte offset in `content`). Spans
 /// are applied back to front so earlier offsets stay valid; a span that is
 /// not text of `content`, or that overlaps one already edited, is skipped
 /// rather than trusted.
 fn splice(
     content: &str,
     mut spans: Vec<(Range<usize>, Span)>,
-    edit: impl Fn(&str, Span) -> Option<String>,
+    edit: impl Fn(&str, usize, Span) -> Option<String>,
 ) -> String {
     spans.retain(|(span, _)| content.get(span.clone()).is_some());
     spans.sort_unstable_by_key(|(span, kind)| (span.start, span.end, *kind));
@@ -477,7 +626,7 @@ fn splice(
         if span.end > floor {
             continue;
         }
-        if let Some(replacement) = edit(&content[span.clone()], kind) {
+        if let Some(replacement) = edit(&content[span.clone()], span.start, kind) {
             floor = span.start;
             out.replace_range(span, &replacement);
         }
@@ -774,6 +923,60 @@ mod tests {
         let original = "no wikilinks here";
         let out = wrap_wikilinks_as_stale(original, "old.md");
         assert_eq!(out, original);
+    }
+
+    // ==================== Links in properties ====================
+
+    #[test]
+    fn a_new_name_is_escaped_for_the_scalar_it_is_written_into() {
+        let content = "---\nup: '[[Parent]]'\nsee: \"[[Parent|shown]]\"\nsource: \"[Paper](Parent.md)\"\nplain: [[Parent]]\nnote: |\n  Text with '[[Parent]]' in it.\n---\nBody [[Parent]]\n";
+        assert_eq!(
+            move_from("child.md", content, "Parent.md", "Parent's \"big\" plan.md"),
+            "---\nup: '[[Parent''s \"big\" plan]]'\nsee: \"[[Parent's \\\"big\\\" plan|shown]]\"\nsource: \"[Paper](Parent's%20\\\"big\\\"%20plan.md)\"\nplain: [[Parent's \"big\" plan]]\nnote: |\n  Text with '[[Parent's \"big\" plan]]' in it.\n---\nBody [[Parent's \"big\" plan]]\n"
+        );
+    }
+
+    #[test]
+    fn rewritten_properties_still_parse() {
+        for (property, new_name) in [
+            ("up: '[[Parent]]'", "Parent's notes.md"),
+            ("up: \"[[Parent]]\"", "The \"big\" plan.md"),
+            ("up: \"[[Parent]]\"", "Back\\slash.md"),
+            (
+                "related:\n  - '[[Parent]]'\n  - \"[[Parent#Part]]\"",
+                "It's \"quoted\".md",
+            ),
+            (
+                "related: ['[[Parent]]', \"[[Parent]]\"]",
+                "It's \"quoted\".md",
+            ),
+        ] {
+            let content = format!("---\ntags: [project]\n{property}\n---\n# Child\n");
+            let rewritten = move_from("child.md", &content, "Parent.md", new_name);
+            assert_ne!(rewritten, content, "{property}");
+            let block = turbovault_parser::frontmatter_block(&rewritten).unwrap();
+            let parsed: serde_json::Value =
+                turbovault_parser::parse_frontmatter_yaml(&rewritten[block.content])
+                    .unwrap_or_else(|error| panic!("{rewritten}: {error}"));
+            assert_eq!(
+                parsed["tags"],
+                serde_json::json!(["project"]),
+                "{rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoting_follows_yaml_scalars() {
+        let yaml = "a: 'one'' two'\nb: \"x \\\" y\"\nc: it's plain # 'comment'\nd: >-\n  'folded'\ne: 'multi\n  line'\n";
+        let at = |needle: &str| Quoting::at(yaml, yaml.find(needle).unwrap());
+        assert_eq!(at("two"), Quoting::Single);
+        assert_eq!(at("y\""), Quoting::Double);
+        assert_eq!(at("plain"), Quoting::None);
+        assert_eq!(at("comment"), Quoting::None);
+        assert_eq!(at("folded"), Quoting::None);
+        assert_eq!(at("line"), Quoting::Single);
+        assert_eq!(at("e:"), Quoting::None);
     }
 
     // ==================== retarget_links ====================

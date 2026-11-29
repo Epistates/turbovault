@@ -1,7 +1,9 @@
 //! Property tests for the link rewriter that move_note and delete_note run
 //! over every note linking to the one that changed. Moving a note there and
 //! back restores the linking note byte for byte, a second rewrite finds
-//! nothing left to change, and text outside the links is never touched.
+//! nothing left to change, text outside the links is never touched, and a
+//! link in a property leaves the note's front matter readable whatever the
+//! new name holds.
 
 use proptest::prelude::*;
 use turbovault_parser::parsers::link_utils::markdown_link_path;
@@ -32,6 +34,12 @@ fn link_to(name: &str, dir: &str, form: u8) -> String {
         ),
         _ => format!("| [[{name}\\|cell]] |"),
     }
+}
+
+/// A note name holding the characters that end or escape a YAML scalar.
+fn name_with_quotes() -> impl Strategy<Value = String> {
+    "[A-Za-z][A-Za-z '\"\\\\:,&*!@`-]{0,10}[A-Za-z]"
+        .prop_filter("no double spaces", |s| !s.contains("  "))
 }
 
 /// Prose around the links, with nothing in it that could itself be a link,
@@ -69,6 +77,32 @@ proptest! {
         );
         let back = rewrite_wikilinks(&moved, &new_path, &old_path);
         prop_assert_eq!(back, content);
+    }
+
+    #[test]
+    fn a_renamed_link_in_a_property_reads_back_as_the_new_name(
+        new in name_with_quotes(),
+        double_quoted in any::<bool>(),
+        in_a_list in any::<bool>(),
+    ) {
+        let quote = if double_quoted { '"' } else { '\'' };
+        let value = format!("{quote}[[Parent]]{quote}");
+        let property = if in_a_list {
+            format!("up:\n  - {value}")
+        } else {
+            format!("up: {value}")
+        };
+        let content = format!("---\ntags: [project]\n{property}\n---\n# Child\n");
+
+        let moved = rewrite_wikilinks(&content, "Parent.md", &format!("{new}.md"));
+
+        let block = turbovault_parser::frontmatter_block(&moved).expect("front matter");
+        let parsed: serde_json::Value =
+            turbovault_parser::parse_frontmatter_yaml(&moved[block.content])
+                .map_err(|error| TestCaseError::fail(format!("{moved}: {error}")))?;
+        prop_assert_eq!(&parsed["tags"], &serde_json::json!(["project"]));
+        let link = if in_a_list { &parsed["up"][0] } else { &parsed["up"] };
+        prop_assert_eq!(link, &serde_json::json!(format!("[[{new}]]")), "{}", moved);
     }
 
     #[test]

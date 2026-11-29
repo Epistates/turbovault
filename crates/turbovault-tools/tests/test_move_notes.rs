@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use turbovault_core::config::WriteBackend;
 use turbovault_core::{ConfigProfile, VaultConfig};
-use turbovault_tools::{BatchOperation, BatchTools};
+use turbovault_tools::{BatchOperation, BatchTools, MetadataTools};
 use turbovault_vault::VaultManager;
 
 /// A vault holding `files`, on `backend`. A Git vault starts with one commit
@@ -302,4 +302,88 @@ async fn a_move_by_another_case_rewrites_links() {
         "See [[new]] and [the note](notes/new.md).\n"
     );
     assert!(!dir.path().join("notes/old.md").exists());
+}
+
+// ==================== Links in properties ====================
+
+/// The keys of the note's front matter as the parser reads it, sorted.
+async fn property_keys(manager: &VaultManager, path: &str) -> Vec<String> {
+    let mut keys: Vec<String> = manager
+        .parse_file(Path::new(path))
+        .await
+        .unwrap()
+        .frontmatter
+        .map(|frontmatter| frontmatter.data.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// TurboVault writes a link property single-quoted. Renaming its target to a
+/// name with an apostrophe used to end that string early, and the linking
+/// note lost every property and tag it had.
+#[tokio::test]
+async fn renaming_to_a_name_with_an_apostrophe_keeps_properties_valid() {
+    let (dir, manager) = vault(&[
+        ("Parent.md", "# Parent\n"),
+        ("child.md", "---\ntags: [project]\n---\n# Child\n"),
+    ])
+    .await;
+    let mut set = serde_json::Map::new();
+    set.insert("up".into(), serde_json::json!("[[Parent]]"));
+    MetadataTools::new(manager.clone())
+        .update_frontmatter(
+            "child.md",
+            set,
+            true,
+            turbovault_core::Precondition::Blind,
+            "set up",
+        )
+        .await
+        .unwrap();
+    assert_eq!(property_keys(&manager, "child.md").await, ["tags", "up"]);
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("Parent.md", "Parent's notes.md", None, None, "rename")
+        .await
+        .unwrap();
+
+    let after = read(&dir, "child.md");
+    assert!(after.contains("[[Parent''s notes]]"), "{after}");
+    assert_eq!(
+        property_keys(&manager, "child.md").await,
+        ["tags", "up"],
+        "{after}"
+    );
+}
+
+/// The same with the quoting Obsidian writes, `"[[Parent]]"`, and a name
+/// holding a double quote.
+#[tokio::test]
+async fn renaming_to_a_name_with_a_double_quote_keeps_properties_valid() {
+    let (dir, manager) = vault(&[
+        ("Parent.md", "# Parent\n"),
+        (
+            "child.md",
+            "---\ntags: [project]\nup: \"[[Parent]]\"\n---\n# Child\n",
+        ),
+    ])
+    .await;
+
+    let moved = BatchTools::new(manager.clone())
+        .move_file_with_link_updates("Parent.md", "The \"big\" plan.md", None, None, "rename")
+        .await;
+    // A filesystem that can't hold `"` in a name refuses the move, which is
+    // fine: there is nothing to check then.
+    if moved.is_err() {
+        return;
+    }
+
+    let after = read(&dir, "child.md");
+    assert!(after.contains(r#"up: "[[The \"big\" plan]]""#), "{after}");
+    assert_eq!(
+        property_keys(&manager, "child.md").await,
+        ["tags", "up"],
+        "{after}"
+    );
 }
