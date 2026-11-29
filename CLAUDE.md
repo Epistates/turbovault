@@ -182,7 +182,7 @@ Search, the link graph, similarity, vault stats, note resources and the plugin c
 - Every note is a resource, `obsidian://note/{vault}/{+path}`, listed, read as markdown and subscribable. The change listener sends `notifications/resources/updated` to subscribers and `list_changed` when notes come or go; while anyone is subscribed, a 2 s sweep catches outside edits without a tool call.
 - Five workflow prompts live in `tools/core_prompts.rs`, with completion for their arguments and the note template.
 - Slow tools report progress when the client sends a progress token, and honor cancellation only before they write.
-- `delete_note` (the question says how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, a forced `rollback_note`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it. `--no-confirm-destructive` turns this off.
+- `delete_note` (the question says how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, a forced `rollback_note`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it. `add_vault` runs every check first (`VaultLifecycleTools::check_registration`), so the user is never asked about a registration that would be refused. `--no-confirm-destructive` turns this off.
 
 ### 7. Security
 - **Vault registration.** `add_vault` is checked against `VaultRootPolicy`: a filesystem root, the home directory, hidden and application-data directories under home, and system directories are always refused; `--allowed-vault-roots` limits it further. With no roots configured, runtime registration is open on stdio and closed on network transports. Tool-supplied paths expand `~` only, never `$VAR`.
@@ -245,7 +245,7 @@ Templates are built in (`doc`, `task`, `research` in `turbovault-tools/src/templ
 
 ## Error Handling
 
-`turbovault_core::Error` is `#[non_exhaustive]`, with variants including `Io`, `IoAt` (keeps the path), `FileNotFound`, `InvalidPath`, `PathTraversalAttempt`, `ProtectedPath`, `FileTooLarge`, `ParseError`, `ConfigError`, `ValidationError`, `ConcurrencyError`, `NotFound`, `OperationNotAllowed` and `Other`. `Error::category()` maps each to an `ErrorCategory` (`NotFound`, `InvalidInput`, `PermissionDenied`, `Conflict`, `Unavailable`, `Internal`), which decides the MCP error kind. Use `ConfigError` only for real configuration problems; bad tool input is a `ValidationError`.
+`turbovault_core::Error` is `#[non_exhaustive]`, with variants including `Io`, `IoAt` (keeps the path), `FileNotFound`, `InvalidPath`, `PathTraversalAttempt`, `ProtectedPath`, `FileTooLarge`, `ParseError`, `ConfigError`, `ValidationError`, `ConcurrencyError`, `NotFound`, `OperationNotAllowed` and `Other`. `Error::category()` maps each to an `ErrorCategory` (`NotFound`, `InvalidInput`, `PermissionDenied`, `Conflict`, `Unavailable`, `Internal`), which decides the MCP error kind. `NotFound`'s text is its key, so the key is a sentence saying what wasn't found. `to_mcp_error` adds a next step; a conflict's depends on its reason (stale hash, already exists, uncommitted Git changes). Messages carry no internal ticket ids and no Rust debug output. Use `ConfigError` only for real configuration problems; bad tool input is a `ValidationError`.
 
 `turbovault_core::Result<T>` = `Result<T, Error>`.
 
@@ -282,5 +282,5 @@ Measured on synthetic vaults, release build, over MCP stdio:
 
 - **Build issues**: Rust 1.90+ builds the crates; the test suite needs 1.93.1+ (`serial_test`). `cargo clean` if things look strange.
 - **Test failures**: `--nocapture` for output; temp directories must be writable.
-- **Runtime issues**: logs go to stderr on stdio; vault paths must exist; `add_vault` refusals name the policy that refused them.
+- **Runtime issues**: logs go to stderr on stdio; vault paths must exist (a missing `--vault` or config file folder stops startup rather than being created, and an unknown `allowed_operations` name does too); `add_vault` refusals name the policy that refused them.
 - Do not include authorship info in commit messages.

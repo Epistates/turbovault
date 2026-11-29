@@ -64,7 +64,7 @@ claude mcp add turbovault -- turbovault --vault ~/Documents/Vault
 
 Leave out `--vault` to start with no vault and let the agent register one with `add_vault`. Runtime-registered vaults are remembered across restarts. For several vaults, a Git backend or per-vault settings, use a config file: see [`config.example.yaml`](config.example.yaml) and the [configuration guide](docs/configuration/index.md).
 
-A good first call is `get_vault_context`: it returns the registered vaults, the active vault's counts and health, and the tools grouped by task.
+A good first call is `get_vault_context`: it returns the registered vaults, the active vault's counts and health (or those of the vault named in `vault`), and the tools grouped by task.
 
 ## Tools
 
