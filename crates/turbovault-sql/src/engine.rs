@@ -87,11 +87,14 @@ impl FrontmatterSqlEngine {
 
             // --- files table (schemaless JSON) ---
             let mut row = serde_json::Map::new();
-            row.insert("path".to_string(), json!(rel_path));
 
             if let Some(fm) = &vault_file.frontmatter {
                 for (key, value) in &fm.data {
-                    row.insert(key.clone(), value.clone());
+                    // The note's real path is the `path` column, whatever
+                    // its frontmatter claims.
+                    if key != "path" {
+                        row.insert(key.clone(), value.clone());
+                    }
                 }
 
                 // --- tags table (unnested from frontmatter) ---
@@ -126,6 +129,9 @@ impl FrontmatterSqlEngine {
                     row.insert(key.clone(), Value::Number(float));
                 }
             }
+            // The note's real path goes in last, so a `path:` property can't
+            // stand in for it.
+            row.insert("path".to_string(), json!(rel_path));
             let json_str = serde_json::to_string(&Value::Object(row))
                 .map_err(|e| Error::other(format!("JSON serialization error: {e}")))?;
             let inserted = exec_with(
@@ -181,7 +187,8 @@ impl FrontmatterSqlEngine {
             }
 
             if let Some(fm) = &vault_file.frontmatter {
-                for (key, value) in &fm.data {
+                // `path` is always the note's own path, never a frontmatter key.
+                for (key, value) in fm.data.iter().filter(|(key, _)| *key != "path") {
                     let info = schema.entry(key.clone()).or_insert_with(|| SchemaInfo {
                         type_name: "null".to_string(),
                         count: 0,
