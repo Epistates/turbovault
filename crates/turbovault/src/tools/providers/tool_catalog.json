@@ -3380,7 +3380,7 @@
           ]
         },
         "create": {
-          "description": "Create the folder first; it must not exist yet. Default false: the folder must exist.",
+          "description": "Create the folder first; it must not exist yet, or be empty. Default false: the folder must exist.",
           "type": [
             "boolean",
             "null"

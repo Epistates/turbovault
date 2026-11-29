@@ -102,7 +102,9 @@ impl VaultLifecycleTools {
             )
             .await?;
 
-        // If path doesn't exist, create it
+        // The folder is new, or an empty one made for the purpose. A folder
+        // that already holds files is someone's, and starter files written
+        // into it would replace theirs.
         if !expanded_path.exists() {
             tokio::fs::create_dir_all(&expanded_path)
                 .await
@@ -123,20 +125,26 @@ impl VaultLifecycleTools {
             .map_err(|e| Error::invalid_path(format!("Failed to resolve path: {}", e)))?;
         let config = Self::build_config(name, &expanded_path, write_backend, backend_opts)?;
 
-        // Create .obsidian directory (marks directory as Obsidian vault)
-        let obsidian_dir = expanded_path.join(".obsidian");
-        tokio::fs::create_dir_all(&obsidian_dir)
+        let mut entries = tokio::fs::read_dir(&expanded_path)
             .await
-            .map_err(|e| Error::io_at(".obsidian", e))?;
-
-        // Initialize template structure if specified
-        if let Some(tmpl) = template {
-            self.initialize_template_structure(&expanded_path, tmpl)
-                .await?;
-        } else {
-            // Create default structure
-            self.initialize_default_structure(&expanded_path).await?;
+            .map_err(|e| Error::io_at(&expanded_path, e))?;
+        if entries
+            .next_entry()
+            .await
+            .map_err(|e| Error::io_at(&expanded_path, e))?
+            .is_some()
+        {
+            return Err(Error::validation_error(format!(
+                "{} already exists and isn't empty. `create` makes a new vault;                  to use an existing folder as a vault, register it without `create`.",
+                path.display()
+            )));
         }
+
+        let layout = StarterLayout::for_template(template, &expanded_path)?;
+        let root = expanded_path.clone();
+        tokio::task::spawn_blocking(move || layout.write_into(&root))
+            .await
+            .map_err(|e| Error::Other(format!("vault creation task failed: {e}")))??;
 
         // Register with multi-vault manager
         self.multi_manager.add_vault(config).await?;
@@ -466,58 +474,70 @@ impl VaultLifecycleTools {
             .find(|v| v.name == name)
             .ok_or_else(|| Error::not_found(format!("Vault '{}' not found", name)))
     }
+}
 
-    async fn initialize_default_structure(&self, path: &Path) -> Result<()> {
-        // Create standard Obsidian directory structure
-        let dirs = ["Areas", "Projects", "Resources", "Archive"];
-        for dir in &dirs {
-            tokio::fs::create_dir_all(path.join(dir))
-                .await
-                .map_err(|e| Error::io_at(*dir, e))?;
-        }
+/// The folders and files a new vault starts with.
+struct StarterLayout {
+    folders: &'static [&'static str],
+    readme: Option<String>,
+}
 
-        // Create README.md
-        let vault_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Vault");
-        let readme_content = format!(
-            "# {}\n\nWelcome to your Obsidian vault!\n\n## Structure\n\n- **Areas**: Spaces of activities and responsibilities\n- **Projects**: Short-term efforts\n- **Resources**: Reference material\n- **Archive**: Completed or inactive items\n",
-            vault_name
-        );
-
-        tokio::fs::write(path.join("README.md"), readme_content)
-            .await
-            .map_err(|e| Error::io_at("README.md", e))?;
-
-        Ok(())
-    }
-
-    async fn initialize_template_structure(&self, path: &Path, template: &str) -> Result<()> {
+impl StarterLayout {
+    fn for_template(template: Option<&str>, root: &Path) -> Result<Self> {
+        let default = || {
+            // One line, whatever the folder is called.
+            let vault_name: String = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Vault")
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            Self {
+                folders: &["Areas", "Projects", "Resources", "Archive"],
+                readme: Some(format!(
+                    "# {vault_name}\n\nWelcome to your Obsidian vault!\n\n## Structure\n\n- **Areas**: Spaces of activities and responsibilities\n- **Projects**: Short-term efforts\n- **Resources**: Reference material\n- **Archive**: Completed or inactive items\n"
+                )),
+            }
+        };
         match template {
-            "default" => self.initialize_default_structure(path).await,
-            "research" => {
-                // Research-specific structure
-                let dirs = ["Literature", "Theory", "Findings", "Hypotheses"];
-                for dir in &dirs {
-                    tokio::fs::create_dir_all(path.join(dir))
-                        .await
-                        .map_err(|e| Error::io_at(*dir, e))?;
-                }
-                Ok(())
-            }
-            "team" => {
-                // Team collaboration structure
-                let dirs = ["Team", "Projects", "Decisions", "Documentation"];
-                for dir in &dirs {
-                    tokio::fs::create_dir_all(path.join(dir))
-                        .await
-                        .map_err(|e| Error::io_at(*dir, e))?;
-                }
-                Ok(())
-            }
-            _ => Err(Error::validation_error(format!(
-                "Unknown template: {} (supported: default, research, team)",
-                template
+            None | Some("default") => Ok(default()),
+            Some("research") => Ok(Self {
+                folders: &["Literature", "Theory", "Findings", "Hypotheses"],
+                readme: None,
+            }),
+            Some("team") => Ok(Self {
+                folders: &["Team", "Projects", "Decisions", "Documentation"],
+                readme: None,
+            }),
+            Some(other) => Err(Error::validation_error(format!(
+                "Unknown template: {other} (supported: default, research, team)"
             ))),
         }
+    }
+
+    /// Lay the vault out in `root`, an empty folder. Each folder and file is
+    /// created new, so nothing that appeared there meanwhile (a symlink
+    /// above all) is written through or replaced.
+    ///
+    /// This blocks.
+    fn write_into(&self, root: &Path) -> Result<()> {
+        use std::io::Write;
+
+        // `.obsidian` marks the folder as an Obsidian vault.
+        for folder in [".obsidian"].iter().chain(self.folders) {
+            std::fs::create_dir(root.join(folder)).map_err(|e| Error::io_at(*folder, e))?;
+        }
+        if let Some(readme) = &self.readme {
+            let mut file = turbovault_core::safe_fs::no_follow(
+                std::fs::OpenOptions::new().write(true).create_new(true),
+            )
+            .open(root.join("README.md"))
+            .map_err(|e| Error::io_at("README.md", e))?;
+            file.write_all(readme.as_bytes())
+                .map_err(|e| Error::io_at("README.md", e))?;
+        }
+        Ok(())
     }
 }
 

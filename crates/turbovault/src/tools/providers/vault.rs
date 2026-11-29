@@ -96,7 +96,7 @@ impl VaultProvider {
         )]
         path: String,
         #[description(
-            "Create the folder first; it must not exist yet. Default false: the folder must exist."
+            "Create the folder first; it must not exist yet, or be empty. Default false: the folder must exist."
         )]
         create: Option<bool>,
         #[description(
