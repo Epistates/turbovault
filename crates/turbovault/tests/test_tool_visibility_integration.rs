@@ -54,9 +54,11 @@ fn mutating_tool_descriptions_match_current_safety_contract() {
 #[tokio::test]
 async fn batch_response_reports_partial_failure_contract() {
     let temp = tempfile::TempDir::new().expect("temp vault");
-    // A regular FILE, so nothing can be created under it: the write below fails
-    // in the apply loop, past the precondition gate.
-    std::fs::write(temp.path().join("blocker.md"), "# Blocker").expect("blocker file");
+    // A folder with a file in it, where the batch writes a note: nothing can
+    // replace it, so the write fails in the apply loop, past the
+    // precondition gate.
+    std::fs::create_dir_all(temp.path().join("blocker.md")).expect("blocker folder");
+    std::fs::write(temp.path().join("blocker.md/inside.md"), "# Inside").expect("inside");
     let server = make_server();
     let config = turbovault_core::VaultConfig::builder("test", temp.path())
         .build()
@@ -73,7 +75,8 @@ async fn batch_response_reports_partial_failure_contract() {
             serde_json::json!({
                 "operations": [
                     {"type": "CreateNote", "path": "created.md", "content": "# Created"},
-                    {"type": "WriteNote", "path": "blocker.md/child.md", "content": "# Never lands"}
+                    {"type": "WriteNote", "path": "blocker.md", "content": "# Never lands", "expected_hash": "blind"},
+                    {"type": "CreateNote", "path": "later.md", "content": "# Later"}
                 ]
             }),
             &ctx(),
@@ -85,12 +88,14 @@ async fn batch_response_reports_partial_failure_contract() {
         .structured_content
         .expect("batch response should expose structured content");
     assert_eq!(response["success"], false);
-    assert_eq!(response["data"]["success"], false);
+    let data = &response["data"];
+    assert_eq!(data["success"], false);
     // TV-016: the direct batch is best-effort, and the wire reports the
-    // partial it leaves — the CreateNote landed, the WriteNote under a regular
-    // file is the operation that stopped the batch.
-    assert_eq!(response["data"]["executed"], 1);
-    assert_eq!(response["data"]["failed_at"], 1);
+    // partial it leaves: the CreateNote landed, the WriteNote onto a folder
+    // is the operation that stopped the batch, and the last never ran.
+    assert_eq!(data["executed"], 1);
+    assert_eq!(data["failed_at"], 1);
+    assert_eq!(data["partial"], true);
     assert_eq!(response["meta"]["execution_mode"], "sequential_direct");
     assert!(
         response["warnings"][0]
@@ -98,10 +103,150 @@ async fn batch_response_reports_partial_failure_contract() {
             .unwrap_or_default()
             .contains("not rolled back")
     );
-    // The earlier CreateNote landed before the WriteNote under a regular file
-    // aborted the sequential DirectSubstrate apply — direct is not yet atomic
-    // (the "not rolled back" warning is accurate; true atomicity is M5.2).
+    let records = data["records"].as_array().expect("records");
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0]["type"], "CreateNote");
+    assert_eq!(records[0]["path"], "created.md");
+    assert_eq!(records[0]["status"], "applied");
+    assert!(
+        records[0]["hash"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64)
+    );
+    assert_eq!(records[1]["status"], "failed");
+    assert!(
+        records[1]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("blocker.md"),
+        "{}",
+        records[1]
+    );
+    assert_eq!(records[2]["status"], "not_applied");
     assert!(temp.path().join("created.md").exists());
+    assert!(!temp.path().join("later.md").exists());
+}
+
+/// A batch refused before it writes anything says which operation and path
+/// refused it, and doesn't warn that anything was left applied.
+#[tokio::test]
+async fn a_batch_refused_before_it_writes_names_the_operation_and_warns_of_nothing() {
+    let temp = tempfile::TempDir::new().expect("temp vault");
+    std::fs::write(temp.path().join("taken.md"), "# Taken").expect("taken");
+    let server = make_server();
+    let config = turbovault_core::VaultConfig::builder("test", temp.path())
+        .build()
+        .expect("vault config");
+    server
+        .multi_vault()
+        .add_vault(config)
+        .await
+        .expect("register vault");
+
+    let result = server
+        .call_tool(
+            "batch_execute",
+            serde_json::json!({
+                "operations": [
+                    {"type": "CreateNote", "path": "fresh.md", "content": "# Fresh"},
+                    {"type": "CreateNote", "path": "taken.md", "content": "# Again"}
+                ]
+            }),
+            &ctx(),
+        )
+        .await
+        .expect("a structured failed batch");
+    let response = result.structured_content.expect("structured content");
+    let data = &response["data"];
+    assert_eq!(data["success"], false);
+    assert_eq!(data["executed"], 0);
+    assert_eq!(data["failed_at"], 1);
+    assert_eq!(data["partial"], false);
+    assert!(
+        data["errors"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("taken.md"),
+        "{data}"
+    );
+    assert_eq!(data["records"][0]["status"], "not_applied");
+    assert_eq!(data["records"][1]["status"], "failed");
+    assert!(
+        response["warnings"]
+            .as_array()
+            .is_none_or(|warnings| warnings.is_empty()),
+        "{response}"
+    );
+    assert!(!temp.path().join("fresh.md").exists());
+}
+
+/// Each record is the operation's index, type, path, status and the note's
+/// new hash: never the content it carried.
+#[tokio::test]
+async fn batch_records_are_compact_and_carry_the_new_hash() {
+    let temp = tempfile::TempDir::new().expect("temp vault");
+    std::fs::write(temp.path().join("old.md"), "# Old").expect("old");
+    std::fs::write(temp.path().join("index.md"), "See [[old]].\n").expect("index");
+    let server = make_server();
+    let config = turbovault_core::VaultConfig::builder("test", temp.path())
+        .build()
+        .expect("vault config");
+    server
+        .multi_vault()
+        .add_vault(config)
+        .await
+        .expect("register vault");
+    let body = "x".repeat(4096);
+
+    let result = server
+        .call_tool(
+            "batch_execute",
+            serde_json::json!({
+                "operations": [
+                    {"type": "CreateNote", "path": "big.md", "content": body},
+                    {"type": "MoveNote", "from": "old.md", "to": "archive/new.md"}
+                ]
+            }),
+            &ctx(),
+        )
+        .await
+        .expect("batch runs");
+    let response = result.structured_content.expect("structured content");
+    let data = &response["data"];
+    assert_eq!(data["success"], true, "{data}");
+    assert!(
+        !data.to_string().contains(&body),
+        "the content written is not echoed back"
+    );
+    let records = data["records"].as_array().expect("records");
+    let keys = |record: &serde_json::Value| {
+        let mut keys: Vec<String> = record
+            .as_object()
+            .expect("record object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        keys(&records[0]),
+        ["hash", "index", "path", "status", "type"]
+    );
+    assert_eq!(records[1]["path"], "archive/new.md");
+    assert_eq!(records[1]["links_updated"], serde_json::json!(["index.md"]));
+
+    // The hash is the one read_note gives, so a later write can pass it.
+    let read = server
+        .call_tool(
+            "read_note",
+            serde_json::json!({"path": "archive/new.md"}),
+            &ctx(),
+        )
+        .await
+        .expect("read");
+    let read = read.structured_content.expect("structured content");
+    assert_eq!(records[1]["hash"], read["data"]["hash"]);
 }
 
 #[tokio::test]

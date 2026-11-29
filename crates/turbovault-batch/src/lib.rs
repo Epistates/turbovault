@@ -380,6 +380,37 @@ impl BatchOperation {
         }
     }
 
+    /// The operation's `type`, as a batch names it on the wire.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::CreateNote { .. } => "CreateNote",
+            Self::WriteNote { .. } => "WriteNote",
+            Self::DeleteNote { .. } => "DeleteNote",
+            Self::MoveNote { .. } => "MoveNote",
+            Self::UpdateLinks { .. } => "UpdateLinks",
+            Self::EditNote { .. } => "EditNote",
+            Self::UpdateFrontmatter { .. } => "UpdateFrontmatter",
+            Self::ManageTags { .. } => "ManageTags",
+            Self::CreateFromTemplate { .. } => "CreateFromTemplate",
+        }
+    }
+
+    /// The note the operation is about, as it gives it: for a move, where
+    /// the note goes.
+    pub fn target(&self) -> &str {
+        match self {
+            Self::CreateNote { path, .. }
+            | Self::WriteNote { path, .. }
+            | Self::DeleteNote { path, .. }
+            | Self::EditNote { path, .. }
+            | Self::UpdateFrontmatter { path, .. }
+            | Self::ManageTags { path, .. }
+            | Self::CreateFromTemplate { path, .. } => path,
+            Self::MoveNote { to, .. } => to,
+            Self::UpdateLinks { file, .. } => file,
+        }
+    }
+
     /// Return the path and expected content hash guarded by this operation.
     pub fn precondition(&self) -> Option<(&str, &str)> {
         match self {
@@ -460,6 +491,74 @@ pub struct BatchResult {
     /// Unique transaction ID
     pub transaction_id: String,
     /// Execution duration in milliseconds
+    pub duration_ms: u64,
+}
+
+/// What became of one operation in a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    /// It landed.
+    Applied,
+    /// It is the operation that stopped the batch.
+    Failed,
+    /// It didn't land: the batch stopped before it, or, on a Git-backed
+    /// vault where a batch is all or nothing, another operation failed.
+    NotApplied,
+}
+
+/// One operation of a batch as a [`BatchReport`] tells it: what it was,
+/// which note it was about and what became of it, without the content it
+/// carried.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OperationReport {
+    /// Its index in the batch.
+    pub index: usize,
+    /// Its `type`, such as `WriteNote` or `MoveNote`.
+    #[serde(rename = "type")]
+    pub operation: String,
+    /// The note it was about, vault-relative. For a move, where the note is
+    /// now; for one that didn't land, the path as the operation gave it.
+    pub path: String,
+    /// What became of it.
+    pub status: OperationStatus,
+    /// The note's hash once the batch applied, to pass as `expected_hash` to
+    /// a later write. Absent when the operation didn't land, deleted the
+    /// note, or moved a file that isn't a note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Other notes and canvases the operation rewrote: the ones whose links
+    /// followed a move, or were struck through by a delete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links_updated: Vec<String>,
+    /// Why it failed, naming the path the failure is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What a batch did, one compact [`OperationReport`] per operation.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BatchReport {
+    /// Whether every operation landed.
+    pub success: bool,
+    /// How many operations landed.
+    pub executed: usize,
+    /// How many operations the batch has.
+    pub total: usize,
+    /// Index of the operation that stopped the batch, if one did and it is
+    /// known which.
+    pub failed_at: Option<usize>,
+    /// Whether the batch stopped partway with part of it applied. Only a
+    /// plain-folder vault does that: it applies operations in order and
+    /// rolls nothing back. A Git-backed vault's batch is all or nothing.
+    pub partial: bool,
+    /// What went wrong, each naming the operation and path it is about.
+    pub errors: Vec<String>,
+    /// Every operation, in order.
+    pub records: Vec<OperationReport>,
+    /// Unique transaction ID.
+    pub transaction_id: String,
+    /// Execution duration in milliseconds.
     pub duration_ms: u64,
 }
 

@@ -27,14 +27,14 @@ impl BatchProvider {
 
     /// Execute a validated batch of file operations.
     #[tool(
-        description = "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
+        description = "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
         title = "Batch Execute",
         tags = ["write", "batch"],
         read_only = false,
         destructive = true,
         idempotent = false,
         open_world = false,
-        output_schema = StandardResponse<turbovault_tools::BatchResult>,
+        output_schema = StandardResponse<turbovault_tools::BatchReport>,
     )]
     async fn batch_execute(
         &self,
@@ -69,28 +69,26 @@ impl BatchProvider {
         let message = self
             .resolve_commit_message(commit_message, || derive_batch_message(&operations))
             .await?;
-        // Derive the per-operation change BEFORE the batch consumes the typed
-        // operations. The result's records only carry an operation name and
-        // affected paths, which is not enough to tell a creation from a
-        // deletion.
+        // The change each operation makes, for the change feed: the report
+        // says which landed, not whether a write created a note.
         let planned: Vec<VaultChange> = operations.iter().map(batch_operation_change).collect();
         // The last point a cancellation can stop the batch: past here it
         // applies, all of it on a Git-backed vault.
         stages.next("Applying the operations").await?;
         let result = BatchTools::new(manager)
-            .batch_execute(operations, &message)
+            .batch_execute_report(&operations, &message)
             .await
             .map_err(to_mcp_error)?;
         stages.finish().await;
 
-        // Report only what landed. A git batch is all-or-nothing so every
-        // record succeeds, but a legacy batch stops at the first failure with
-        // earlier operations already applied.
+        // Report only what landed. A git batch is all-or-nothing, but a
+        // plain-folder one stops at the first failure with earlier
+        // operations already applied.
         let applied = result
             .records
             .iter()
-            .filter(|record| record.success)
-            .filter_map(|record| planned.get(record.operation_index).cloned());
+            .filter(|record| record.status == turbovault_tools::OperationStatus::Applied)
+            .filter_map(|record| planned.get(record.index).cloned());
         self.after_write(
             &vault_name,
             applied,
@@ -109,15 +107,18 @@ impl BatchProvider {
             "sequential_direct"
         };
         let success = result.success;
+        let partial = result.partial;
         let mut response = StandardResponse::new(vault_name, "batch_execute", result)
             .with_success(success)
             .with_count(op_count)
             .with_meta("execution_mode", serde_json::json!(execution_mode))
             .with_next_step("vault_health");
 
-        if execution_mode == "sequential_direct" && !success {
+        // Only when something landed: a batch refused before it wrote
+        // anything left the vault as it was.
+        if partial {
             response = response.with_warning(
-                "Direct batch execution is sequential: operations completed before the failure were not rolled back. Configure write_backend=git for all-or-nothing batches.",
+                "The batch stopped partway: the operations marked applied landed and were not rolled back, since a plain-folder vault applies them in order. Configure write_backend=git for all-or-nothing batches.",
             );
         }
 

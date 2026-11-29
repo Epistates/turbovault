@@ -4079,7 +4079,7 @@
       "readOnlyHint": false,
       "title": "Batch Execute"
     },
-    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
+    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
     "inputSchema": {
       "$defs": {
         "BatchOperation": {
@@ -4433,14 +4433,8 @@
     "name": "batch_execute",
     "outputSchema": {
       "$defs": {
-        "BatchResult": {
+        "BatchReport": {
           "properties": {
-            "changes": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
             "duration_ms": {
               "type": "integer"
             },
@@ -4459,9 +4453,12 @@
                 "null"
               ]
             },
+            "partial": {
+              "type": "boolean"
+            },
             "records": {
               "items": {
-                "$ref": "#/$defs/OperationRecord"
+                "$ref": "#/$defs/OperationReport"
               },
               "type": "array"
             },
@@ -4479,7 +4476,7 @@
             "success",
             "executed",
             "total",
-            "changes",
+            "partial",
             "errors",
             "records",
             "transaction_id",
@@ -4487,37 +4484,62 @@
           ],
           "type": "object"
         },
-        "OperationRecord": {
+        "OperationReport": {
           "properties": {
-            "affected_files": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
             "error": {
               "type": [
                 "string",
                 "null"
               ]
             },
-            "operation": {
-              "type": "string"
+            "hash": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "operation_index": {
+            "index": {
               "type": "integer"
             },
-            "success": {
-              "type": "boolean"
+            "links_updated": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "path": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/OperationStatus"
+            },
+            "type": {
+              "type": "string"
             }
           },
           "required": [
-            "operation_index",
-            "operation",
-            "success",
-            "affected_files"
+            "index",
+            "type",
+            "path",
+            "status"
           ],
           "type": "object"
+        },
+        "OperationStatus": {
+          "oneOf": [
+            {
+              "const": "applied",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "type": "string"
+            },
+            {
+              "const": "not_applied",
+              "type": "string"
+            }
+          ]
         }
       },
       "properties": {
@@ -4528,7 +4550,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/BatchResult"
+          "$ref": "#/$defs/BatchReport"
         },
         "meta": {
           "additionalProperties": true,

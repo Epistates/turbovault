@@ -4,7 +4,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use turbovault_batch::{BatchOperation, BatchResult, OperationRecord};
+use turbovault_batch::{
+    BatchOperation, BatchReport, BatchResult, OperationRecord, OperationReport, OperationStatus,
+};
 use turbovault_core::prelude::*;
 use turbovault_core::{Change, ChangePlan, Precondition};
 use turbovault_vault::{EditEngine, VaultManager};
@@ -27,122 +29,170 @@ impl BatchTools {
         self.manager.read_file(&PathBuf::from(path)).await
     }
 
-    /// write-substrate-layering M4d (R3/R4): the manager-routed batch. Folds
-    /// every op into ONE [`ChangePlan`] via [`Self::plan`] (the same
-    /// `translate_op`/`fold_*` helpers, including the formerly git-only
-    /// `EditNote`/`UpdateFrontmatter`/`ManageTags`/`CreateFromTemplate` arms
-    /// and per-op CAS preconditions) and applies it through
-    /// [`VaultManager::apply_changes`] — so the SAME batch surface runs on
-    /// both substrates. `message` becomes the git commit subject (ignored on
-    /// direct).
-    ///
-    /// Reindex is flushed first so any link-aware op (`MoveNote`/`DeleteNote`)
-    /// resolves against a coherent graph. A batch failure (stale precondition,
-    /// intra-batch path collision, unreadable link source) is reported as a
-    /// soft `BatchResult { success: false, errors }` — NOT a hard `Err` — so the
-    /// pre-M4d batch wire shape (R10) holds.
-    ///
-    /// On git `apply_changes` aborts the whole plan atomically (nothing
-    /// written). On direct only the precondition GATE is atomic — the apply
-    /// loop is sequential with no rollback, so a mid-loop failure leaves the
-    /// earlier operations on disk. That partial is REPORTED, not hidden
-    /// (TV-016): `executed`/`changes`/`records` cover the operations that
-    /// landed and `failed_at` names the one that stopped the batch.
+    /// Run a batch and report it as [`BatchResult`]. [`Self::batch_execute_report`]
+    /// runs it; this keeps the older report shape for library callers, with
+    /// each record naming its operation in a line, such as
+    /// `moved a.md -> b.md`, rather than with the content it carried.
     pub async fn batch_execute(
         &self,
         operations: Vec<BatchOperation>,
         message: &str,
     ) -> Result<BatchResult> {
-        let started = Instant::now();
-        let transaction_id = uuid::Uuid::new_v4().to_string();
-        let total = operations.len();
+        let ran = self.run_batch(&operations, message).await?;
+        let report = &ran.report;
+        let records = report
+            .records
+            .iter()
+            .zip(&ran.affected)
+            .filter(|(record, _)| record.status != OperationStatus::NotApplied)
+            .map(|(record, affected)| OperationRecord {
+                operation_index: record.index,
+                operation: describe_op(&operations[record.index]),
+                success: record.status == OperationStatus::Applied,
+                error: record.error.clone(),
+                affected_files: affected.clone(),
+            })
+            .collect();
+        Ok(BatchResult {
+            success: report.success,
+            executed: report.executed,
+            total: report.total,
+            failed_at: report.failed_at,
+            changes: report
+                .records
+                .iter()
+                .filter(|record| record.status == OperationStatus::Applied)
+                .map(|record| describe_op(&operations[record.index]))
+                .collect(),
+            errors: report.errors.clone(),
+            records,
+            transaction_id: report.transaction_id.clone(),
+            duration_ms: report.duration_ms,
+        })
+    }
 
+    /// Run a batch: fold every operation into one [`ChangePlan`] with
+    /// [`Self::plan`] and apply it through [`VaultManager::apply_changes`],
+    /// so the same batch runs on both substrates. `message` becomes the Git
+    /// commit subject (ignored on direct).
+    ///
+    /// The freshness gate is passed first, so a move or a delete finds the
+    /// links to its note as they are now. A batch that fails (a stale
+    /// precondition, two operations on one path, an unreadable link source)
+    /// is reported with `success: false`, not as an `Err`, and the report
+    /// says which operation stopped it and why, naming the path.
+    ///
+    /// On Git the plan lands as one commit or not at all. On direct only
+    /// the precondition gate is all or nothing: the changes then apply in
+    /// order with no rollback, so a failure partway leaves the earlier
+    /// operations on disk. That is reported as such (`partial`), with each
+    /// operation that landed marked applied.
+    pub async fn batch_execute_report(
+        &self,
+        operations: &[BatchOperation],
+        message: &str,
+    ) -> Result<BatchReport> {
+        Ok(self.run_batch(operations, message).await?.report)
+    }
+
+    /// The batch behind both reports: see [`Self::batch_execute_report`].
+    async fn run_batch(&self, operations: &[BatchOperation], message: &str) -> Result<RanBatch> {
+        let started = Instant::now();
+        let mut ran = RanBatch::new(operations);
         if operations.is_empty() {
-            return Ok(BatchResult {
-                success: false,
-                executed: 0,
-                total: 0,
-                failed_at: None,
-                changes: vec![],
-                errors: vec!["Batch cannot be empty".to_string()],
-                records: vec![],
-                transaction_id,
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
+            ran.report.errors.push("Batch cannot be empty".to_string());
+            return Ok(ran.finished(started));
         }
 
         self.manager.ensure_fresh_now().await;
-        // A batch failure that wrote NOTHING (intra-batch collision, a
-        // stale/absent precondition, an unreadable link source, any git
-        // failure) is reported as `success: false` in the BatchResult
-        // envelope — NOT propagated as a hard error — preserving the pre-M4d
-        // wire shape (R10): the batch tool call itself succeeds and the caller
-        // inspects `success`/`errors`.
         let Planned {
             mut plan,
-            spans: op_spans,
+            spans,
             moves,
-        } = match self.plan_with_op_spans(&operations).await {
+        } = match self.plan_with_op_spans(operations).await {
             Ok(planned) => planned,
-            Err(e) => return Ok(failed_batch(total, e, transaction_id, started)),
+            Err(failed) => {
+                ran.fail(operations, Some(failed.index), &failed.error);
+                return Ok(ran.finished(started));
+            }
         };
         plan.message = message.to_string();
         let outcome = match self.manager.apply_changes_with_moves(&plan, &moves).await {
             Ok(outcome) => outcome,
-            Err(e) => return Ok(failed_batch(total, e, transaction_id, started)),
+            Err(error) => {
+                // Nothing landed. The operation the failure is about is the
+                // one whose path it names.
+                let index = operation_named_in(&error, &plan, &spans);
+                ran.fail(operations, index, &error);
+                return Ok(ran.finished(started));
+            }
         };
 
-        // A best-effort direct apply that stopped mid-plan comes back as `Ok`
-        // carrying its error and the CHANGE index that stopped it. Translate
-        // that into the operation-level report the wire speaks (TV-016): the
-        // operations before the failing one genuinely landed and must be
-        // counted, listed and recorded as successes.
+        // A direct apply that stopped partway comes back as `Ok` carrying
+        // its error and the change that stopped it. The operations before
+        // that one landed; the change index is turned into an operation one
+        // (`>`, not `contains`, so an operation of no changes can't claim it).
+        let landed = match &outcome.error {
+            Some(_) => {
+                let stopped_at = outcome.failed_at.unwrap_or(plan.changes.len());
+                spans
+                    .iter()
+                    .position(|span| span.end > stopped_at)
+                    .unwrap_or(operations.len() - 1)
+            }
+            None => operations.len(),
+        };
+        for index in 0..landed {
+            let span = &plan.changes[spans[index].clone()];
+            let record = &mut ran.report.records[index];
+            record.status = OperationStatus::Applied;
+            let primary = primary_path(&operations[index], span);
+            if let Some(path) = &primary {
+                record.path = path.clone();
+                record.hash = self.hash_after(span, path).await;
+            }
+            record.links_updated = changed_paths(span)
+                .into_iter()
+                .filter(|path| {
+                    Some(path) != primary.as_ref()
+                        && !removed_by_move(&operations[index], span, path)
+                })
+                .collect();
+            ran.affected[index] = changed_paths(span);
+        }
+        ran.report.executed = landed;
         if let Some(error) = outcome.error {
             let stopped_at = outcome.failed_at.unwrap_or(plan.changes.len());
-            // The failing operation is the first whose span extends past the
-            // change that stopped the loop (`> `, not `contains`, so an
-            // operation contributing zero changes can't swallow the index).
-            let failed_op = op_spans
-                .iter()
-                .position(|span| span.end > stopped_at)
-                .unwrap_or(total.saturating_sub(1));
-
-            let mut records = op_records(&operations[..failed_op], &plan, &op_spans);
-            records.push(OperationRecord {
-                operation_index: failed_op,
-                operation: format!("{:?}", operations[failed_op]),
-                success: false,
-                error: Some(error.to_string()),
-                // Only the changes this operation applied BEFORE the failure
-                // — usually none, but a multi-change operation (a move plus
-                // its backlink rewrites) can stop partway through its own span.
-                affected_files: changed_paths(&plan.changes[op_spans[failed_op].start..stopped_at]),
-            });
-
-            return Ok(BatchResult {
-                success: false,
-                executed: failed_op,
-                total,
-                failed_at: Some(failed_op),
-                changes: operations[..failed_op].iter().map(describe_op).collect(),
-                errors: vec![error.to_string()],
-                records,
-                transaction_id,
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
+            ran.fail(operations, Some(landed), &error);
+            // A multi-change operation (a move and its link rewrites) can
+            // stop partway through its own changes.
+            ran.affected[landed] = changed_paths(&plan.changes[spans[landed].start..stopped_at]);
+            ran.report.partial = !outcome.changed.is_empty();
+        } else {
+            ran.report.success = true;
         }
+        Ok(ran.finished(started))
+    }
 
-        Ok(BatchResult {
-            success: true,
-            executed: total,
-            total,
-            failed_at: None,
-            changes: operations.iter().map(describe_op).collect(),
-            errors: vec![],
-            records: op_records(&operations, &plan, &op_spans),
-            transaction_id,
-            duration_ms: started.elapsed().as_millis() as u64,
-        })
+    /// The hash of the note at `path` once `span`, an operation's changes,
+    /// has applied: of the content it wrote there, or for a note it renamed
+    /// there, of the note as it now is. `None` for a file that isn't a note.
+    async fn hash_after(&self, span: &[Change], path: &str) -> Option<String> {
+        let written = span.iter().find_map(|change| match change {
+            Change::Upsert {
+                path: written,
+                content,
+            } if written == path => Some(content),
+            _ => None,
+        });
+        match written {
+            Some(content) => self.manager.hash_bytes(content).ok(),
+            None if turbovault_core::is_note(Path::new(path)) => {
+                let content = self.read_file(path).await.ok()?;
+                self.manager.hash_bytes(content.as_bytes()).ok()
+            }
+            None => None,
+        }
     }
 
     // -------- write-substrate-layering M4a: the ChangePlan translation --------
@@ -163,7 +213,10 @@ impl BatchTools {
     /// (turbovault-0g4.5): a path may be mutated by at most one operation
     /// per batch.
     pub async fn plan(&self, operations: &[BatchOperation]) -> Result<ChangePlan> {
-        Ok(self.plan_with_op_spans(operations).await?.plan)
+        self.plan_with_op_spans(operations)
+            .await
+            .map(|planned| planned.plan)
+            .map_err(|failed| failed.error)
     }
 
     /// [`Self::plan`] plus, per operation, the half-open range of
@@ -174,7 +227,10 @@ impl BatchTools {
     /// the plan actually touches, including the link-rewrite upserts a
     /// `MoveNote`/`DeleteNote` discovers from the link graph and never
     /// declares itself — TV-016).
-    async fn plan_with_op_spans(&self, operations: &[BatchOperation]) -> Result<Planned> {
+    async fn plan_with_op_spans(
+        &self,
+        operations: &[BatchOperation],
+    ) -> std::result::Result<Planned, PlanFailure> {
         let mut plan = ChangePlan::new(format!("batch_execute ({} ops)", operations.len()));
         let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut op_spans = Vec::with_capacity(operations.len());
@@ -182,7 +238,11 @@ impl BatchTools {
 
         for (idx, op) in operations.iter().enumerate() {
             let before_changes = plan.changes.len();
-            plan = self.translate_op(plan, op, &mut moves).await?;
+            let failed = |error| PlanFailure { index: idx, error };
+            plan = self
+                .translate_op(plan, op, &mut moves)
+                .await
+                .map_err(failed)?;
             op_spans.push(before_changes..plan.changes.len());
             // Every operation is planned from the notes as they are before
             // the batch, so two that change one file would each overwrite
@@ -198,9 +258,9 @@ impl BatchTools {
             {
                 let key = self.manager.file_key(path);
                 if seen_paths.contains(&key) {
-                    return Err(Error::validation_error(format!(
+                    return Err(failed(Error::validation_error(format!(
                         "intra-batch path collision (turbovault-0g4.5): operation {idx} writes '{path}', which an earlier operation in this batch already writes. A path may be mutated by at most one operation per batch, so split the conflicting writes across separate batches."
-                    )));
+                    ))));
                 }
                 own.push(key);
             }
@@ -1427,31 +1487,6 @@ fn apply_dest_precondition(
     }
 }
 
-/// A `success: true` [`OperationRecord`] per operation, with `affected_files`
-/// read off the operation's span of the applied [`ChangePlan`].
-///
-/// The paths come from the PLAN, not from `BatchOperation::affected_files`
-/// (the operation's DECLARED paths): a `MoveNote`/`DeleteNote` folds an
-/// inbound-backlink rewrite for every linker it finds in the link graph, and
-/// the operation itself cannot name those files (TV-016 manifestation B).
-fn op_records(
-    operations: &[BatchOperation],
-    plan: &ChangePlan,
-    op_spans: &[Range<usize>],
-) -> Vec<OperationRecord> {
-    operations
-        .iter()
-        .enumerate()
-        .map(|(idx, op)| OperationRecord {
-            operation_index: idx,
-            operation: format!("{:?}", op),
-            success: true,
-            error: None,
-            affected_files: changed_paths(&plan.changes[op_spans[idx].clone()]),
-        })
-        .collect()
-}
-
 /// The paths a run of plan changes mutates — the span-scoped counterpart of
 /// [`ChangePlan::touched_paths`].
 /// Re-raise the error of a best-effort direct apply that stopped partway,
@@ -1489,30 +1524,129 @@ fn changed_paths(changes: &[Change]) -> Vec<String> {
         .collect()
 }
 
-/// The soft `success: false` [`BatchResult`] a manager-routed batch returns
-/// when the plan cannot be built or applied and NOTHING was written — the
-/// plan aborted at the precondition gate, or on git, where every apply is
-/// all-or-nothing. Mirrors the pre-M4d executor's failure envelope so the
-/// batch tool's wire shape is unchanged (R10). A direct apply that stopped
-/// mid-plan does NOT come here: it left state behind, so `batch_execute`
-/// reports it per-operation instead.
-fn failed_batch(
-    total: usize,
+/// Why a batch couldn't be planned, and which operation it is about.
+struct PlanFailure {
+    index: usize,
     error: Error,
-    transaction_id: String,
-    started: Instant,
-) -> BatchResult {
-    BatchResult {
-        success: false,
-        executed: 0,
-        total,
-        failed_at: None,
-        changes: vec![],
-        errors: vec![error.to_string()],
-        records: vec![],
-        transaction_id,
-        duration_ms: started.elapsed().as_millis() as u64,
+}
+
+/// A batch as it ran: the report, and per operation every path its changes
+/// touched (what [`BatchResult`]'s records list).
+struct RanBatch {
+    report: BatchReport,
+    affected: Vec<Vec<String>>,
+}
+
+impl RanBatch {
+    /// A batch of `operations` before any of them has run.
+    fn new(operations: &[BatchOperation]) -> Self {
+        Self {
+            report: BatchReport {
+                success: false,
+                executed: 0,
+                total: operations.len(),
+                failed_at: None,
+                partial: false,
+                errors: Vec::new(),
+                records: operations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, operation)| OperationReport {
+                        index,
+                        operation: operation.kind().to_string(),
+                        path: operation.target().to_string(),
+                        status: OperationStatus::NotApplied,
+                        hash: None,
+                        links_updated: Vec::new(),
+                        error: None,
+                    })
+                    .collect(),
+                transaction_id: uuid::Uuid::new_v4().to_string(),
+                duration_ms: 0,
+            },
+            affected: vec![Vec::new(); operations.len()],
+        }
     }
+
+    /// Record that the batch stopped on `error`, at operation `index` when
+    /// it is known which. The error names the operation and its path, as
+    /// well as whatever path the error itself names.
+    fn fail(&mut self, operations: &[BatchOperation], index: Option<usize>, error: &Error) {
+        let Some(index) = index else {
+            self.report.errors.push(error.to_string());
+            return;
+        };
+        let operation = &operations[index];
+        let message = format!(
+            "operation {index} ({} {}): {error}",
+            operation.kind(),
+            operation.target()
+        );
+        self.report.failed_at = Some(index);
+        self.report.errors.push(message.clone());
+        let record = &mut self.report.records[index];
+        record.status = OperationStatus::Failed;
+        record.error = Some(message);
+    }
+
+    fn finished(mut self, started: Instant) -> Self {
+        self.report.duration_ms = started.elapsed().as_millis() as u64;
+        self
+    }
+}
+
+/// The note an operation's changes, `span`, leave it about, as the vault
+/// stores it: where a move put it, the note a delete removed, the note any
+/// other operation wrote. `None` when the operation changed nothing.
+fn primary_path(operation: &BatchOperation, span: &[Change]) -> Option<String> {
+    let path = match operation {
+        // A delete removes its note last, after any link rewrites.
+        BatchOperation::DeleteNote { .. } => span.iter().rev().find_map(|change| match change {
+            Change::Remove { path } => Some(path),
+            _ => None,
+        }),
+        // A move starts with the note at its new path: a rename, or a copy.
+        BatchOperation::MoveNote { .. } => span.first().map(|change| match change {
+            Change::Rename { to, .. } => to,
+            Change::Upsert { path, .. } | Change::Remove { path } => path,
+        }),
+        _ => span.first().and_then(|change| match change {
+            Change::Upsert { path, .. } | Change::Remove { path } => Some(path),
+            Change::Rename { .. } => None,
+        }),
+    };
+    path.cloned()
+}
+
+/// Whether `path` is the old path of the note a move, `operation` with the
+/// changes `span`, copied to its new one and then removed.
+fn removed_by_move(operation: &BatchOperation, span: &[Change], path: &str) -> bool {
+    matches!(operation, BatchOperation::MoveNote { .. })
+        && span
+            .iter()
+            .any(|change| matches!(change, Change::Remove { path: removed } if removed == path))
+}
+
+/// The operation a failure that landed nothing is about: the one whose
+/// changes touch the path the error names. Where several paths fit, the
+/// longest wins, so `notes/a.md` isn't taken for `a.md`. `None` when the
+/// error names none of them.
+fn operation_named_in(error: &Error, plan: &ChangePlan, spans: &[Range<usize>]) -> Option<usize> {
+    let named = error.path().map(turbovault_core::path_to_slash);
+    let text = error.to_string();
+    let mut best: Option<(usize, usize)> = None;
+    for (index, span) in spans.iter().enumerate() {
+        for path in plan.changes[span.clone()]
+            .iter()
+            .flat_map(Change::touched_paths)
+        {
+            let hit = named.as_deref() == Some(path) || text.contains(path);
+            if hit && best.is_none_or(|(length, _)| path.len() > length) {
+                best = Some((path.len(), index));
+            }
+        }
+    }
+    best.map(|(_, index)| index)
 }
 
 /// Human-readable one-line summary of a batch op, for `BatchResult::changes`

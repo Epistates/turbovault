@@ -746,8 +746,9 @@ async fn test_batch_partial_failure_reports_the_op_that_landed() {
         .error
         .as_deref()
         .expect("the failing op carries its error");
+    // The error names the operation and its path, then says what failed.
     assert!(
-        failure.starts_with("I/O error:"),
+        failure.starts_with("operation 1 (WriteNote blocker.md/child.md): I/O error:"),
         "the apply loop must have stopped on a filesystem failure — a \
          precondition rejection would have aborted at the gate with nothing \
          written, and this test would be pinning nothing. Got: {failure}"
@@ -1629,4 +1630,92 @@ cp Plan.md backup/
         std::fs::read_to_string(temp_dir.path().join("n.md")).unwrap(),
         expected
     );
+}
+
+/// A vault holding `files` on the Git backend, with one commit of them.
+async fn setup_git_vault_with_files(files: &[(&str, &str)]) -> (TempDir, Arc<VaultManager>) {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = temp_dir.path();
+    for (path, content) in files {
+        std::fs::write(root.join(path), content).unwrap();
+    }
+    let mut options = git2::RepositoryInitOptions::new();
+    options.initial_head("main");
+    let repo = git2::Repository::init_opts(root, &options).unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let author = git2::Signature::now("Test", "test@example.com").unwrap();
+    repo.commit(Some("HEAD"), &author, &author, "seed", &tree, &[])
+        .unwrap();
+
+    let mut config = ConfigProfile::Development.create_config();
+    config.vaults.push(
+        VaultConfig::builder("test", root)
+            .write_backend(turbovault_core::config::WriteBackend::Git)
+            .build()
+            .unwrap(),
+    );
+    let manager = VaultManager::new(config).unwrap();
+    manager.initialize().await.unwrap();
+    (temp_dir, Arc::new(manager))
+}
+
+/// A batch whose plan is refused when it applies, with nothing written,
+/// says which operation stopped it and names the path. It used to report
+/// `failed_at: None` and an error with no path in it.
+#[tokio::test]
+async fn test_a_batch_refused_at_apply_names_the_operation_and_path() {
+    for git in [false, true] {
+        let files = [("keep.md", "# Keep\n")];
+        let (temp_dir, manager) = if git {
+            setup_git_vault_with_files(&files).await
+        } else {
+            setup_vault_with_files(&files).await
+        };
+        // A well-formed hash of other content: the delete's guard fails when
+        // the plan applies, not while it is built.
+        let stale = if git { "0".repeat(40) } else { "0".repeat(64) };
+        let report = BatchTools::new(manager)
+            .batch_execute_report(
+                &[
+                    BatchOperation::CreateNote {
+                        path: "new.md".into(),
+                        content: "# New\n".into(),
+                        force: None,
+                    },
+                    BatchOperation::DeleteNote {
+                        path: "keep.md".into(),
+                        expected_hash: Some(stale),
+                        on_backlinks: Some("force".into()),
+                    },
+                ],
+                "batch",
+            )
+            .await
+            .unwrap();
+
+        assert!(!report.success, "git={git}");
+        assert_eq!(report.executed, 0, "git={git}");
+        assert_eq!(report.failed_at, Some(1), "git={git}: {:?}", report.errors);
+        assert!(!report.partial, "git={git}");
+        assert!(
+            report.errors[0].contains("keep.md"),
+            "git={git}: {:?}",
+            report.errors
+        );
+        assert_eq!(
+            report.records[0].status,
+            turbovault_tools::OperationStatus::NotApplied
+        );
+        assert_eq!(
+            report.records[1].status,
+            turbovault_tools::OperationStatus::Failed
+        );
+        assert!(!temp_dir.path().join("new.md").exists(), "git={git}");
+        assert!(temp_dir.path().join("keep.md").exists(), "git={git}");
+    }
 }

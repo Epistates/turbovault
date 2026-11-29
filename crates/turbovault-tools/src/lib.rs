@@ -219,7 +219,9 @@ pub use search_engine::{SearchEngine, SearchQuery, SearchResultInfo};
 pub use search_tools::SearchTools;
 pub use similarity_engine::{SimilarityEngine, SimilarityResult};
 pub use templates::{TemplateDefinition, TemplateEngine, TemplateField, TemplateFieldType};
-pub use turbovault_batch::{BatchOperation, BatchResult};
+pub use turbovault_batch::{
+    BatchOperation, BatchReport, BatchResult, OperationReport, OperationStatus,
+};
 pub use turbovault_core::VaultRootPolicy;
 pub use turbovault_git::{
     CommitLocks, FanoutInfo, MergeStrategy as GitMergeStrategy, Oid, OrphanFanout, VaultRepo,
