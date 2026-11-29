@@ -86,6 +86,7 @@ pub mod multi_vault;
 pub mod okf;
 pub mod precondition;
 pub mod profiles;
+pub mod safe_fs;
 pub mod task_parser;
 pub mod utils;
 pub mod validation;

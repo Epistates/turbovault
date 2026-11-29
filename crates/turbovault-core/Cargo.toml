@@ -29,6 +29,9 @@ soft-canonicalize = { workspace = true }
 winnow = { workspace = true }
 schemars = { workspace = true, optional = true, features = ["chrono04", "uuid1"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [features]
 default = []
 # JSON Schemas for the types the server returns, so its tools can advertise

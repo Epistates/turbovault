@@ -4,12 +4,14 @@
 //! If two operations produce the same content, only one copy is stored on disk.
 
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use turbovault_core::bytes_to_lower_hex;
 use turbovault_core::error::Error;
+use turbovault_core::safe_fs::{self, no_follow, require_real_dir};
 use turbovault_core::{Result, SnapshotRetention};
 
 /// How many new snapshots a store writes between retention passes.
@@ -66,18 +68,39 @@ impl SnapshotStore {
     /// is trusted, and written again if it doesn't match.
     pub async fn store_bytes(&self, content: &[u8]) -> Result<String> {
         let id = content_address(content);
-        let path = self.snapshot_dir.join(&id);
+        let dir = self.snapshot_dir.clone();
         let bytes = content.to_vec();
         let expected = id.clone();
         let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
-            if std::fs::read(&path).is_ok_and(|held| content_address(&held) == expected) {
-                // Mark it used now, so retention keeps it as long as it keeps
-                // being recorded.
-                if let Ok(file) = std::fs::File::options().write(true).open(&path) {
-                    let _ = file.set_modified(SystemTime::now());
+            // Neither the folder nor a snapshot in it is followed if it is a
+            // symlink, so a store planted with links writes nowhere but the
+            // vault.
+            require_real_dir(&dir)?;
+            let path = dir.join(&expected);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    if read_regular(&path).is_ok_and(|held| content_address(&held) == expected) {
+                        // Mark it used now, so retention keeps it as long as
+                        // it keeps being recorded.
+                        if let Ok(file) =
+                            no_follow(std::fs::OpenOptions::new().write(true)).open(&path)
+                        {
+                            let _ = file.set_modified(SystemTime::now());
+                        }
+                        return Ok(false);
+                    }
                 }
-                return Ok(false);
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("snapshot {expected} is not a regular file"),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
+            // A temporary file renamed into place replaces what is at the
+            // path, a symlink included, rather than writing through it.
             turbovault_core::write_atomic(&path, &bytes)?;
             Ok(true)
         })
@@ -167,12 +190,27 @@ impl SnapshotStore {
     /// The bytes of snapshot `id`, checked against the id: a snapshot whose
     /// bytes don't hash to it (cut short by a crash, or changed on disk) is
     /// refused rather than handed to a rollback as the note's content.
+    ///
+    /// `id` must be a snapshot id as [`Self::store`] returns it, 64 lowercase
+    /// hex digits; anything else is refused before the store is touched. Only
+    /// a regular file in the snapshot folder is read, never one a symlink
+    /// points to.
     pub async fn retrieve_bytes(&self, id: &str) -> Result<Vec<u8>> {
-        let path = self.snapshot_dir.join(id);
-        if !path.exists() {
-            return Err(Error::not_found(format!("Snapshot not found: {}", id)));
-        }
-        let bytes = tokio::fs::read(&path).await.map_err(Error::io)?;
+        let path = self.snapshot_path(id)?;
+        let dir = self.snapshot_dir.clone();
+        let read = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+            require_real_dir(&dir)?;
+            read_regular(&path)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("snapshot read task failed: {e}")))?;
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::not_found(format!("Snapshot not found: {id}")));
+            }
+            Err(error) => return Err(Error::io(error)),
+        };
         if content_address(&bytes) != id {
             return Err(Error::Other(format!(
                 "Snapshot {id} doesn't hold the content its id names (it was cut short or \
@@ -183,8 +221,25 @@ impl SnapshotStore {
     }
 
     /// Check if a snapshot exists
+    ///
+    /// `id` has to be a snapshot id and a regular file of that name in the
+    /// snapshot folder.
     pub fn exists(&self, id: &str) -> bool {
-        self.snapshot_dir.join(id).exists()
+        self.snapshot_path(id).is_ok_and(|path| {
+            require_real_dir(&self.snapshot_dir).is_ok()
+                && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        })
+    }
+
+    /// Where the snapshot `id` is kept, once `id` is known to be one.
+    fn snapshot_path(&self, id: &str) -> Result<PathBuf> {
+        if is_snapshot_id(id) {
+            Ok(self.snapshot_dir.join(id))
+        } else {
+            Err(Error::validation_error(
+                "Not a snapshot id: a snapshot id is 64 lowercase hex digits",
+            ))
+        }
     }
 
     /// The content hash recorded on audit entries and compared by rollback:
@@ -202,6 +257,20 @@ impl SnapshotStore {
 /// that were there.
 fn content_address(content: &[u8]) -> String {
     bytes_to_lower_hex(Sha256::digest(content))
+}
+
+/// Whether `id` has the form of a [`content_address`]. An id comes from the
+/// audit log, which arrives with the vault and may have been written by
+/// anyone, so it is a file name only once it can't be a path.
+fn is_snapshot_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The bytes of the regular file at `path`, never one a symlink points to.
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    safe_fs::open_regular_file(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

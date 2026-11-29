@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use turbovault_core::Result;
 use turbovault_core::error::Error;
+use turbovault_core::safe_fs::{no_follow, require_real_dir};
 use uuid::Uuid;
 
 /// Type of operation tracked in the audit log:
@@ -307,12 +308,19 @@ fn line_hash(line: &[u8]) -> String {
 fn append_chained(path: &Path, mut entry: AuditEntry) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-        .map_err(Error::io)?;
+    let mut file = no_follow(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true),
+    )
+    .open(path)
+    .map_err(Error::io)?;
+    if !file.metadata().map_err(Error::io)?.is_file() {
+        return Err(Error::Other(
+            "The audit log is not a regular file".to_string(),
+        ));
+    }
     file.lock().map_err(Error::io)?;
 
     // The last line: read back from the end until the newline before it.
@@ -354,9 +362,18 @@ fn append_chained(path: &Path, mut entry: AuditEntry) -> Result<()> {
     file.sync_data().map_err(Error::io)
 }
 
+/// Create `dir` if it is missing, and check it is a folder rather than a
+/// symlink to one.
+fn real_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::DirBuilder::new().create(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => require_real_dir(dir),
+        Err(error) => Err(error),
+    }
+}
+
 /// Audit log manager — append-only JSONL storage
 pub struct AuditLog {
-    #[allow(dead_code)]
     audit_dir: PathBuf,
     log_file: PathBuf,
     snapshot_dir: PathBuf,
@@ -364,19 +381,31 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
-    /// Create a new audit log for a vault
+    /// Create a new audit log for a vault, in `.turbovault/audit` under its
+    /// folder.
+    ///
+    /// The log's folders are created as needed, and refused if any of them
+    /// (`.turbovault`, `audit`, `snapshots`) is a symlink: a vault that
+    /// arrived with one would otherwise have its snapshots written, and read
+    /// back into notes, wherever the link points.
     pub async fn new(vault_path: &Path) -> Result<Self> {
         let audit_dir = vault_path.join(".turbovault").join("audit");
         let log_file = audit_dir.join("operations.jsonl");
         let snapshot_dir = audit_dir.join("snapshots");
 
-        // Create directories
-        tokio::fs::create_dir_all(&audit_dir)
+        let dirs = [
+            vault_path.join(".turbovault"),
+            audit_dir.clone(),
+            snapshot_dir.clone(),
+        ];
+        tokio::task::spawn_blocking(move || dirs.iter().try_for_each(|dir| real_dir(dir)))
             .await
-            .map_err(Error::io)?;
-        tokio::fs::create_dir_all(&snapshot_dir)
-            .await
-            .map_err(Error::io)?;
+            .map_err(|e| Error::Other(format!("audit setup task failed: {e}")))?
+            .map_err(|error| {
+                Error::Other(format!(
+                    "Can't use the vault's .turbovault/audit folder: {error}"
+                ))
+            })?;
 
         Ok(Self {
             audit_dir,
@@ -401,19 +430,50 @@ impl AuditLog {
             entry.context = AuditContext::current();
         }
         let log_file = self.log_file.clone();
-        tokio::task::spawn_blocking(move || append_chained(&log_file, entry))
-            .await
-            .map_err(|e| Error::Other(format!("audit write task failed: {e}")))?
+        let audit_dir = self.audit_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            // Checked again for a folder swapped for a symlink since `new`.
+            audit_dir
+                .parent()
+                .into_iter()
+                .chain([audit_dir.as_path()])
+                .try_for_each(require_real_dir)
+                .map_err(|error| {
+                    Error::Other(format!(
+                        "Can't use the vault's .turbovault/audit folder: {error}"
+                    ))
+                })?;
+            append_chained(&log_file, entry)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("audit write task failed: {e}")))?
     }
 
     /// Check the log's hash chain: whether any entry but the last was edited
     /// or removed since it was recorded.
     pub async fn verify(&self) -> Result<ChainVerification> {
-        match tokio::fs::read_to_string(&self.log_file).await {
-            Ok(content) => Ok(ChainVerification::of(&content)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(ChainVerification::default())
-            }
+        Ok(self
+            .read_log()
+            .await?
+            .map(|content| ChainVerification::of(&content))
+            .unwrap_or_default())
+    }
+
+    /// The log's contents, or `None` if nothing has been recorded. Only a
+    /// regular file is read, never one a symlink at the log's path points to.
+    async fn read_log(&self) -> Result<Option<String>> {
+        let log_file = self.log_file.clone();
+        let read = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+            use std::io::Read;
+            let mut content = String::new();
+            turbovault_core::safe_fs::open_regular_file(&log_file)?.read_to_string(&mut content)?;
+            Ok(content)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("audit read task failed: {e}")))?;
+        match read {
+            Ok(content) => Ok(Some(content)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Error::io(error)),
         }
     }
@@ -423,13 +483,9 @@ impl AuditLog {
         if filter.limit == 0 {
             return Ok(vec![]);
         }
-        if !self.log_file.exists() {
+        let Some(content) = self.read_log().await? else {
             return Ok(vec![]);
-        }
-
-        let content = tokio::fs::read_to_string(&self.log_file)
-            .await
-            .map_err(Error::io)?;
+        };
 
         let mut entries: Vec<AuditEntry> = Vec::new();
 
@@ -499,13 +555,9 @@ impl AuditLog {
 
     /// Get a specific entry by ID
     pub async fn get_entry(&self, id: &str) -> Result<Option<AuditEntry>> {
-        if !self.log_file.exists() {
+        let Some(content) = self.read_log().await? else {
             return Ok(None);
-        }
-
-        let content = tokio::fs::read_to_string(&self.log_file)
-            .await
-            .map_err(Error::io)?;
+        };
 
         for line in content.lines() {
             if line.trim().is_empty() {
@@ -529,10 +581,7 @@ impl AuditLog {
         let mut newest_entry: Option<String> = None;
         let mut chain = ChainVerification::default();
 
-        if self.log_file.exists() {
-            let content = tokio::fs::read_to_string(&self.log_file)
-                .await
-                .map_err(Error::io)?;
+        if let Some(content) = self.read_log().await? {
             chain = ChainVerification::of(&content);
 
             for line in content.lines() {

@@ -5746,6 +5746,7 @@ name = "turbovault-core"
 version = "4.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "schemars 1.2.3",
  "serde",
  "serde_json",
