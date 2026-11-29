@@ -1346,8 +1346,14 @@ impl Default for CoreToolHandler {
 }
 
 impl CoreToolHandler {
-    /// Attach and cache audit state for a newly constructed vault manager.
-    async fn initialize_audit_for_manager(&self, vault_name: &str, manager: &mut VaultManager) {
+    /// Attach audit state to a newly constructed vault manager, and return it
+    /// for the vault's runtime. It is recorded there only when the manager
+    /// is published, so a manager that never is leaves nothing behind.
+    async fn initialize_audit_for_manager(
+        &self,
+        vault_name: &str,
+        manager: &mut VaultManager,
+    ) -> Option<(Arc<AuditLog>, Arc<SnapshotStore>)> {
         let vault_path = manager.vault_path().clone();
         match AuditLog::new(&vault_path).await {
             Ok(audit_log) => {
@@ -1362,11 +1368,7 @@ impl CoreToolHandler {
                         .with_retention(retention),
                 );
                 manager.set_audit_log(audit_log.clone(), snapshot_store.clone());
-
-                let mut runtimes = self.runtimes.write().await;
-                let runtime = runtimes.entry(vault_name.to_string()).or_default();
-                runtime.audit_log = Some(audit_log);
-                runtime.snapshot_store = Some(snapshot_store);
+                Some((audit_log, snapshot_store))
             }
             Err(error) => {
                 tracing::warn!(
@@ -1374,6 +1376,7 @@ impl CoreToolHandler {
                     vault_name,
                     error
                 );
+                None
             }
         }
     }
@@ -1515,14 +1518,14 @@ impl CoreToolHandler {
     /// search staleness never closes. Every new call site gets the wiring for
     /// free; there is no site left that could forget it.
     async fn activate_vault_manager(&self, vault_name: &str) -> McpResult<Arc<VaultManager>> {
-        let vault_config = self
+        let registered = self
             .multi_vault_mgr
             .get_vault_config(vault_name)
             .await
-            .map_err(|e| McpError::internal(format!("No config for vault '{vault_name}': {e}")))?;
+            .map_err(to_mcp_error)?;
 
         let mut server_config = self.multi_vault_mgr.server_config().clone();
-        let mut vault_config = vault_config;
+        let mut vault_config = registered.clone();
         vault_config.is_default = true; // Mark as default so VaultManager::new() can find it
         server_config.vaults = vec![vault_config];
 
@@ -1536,7 +1539,8 @@ impl CoreToolHandler {
         // and the `Arc`, which is exactly what used to force each call site
         // into its own multi-step publish. Owning the whole sequence here is
         // what resolves it.
-        self.initialize_audit_for_manager(vault_name, &mut manager)
+        let audit = self
+            .initialize_audit_for_manager(vault_name, &mut manager)
             .await;
 
         // Initialize vault (scan files and build link graph) on first access
@@ -1559,12 +1563,41 @@ impl CoreToolHandler {
 
         // Publish — double-check to handle concurrent initialization races
         let mut runtimes = self.runtimes.write().await;
+        // The vault may have been removed while it was being opened, and
+        // perhaps registered again at another folder. A manager published for
+        // the registration that's gone would serve the old folder under the
+        // name for as long as the server runs. `remove_vault` unregisters
+        // before it evicts, so checking under the runtimes lock is enough: a
+        // removal either shows here or evicts what is published.
+        if self
+            .multi_vault_mgr
+            .get_vault_config(vault_name)
+            .await
+            .ok()
+            .as_ref()
+            != Some(&registered)
+        {
+            if runtimes
+                .get(vault_name)
+                .is_none_or(|runtime| runtime.manager.is_none())
+            {
+                self.resource_hub.forget(vault_name);
+            }
+            return Err(McpError::unavailable(format!(
+                "The vault '{vault_name}' was removed or registered again while it was being \
+                 opened. Call list_vaults to see the vaults there are now"
+            )));
+        }
         let runtime = runtimes.entry(vault_name.to_string()).or_default();
         // Another task may have activated between our read-check and here; first writer wins
         if let Some(existing) = &runtime.manager {
             return Ok(existing.clone());
         }
         runtime.manager = Some(manager.clone());
+        if let Some((audit_log, snapshot_store)) = audit {
+            runtime.audit_log = Some(audit_log);
+            runtime.snapshot_store = Some(snapshot_store);
+        }
 
         Ok(manager)
     }
