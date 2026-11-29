@@ -42,8 +42,8 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 - `suggest_links` *(advanced)*: Notes a note could link to, with reasons
 
 ## Frontmatter & Tags (4)
-- `update_frontmatter`: Patch frontmatter fields (merge or replace)
-- `manage_tags`: Add or remove frontmatter tags
+- `update_frontmatter`: Set, add or remove frontmatter keys in place (merge, where `null` removes a key, or replace); every other key keeps its text and comments
+- `manage_tags`: Add or remove frontmatter tags, rewriting only the `tags` entry
 - `inspect_frontmatter` *(advanced)*: Frontmatter as SQL columns (feature: `sql`)
 - `query_frontmatter_sql` *(advanced)*: Read-only SQL over frontmatter, tags and links via GlueSQL (feature: `sql`)
 

@@ -199,7 +199,7 @@ Unit tests sit next to the code in `#[cfg(test)]` modules; integration tests are
 - `wss_matrix.rs` and `write_safety_suite.rs` hold the clobber-safety matrix; CI ratchets the pending count against `docs/write-safety-suite/pending-baseline`.
 - `test_external_edit_coherence.rs` checks search and the graph after outside edits.
 - `turbovault-graph/tests/test_incremental_matches_rebuild.rs` holds the graph to its invariant: after random writes, renames, deletes, alias changes and attachment changes it equals a rebuild.
-- Proptests: `turbovault-parser/tests/proptest_parser.rs`, `turbovault-tools/tests/proptest_rewriter.rs`, `turbovault-vault/tests/proptest_edit.rs`.
+- Proptests: `turbovault-parser/tests/proptest_parser.rs`, `turbovault-tools/tests/proptest_rewriter.rs`, `turbovault-tools/tests/proptest_frontmatter.rs`, `turbovault-vault/tests/proptest_edit.rs`.
 
 Tests use real temp directories and real Git repositories, no mocks. On Windows a temp path may resolve with a `\\?\` prefix, so compare vault-relative paths.
 

@@ -169,6 +169,7 @@ pub mod diff_tools;
 pub mod duplicate_tools;
 pub mod export_tools;
 pub mod file_tools;
+mod frontmatter_edit;
 pub mod graph_tools;
 pub mod grounding;
 pub mod metadata_tools;

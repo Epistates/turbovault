@@ -35,19 +35,27 @@ struct MetadataMatch {
 #[allow(dead_code)]
 struct FrontmatterUpdate {
     path: String,
+    /// `updated`, or `unchanged` when the note already held every value
+    /// asked for and nothing was written.
     status: String,
     merge: bool,
+    /// The top-level keys that were added or given a new value. Keys whose
+    /// value was already the one asked for are not listed.
     keys_set: Vec<String>,
+    /// The top-level keys that were removed.
+    keys_removed: Vec<String>,
 }
 
-/// What `manage_tags` returns: the frontmatter tags left after the change.
+/// What `manage_tags` returns: the frontmatter tags the note has afterwards.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[allow(dead_code)]
 struct TagsChanged {
     path: String,
     operation: String,
     tags: Vec<String>,
-    /// `updated`, or `no_frontmatter` for a remove from a note without any.
+    /// `updated`; `unchanged` when every tag to add was there already or no
+    /// tag to remove was, and nothing was written; or `no_frontmatter` for a
+    /// remove from a note without any.
     status: String,
 }
 
@@ -137,7 +145,7 @@ impl MetadataProvider {
 
     /// Update frontmatter of a note without touching content
     #[tool(
-        description = "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter; set merge to false to replace it entirely. For tags, manage_tags adds or removes single tags.",
+        description = "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter, and a key set to null is removed; set merge to false to replace the frontmatter entirely. Only the keys that change are rewritten: every other key keeps its text, comments and formatting. For tags, manage_tags adds or removes single tags.",
         title = "Update Frontmatter",
         tags = ["write", "frontmatter"],
         read_only = false,
@@ -153,11 +161,11 @@ impl MetadataProvider {
         )]
         path: String,
         #[description(
-            "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. A key set to null is written as null."
+            "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. When merging, a key set to null is removed from the note (`{\"draft\": null}`), a nested object is merged into the one already there, and a list replaces the old list. With merge false, null is written as an empty value."
         )]
-        frontmatter: HashMap<String, serde_json::Value>,
+        frontmatter: serde_json::Map<String, serde_json::Value>,
         #[description(
-            "True (default) to merge these keys into the existing frontmatter; false to replace the whole frontmatter with them."
+            "True (default) to merge these keys into the existing frontmatter, leaving every other key as it is written; false to make the frontmatter exactly these keys, removing the rest."
         )]
         merge: Option<bool>,
         #[description(
@@ -171,29 +179,46 @@ impl MetadataProvider {
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = MetadataTools::new(manager);
-        let fm_map: serde_json::Map<String, serde_json::Value> = frontmatter.into_iter().collect();
+        let merge = merge.unwrap_or(true);
         let message = self
             .resolve_commit_message(commit_message, || format!("update_frontmatter {path}"))
-            .await?;
-        let result = tools
-            .update_frontmatter(
-                &path,
-                fm_map,
-                merge.unwrap_or(true),
-                // Sentinel-or-oid `expected_hash` (qae.6.4); omitted → the
-                // in-place default `ExpectExists`.
-                turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
-                &message,
-            )
-            .await
-            .map_err(to_mcp_error)?;
+            .await;
+        let result = match message {
+            Ok(message) => tools
+                .update_frontmatter(
+                    &path,
+                    frontmatter,
+                    merge,
+                    // Sentinel-or-oid `expected_hash` (qae.6.4); omitted → the
+                    // in-place default `ExpectExists`.
+                    turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
+                    &message,
+                )
+                .await
+                .map_err(to_mcp_error)?,
+            // The vault requires a commit message and none was given. That
+            // only matters when there is something to commit: an update the
+            // note already satisfies is answered without one.
+            Err(message_required) => {
+                let (_, unchanged) = tools
+                    .compute_update_frontmatter(&path, frontmatter, merge)
+                    .await
+                    .map_err(to_mcp_error)?;
+                if unchanged["status"] != "unchanged" {
+                    return Err(message_required);
+                }
+                unchanged
+            }
+        };
 
-        self.after_write_one(
-            &vault_name,
-            VaultChange::Modified { path: path.clone() },
-            WriteAttribution::host("update_frontmatter"),
-        )
-        .await;
+        if result["status"] == "updated" {
+            self.after_write_one(
+                &vault_name,
+                VaultChange::Modified { path: path.clone() },
+                WriteAttribution::host("update_frontmatter"),
+            )
+            .await;
+        }
         StandardResponse::new(vault_name, "update_frontmatter", result)
             .with_next_steps(&["read_note", "query_metadata"])
             .to_json()
@@ -201,7 +226,7 @@ impl MetadataProvider {
 
     /// Add or remove tags on a note
     #[tool(
-        description = "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Inline #tags in the body are left alone. To see a note's tags, use get_notes_info with include_tags.",
+        description = "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Only the `tags` entry is rewritten; the rest of the frontmatter and inline #tags in the body are left alone. Adding a tag the note has, or removing one it lacks, writes nothing and answers `unchanged`. To see a note's tags, use get_notes_info with include_tags.",
         title = "Manage Tags",
         tags = ["write", "frontmatter"],
         read_only = false,
@@ -218,7 +243,7 @@ impl MetadataProvider {
         path: String,
         #[description("`add` or `remove`.")] operation: String,
         #[description(
-            "Tags to add or remove, without `#`, such as `[\"work\", \"project/alpha\"]`."
+            "Tags to add or remove, one per item, such as `[\"work\", \"project/alpha\"]`. A leading `#` is accepted and dropped. A tag to add can't contain spaces or be digits only (`1984`): use `-`, `_` or `/` inside a tag."
         )]
         tags: Vec<String>,
         #[description(

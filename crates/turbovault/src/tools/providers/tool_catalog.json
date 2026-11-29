@@ -5202,7 +5202,7 @@
       "readOnlyHint": false,
       "title": "Update Frontmatter"
     },
-    "description": "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter; set merge to false to replace it entirely. For tags, manage_tags adds or removes single tags.",
+    "description": "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter, and a key set to null is removed; set merge to false to replace the frontmatter entirely. Only the keys that change are rewritten: every other key keeps its text, comments and formatting. For tags, manage_tags adds or removes single tags.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5223,11 +5223,11 @@
         },
         "frontmatter": {
           "additionalProperties": true,
-          "description": "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. A key set to null is written as null.",
+          "description": "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. When merging, a key set to null is removed from the note (`{\"draft\": null}`), a nested object is merged into the one already there, and a list replaces the old list. With merge false, null is written as an empty value.",
           "type": "object"
         },
         "merge": {
-          "description": "True (default) to merge these keys into the existing frontmatter; false to replace the whole frontmatter with them.",
+          "description": "True (default) to merge these keys into the existing frontmatter, leaving every other key as it is written; false to make the frontmatter exactly these keys, removing the rest.",
           "type": [
             "boolean",
             "null"
@@ -5253,6 +5253,12 @@
       "$defs": {
         "FrontmatterUpdate": {
           "properties": {
+            "keys_removed": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "keys_set": {
               "items": {
                 "type": "string"
@@ -5273,7 +5279,8 @@
             "path",
             "status",
             "merge",
-            "keys_set"
+            "keys_set",
+            "keys_removed"
           ],
           "type": "object"
         }
@@ -5342,7 +5349,7 @@
       "readOnlyHint": false,
       "title": "Manage Tags"
     },
-    "description": "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Inline #tags in the body are left alone. To see a note's tags, use get_notes_info with include_tags.",
+    "description": "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Only the `tags` entry is rewritten; the rest of the frontmatter and inline #tags in the body are left alone. Adding a tag the note has, or removing one it lacks, writes nothing and answers `unchanged`. To see a note's tags, use get_notes_info with include_tags.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5370,7 +5377,7 @@
           "type": "string"
         },
         "tags": {
-          "description": "Tags to add or remove, without `#`, such as `[\"work\", \"project/alpha\"]`.",
+          "description": "Tags to add or remove, one per item, such as `[\"work\", \"project/alpha\"]`. A leading `#` is accepted and dropped. A tag to add can't contain spaces or be digits only (`1984`): use `-`, `_` or `/` inside a tag.",
           "items": {
             "type": "string"
           },

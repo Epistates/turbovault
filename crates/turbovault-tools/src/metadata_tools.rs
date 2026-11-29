@@ -1,8 +1,7 @@
 //! Metadata query tools for finding and extracting file metadata
 
-use crate::file_tools::{
-    deep_merge, reconstruct_content, split_editable_frontmatter, split_frontmatter,
-};
+use crate::file_tools::split_frontmatter;
+use crate::frontmatter_edit::NoteFrontmatter;
 use crate::read_modify_write::{Change, read_modify_write};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -201,9 +200,12 @@ impl MetadataTools {
             message,
             |existing| {
                 let content = existing.ok_or_else(|| Error::file_not_found(path))?;
-                let (content, report) =
-                    updated_frontmatter(path, content, frontmatter.clone(), merge)?;
-                Ok(Change::Write { content, report })
+                Ok(
+                    match updated_frontmatter(path, content, frontmatter.clone(), merge)? {
+                        (Some(content), report) => Change::Write { content, report },
+                        (None, report) => Change::Unchanged(report),
+                    },
+                )
             },
         )
         .await
@@ -223,7 +225,8 @@ impl MetadataTools {
     ) -> Result<(String, Value)> {
         let file_path = PathBuf::from(path);
         let content = self.manager.read_file(&file_path).await?;
-        updated_frontmatter(path, &content, frontmatter, merge)
+        let (updated, info) = updated_frontmatter(path, &content, frontmatter, merge)?;
+        Ok((updated.unwrap_or(content), info))
     }
 
     /// Manage tags on a note (add, remove, list)
@@ -305,51 +308,72 @@ impl MetadataTools {
     }
 }
 
-/// The text of the note `content` with `frontmatter` applied, and the
-/// summary `update_frontmatter` reports. Pure: reads and writes nothing.
+/// What `update_frontmatter` does to the note `content`: its new text, or
+/// `None` when the note already holds what was asked for, and the summary to
+/// report. Pure: reads and writes nothing.
+///
+/// With `merge`, `frontmatter` is applied as a JSON Merge Patch
+/// ([`merge_patch`]). Without it, `frontmatter` is the whole of the note's
+/// frontmatter afterwards. Either way the block is edited in place: only the
+/// keys whose value changes are rewritten.
 fn updated_frontmatter(
     path: &str,
     content: &str,
     frontmatter: serde_json::Map<String, Value>,
     merge: bool,
-) -> Result<(String, Value)> {
-    let (existing_yaml, body) = split_editable_frontmatter(path, content)?;
-
-    let existing_fm: serde_json::Map<String, Value> = if let Some(yaml_str) = &existing_yaml {
-        turbovault_parser::parse_frontmatter_yaml(yaml_str).map_err(|e| {
-            Error::parse_error(format!("Failed to parse existing frontmatter YAML: {}", e))
-        })?
-    } else {
-        serde_json::Map::new()
-    };
-
-    let final_fm = if merge {
-        let overlay = Value::Object(frontmatter);
-        let mut base = Value::Object(existing_fm);
-        deep_merge(&mut base, overlay);
-        match base {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        }
+) -> Result<(Option<String>, Value)> {
+    let existing = NoteFrontmatter::read(path, content)?;
+    let target = if merge {
+        let mut merged = existing.data().clone();
+        merge_patch(&mut merged, frontmatter);
+        merged
     } else {
         frontmatter
     };
 
-    let new_content = reconstruct_content(Some(&final_fm), &body);
-
+    let edit = existing.rewritten(&target);
+    let changed = edit.changed();
     let info = json!({
         "path": path,
-        "status": "updated",
+        "status": if changed { "updated" } else { "unchanged" },
         "merge": merge,
-        "keys_set": final_fm.keys().collect::<Vec<_>>()
+        "keys_set": edit.keys_set,
+        "keys_removed": edit.keys_removed,
     });
-    Ok((new_content, info))
+    Ok((changed.then_some(edit.content), info))
 }
 
-/// What `manage_tags` does to the note `content`: its new text when the
-/// operation changes it (`None` for `list`, and for a remove from a note with
-/// no frontmatter), and the summary to report. Pure: reads and writes
-/// nothing.
+/// Apply `patch` to `target` as a JSON Merge Patch (RFC 7386): a `null`
+/// removes its key, an object is merged into the object already there, and
+/// any other value replaces what was there. A list is replaced whole.
+fn merge_patch(target: &mut serde_json::Map<String, Value>, patch: serde_json::Map<String, Value>) {
+    for (key, value) in patch {
+        match value {
+            Value::Null => {
+                // `shift_remove` keeps the other keys in the order written.
+                target.shift_remove(&key);
+            }
+            Value::Object(patch) => {
+                let existing = target
+                    .entry(key)
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !existing.is_object() {
+                    *existing = Value::Object(serde_json::Map::new());
+                }
+                if let Value::Object(existing) = existing {
+                    merge_patch(existing, patch);
+                }
+            }
+            value => {
+                target.insert(key, value);
+            }
+        }
+    }
+}
+
+/// What `manage_tags` does to the note `content`: its new text, or `None`
+/// when the operation changes nothing (always, for `list`), and the summary
+/// to report. Pure: reads and writes nothing.
 fn managed_tags(
     path: &str,
     content: &str,
@@ -395,96 +419,66 @@ fn managed_tags(
             ))
         }
         "add" => {
-            let tags_to_add = tags.ok_or_else(|| {
-                Error::validation_error("Tags array required for 'add' operation".to_string())
-            })?;
-
-            let (yaml_str, body) = split_editable_frontmatter(path, content)?;
-            let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
-                turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
-                    Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
+            let tags_to_add = tags
+                .ok_or_else(|| {
+                    Error::validation_error("Tags array required for 'add' operation".to_string())
                 })?
-            } else {
-                serde_json::Map::new()
-            };
+                .iter()
+                .map(|tag| tag_to_add(tag))
+                .collect::<Result<Vec<_>>>()?;
 
-            // Get or create tags array
-            let mut existing_tags = tags_to_rewrite(fm.get("tags"));
+            let frontmatter = NoteFrontmatter::read(path, content)?;
+            let existing_tags = tags_to_rewrite(frontmatter.data().get("tags"));
+            let mut tags = existing_tags.clone();
             for tag in tags_to_add {
-                let normalized = tag.strip_prefix('#').unwrap_or(tag).to_string();
-                if !existing_tags.contains(&normalized) {
-                    existing_tags.push(normalized);
+                if !tags.contains(&tag) {
+                    tags.push(tag);
                 }
             }
+            // Every tag is there already. The note is left alone, the way it
+            // is written included.
+            if tags.len() == existing_tags.len() {
+                return Ok((None, tags_report(path, "add", &tags, "unchanged")));
+            }
 
-            fm.insert(
-                "tags".to_string(),
-                Value::Array(
-                    existing_tags
-                        .iter()
-                        .map(|t| Value::String(t.clone()))
-                        .collect(),
-                ),
-            );
-
-            let new_content = reconstruct_content(Some(&fm), &body);
+            let edit = frontmatter.rewritten(&with_tags(frontmatter.data(), &tags));
             Ok((
-                Some(new_content),
-                json!({
-                    "path": path,
-                    "operation": "add",
-                    "tags": existing_tags,
-                    "status": "updated"
-                }),
+                Some(edit.content),
+                tags_report(path, "add", &tags, "updated"),
             ))
         }
         "remove" => {
-            let tags_to_remove = tags.ok_or_else(|| {
-                Error::validation_error("Tags array required for 'remove' operation".to_string())
-            })?;
-
-            let (yaml_str, body) = split_editable_frontmatter(path, content)?;
-            let mut fm: serde_json::Map<String, Value> = if let Some(yaml) = &yaml_str {
-                turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
-                    Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
+            let tags_to_remove: HashSet<&str> = tags
+                .ok_or_else(|| {
+                    Error::validation_error(
+                        "Tags array required for 'remove' operation".to_string(),
+                    )
                 })?
-            } else {
-                return Ok((
-                    None,
-                    json!({
-                        "path": path,
-                        "operation": "remove",
-                        "tags": [],
-                        "status": "no_frontmatter"
-                    }),
-                ));
-            };
-
-            let existing_tags = tags_to_rewrite(fm.get("tags"));
-            let remove_set: HashSet<String> = tags_to_remove
                 .iter()
-                .map(|t| t.strip_prefix('#').unwrap_or(t).to_string())
+                .map(|tag| tag.strip_prefix('#').unwrap_or(tag))
                 .collect();
 
+            let frontmatter = NoteFrontmatter::read(path, content)?;
+            if frontmatter.data().is_empty() {
+                return Ok((None, tags_report(path, "remove", &[], "no_frontmatter")));
+            }
+
+            let existing_tags = tags_to_rewrite(frontmatter.data().get("tags"));
             let remaining: Vec<String> = existing_tags
-                .into_iter()
-                .filter(|t| !remove_set.contains(t))
+                .iter()
+                .filter(|tag| !tags_to_remove.contains(tag.as_str()))
+                .cloned()
                 .collect();
+            // The note has none of these tags, so there is nothing to take
+            // out, and no empty `tags` list to add.
+            if remaining.len() == existing_tags.len() {
+                return Ok((None, tags_report(path, "remove", &remaining, "unchanged")));
+            }
 
-            fm.insert(
-                "tags".to_string(),
-                Value::Array(remaining.iter().map(|t| Value::String(t.clone())).collect()),
-            );
-
-            let new_content = reconstruct_content(Some(&fm), &body);
+            let edit = frontmatter.rewritten(&with_tags(frontmatter.data(), &remaining));
             Ok((
-                Some(new_content),
-                json!({
-                    "path": path,
-                    "operation": "remove",
-                    "tags": remaining,
-                    "status": "updated"
-                }),
+                Some(edit.content),
+                tags_report(path, "remove", &remaining, "updated"),
             ))
         }
         other => Err(Error::validation_error(format!(
@@ -492,6 +486,49 @@ fn managed_tags(
             other
         ))),
     }
+}
+
+/// What `manage_tags` reports for an add or a remove: the frontmatter tags
+/// the note has afterwards, and whether the call changed them.
+fn tags_report(path: &str, operation: &str, tags: &[String], status: &str) -> Value {
+    json!({
+        "path": path,
+        "operation": operation,
+        "tags": tags,
+        "status": status,
+    })
+}
+
+/// `data` with its `tags` property set to the list `tags`.
+fn with_tags(
+    data: &serde_json::Map<String, Value>,
+    tags: &[String],
+) -> serde_json::Map<String, Value> {
+    let mut target = data.clone();
+    target.insert("tags".to_string(), json!(tags));
+    target
+}
+
+/// A tag as `manage_tags` adds it: without the `#` it may be written with.
+///
+/// Text that can't be a tag is refused. Obsidian reads a tag up to the first
+/// space and never reads digits alone as one (`#1984` is a number), so adding
+/// either would put something in the list that isn't a tag anywhere else.
+fn tag_to_add(written: &str) -> Result<String> {
+    let tag = written.strip_prefix('#').unwrap_or(written);
+    let problem = if tag.is_empty() {
+        "it is empty"
+    } else if tag.chars().any(char::is_whitespace) {
+        "a tag has no spaces. Use `-`, `_` or `/` in their place (`project/alpha`), and pass \
+         each tag as its own item"
+    } else if tag.chars().all(|c| c.is_ascii_digit()) {
+        "a tag needs at least one character that isn't a digit, such as `y1984`"
+    } else {
+        return Ok(tag.to_string());
+    };
+    Err(Error::validation_error(format!(
+        "{written:?} can't be a tag: {problem}"
+    )))
 }
 
 /// The tags a rewrite of the `tags` property starts from.

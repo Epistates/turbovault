@@ -1,0 +1,279 @@
+//! The single-note write tools, called by name through the MCP server:
+//! write_note, edit_note, update_frontmatter and manage_tags. What each one
+//! changes, what it leaves alone, what it refuses, and what it tells the
+//! caller afterwards.
+
+mod output_schema;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use turbomcp::{McpHandler, RequestContext};
+use turbovault::ObsidianMcpServer;
+
+/// A successful call's structured result, held to the tool's outputSchema.
+async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
+    let result = server
+        .call_tool(name, arguments, &RequestContext::new())
+        .await
+        .unwrap_or_else(|error| panic!("{name} failed: {error}"));
+    assert!(
+        !result.is_error(),
+        "{name} returned an error: {:?}",
+        result.first_text()
+    );
+    let structured = result.structured_content.expect("structured content");
+    output_schema::assert_matches_output_schema(server, name, &structured);
+    structured
+}
+
+/// A failed call's text and the category in its error data.
+async fn call_failure(server: &ObsidianMcpServer, name: &str, arguments: Value) -> (String, Value) {
+    let result = server
+        .call_tool(name, arguments, &RequestContext::new())
+        .await
+        .unwrap_or_else(|error| panic!("{name} should fail inside its result, got {error}"));
+    assert!(
+        result.is_error(),
+        "{name} unexpectedly succeeded: {:?}",
+        result.structured_content
+    );
+    let meta = result.meta.clone().unwrap_or_default();
+    let category = meta
+        .get("io.turbomcp/errorData")
+        .and_then(|data| data.get("category"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    (
+        result.first_text().unwrap_or_default().to_string(),
+        category,
+    )
+}
+
+/// A plain-folder vault holding `notes`, registered and active.
+async fn vault_with_notes(notes: &[(&str, &str)]) -> (TempDir, ObsidianMcpServer) {
+    let temp = TempDir::new().unwrap();
+    for (path, content) in notes {
+        let full = temp.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, content).unwrap();
+    }
+    let server = ObsidianMcpServer::new().unwrap();
+    call(
+        &server,
+        "add_vault",
+        json!({"name": "notes", "path": temp.path().to_string_lossy()}),
+    )
+    .await;
+    (temp, server)
+}
+
+fn read(temp: &TempDir, path: &str) -> String {
+    std::fs::read_to_string(temp.path().join(path)).unwrap()
+}
+
+fn modified(temp: &TempDir, path: &str) -> std::time::SystemTime {
+    std::fs::metadata(temp.path().join(path))
+        .unwrap()
+        .modified()
+        .unwrap()
+}
+
+const PLAN: &str = "\
+---
+# reviewed quarterly
+title: \"Plan\"   # shown in dashboards
+version: 1.10
+phone: +15551234567
+empty:
+aliases: [QP, \"Q-Plan\"]
+tags: [work, home]
+status: draft
+---
+# Body
+";
+
+// ==================== update_frontmatter ====================
+
+#[tokio::test]
+async fn update_frontmatter_rewrites_only_the_keys_that_change() {
+    let (temp, server) = vault_with_notes(&[("plan.md", PLAN)]).await;
+
+    let updated = call(
+        &server,
+        "update_frontmatter",
+        json!({"path": "plan.md", "frontmatter": {"status": "done", "empty": null, "title": "Plan"}}),
+    )
+    .await;
+
+    assert_eq!(
+        read(&temp, "plan.md"),
+        PLAN.replace("status: draft", "status: done")
+            .replace("empty:\n", "")
+    );
+    assert_eq!(updated["data"]["status"], "updated");
+    assert_eq!(updated["data"]["keys_set"], json!(["status"]));
+    assert_eq!(updated["data"]["keys_removed"], json!(["empty"]));
+}
+
+#[tokio::test]
+async fn update_frontmatter_that_changes_nothing_writes_nothing() {
+    let (temp, server) = vault_with_notes(&[("plan.md", PLAN)]).await;
+    let before = modified(&temp, "plan.md");
+
+    let unchanged = call(
+        &server,
+        "update_frontmatter",
+        json!({"path": "plan.md", "frontmatter": {"status": "draft", "gone": null}}),
+    )
+    .await;
+
+    assert_eq!(unchanged["data"]["status"], "unchanged");
+    assert_eq!(unchanged["data"]["keys_set"], json!([]));
+    assert_eq!(unchanged["data"]["keys_removed"], json!([]));
+    assert_eq!(read(&temp, "plan.md"), PLAN);
+    assert_eq!(modified(&temp, "plan.md"), before);
+}
+
+// ==================== manage_tags ====================
+
+#[tokio::test]
+async fn manage_tags_rewrites_only_the_tags_entry() {
+    let (temp, server) = vault_with_notes(&[("plan.md", PLAN)]).await;
+
+    let added = call(
+        &server,
+        "manage_tags",
+        json!({"path": "plan.md", "operation": "add", "tags": ["#urgent", "work"]}),
+    )
+    .await;
+
+    assert_eq!(
+        read(&temp, "plan.md"),
+        PLAN.replace("tags: [work, home]", "tags: [work, home, urgent]")
+    );
+    assert_eq!(added["data"]["status"], "updated");
+    assert_eq!(added["data"]["tags"], json!(["work", "home", "urgent"]));
+}
+
+#[tokio::test]
+async fn manage_tags_that_changes_nothing_writes_nothing() {
+    let (temp, server) = vault_with_notes(&[("plan.md", PLAN)]).await;
+    let before = modified(&temp, "plan.md");
+
+    for (operation, tag) in [("remove", "nonexistent"), ("add", "work")] {
+        let unchanged = call(
+            &server,
+            "manage_tags",
+            json!({"path": "plan.md", "operation": operation, "tags": [tag]}),
+        )
+        .await;
+        assert_eq!(unchanged["data"]["status"], "unchanged", "{operation}");
+        assert_eq!(unchanged["data"]["tags"], json!(["work", "home"]));
+    }
+
+    assert_eq!(read(&temp, "plan.md"), PLAN);
+    assert_eq!(modified(&temp, "plan.md"), before);
+}
+
+#[tokio::test]
+async fn manage_tags_refuses_to_add_text_that_cannot_be_a_tag() {
+    let (temp, server) = vault_with_notes(&[("plan.md", PLAN)]).await;
+
+    for bad in ["two words", "1984"] {
+        let (text, category) = call_failure(
+            &server,
+            "manage_tags",
+            json!({"path": "plan.md", "operation": "add", "tags": [bad]}),
+        )
+        .await;
+        assert_eq!(category, "invalid_input", "{bad}: {text}");
+        assert!(text.contains("can't be a tag"), "{text}");
+        assert!(text.contains(bad), "{text}");
+    }
+    assert_eq!(read(&temp, "plan.md"), PLAN);
+}
+
+// ==================== Commit messages ====================
+
+/// A Git-backed vault that requires a commit message, holding `PLAN` in
+/// `plan.md`, committed.
+async fn git_vault_requiring_commit_messages() -> (TempDir, ObsidianMcpServer) {
+    use turbovault_core::config::{VaultConfig, VaultGitConfig, WriteBackend};
+
+    let temp = TempDir::new().unwrap();
+    let mut options = git2::RepositoryInitOptions::new();
+    options.initial_head("main");
+    let repo = git2::Repository::init_opts(temp.path(), &options).unwrap();
+    std::fs::write(temp.path().join("plan.md"), PLAN).unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("plan.md")).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let signature = git2::Signature::now("Init", "init@example").unwrap();
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+        .unwrap();
+
+    let config = VaultConfig::builder("notes", temp.path())
+        .write_backend(WriteBackend::Git)
+        .git(VaultGitConfig::default().with_require_commit_message(true))
+        .build()
+        .unwrap();
+    let server = ObsidianMcpServer::new().unwrap();
+    server.multi_vault().add_vault(config).await.unwrap();
+    server
+        .multi_vault()
+        .set_active_vault("notes")
+        .await
+        .unwrap();
+    (temp, server)
+}
+
+/// A vault that requires a commit message needs one for a commit. A call
+/// that changes nothing commits nothing, so it is answered without one.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_call_that_changes_nothing_needs_no_commit_message() {
+    let (temp, server) = git_vault_requiring_commit_messages().await;
+
+    let unchanged = call(
+        &server,
+        "update_frontmatter",
+        json!({"path": "plan.md", "frontmatter": {"status": "draft"}}),
+    )
+    .await;
+    assert_eq!(unchanged["data"]["status"], "unchanged");
+    let unchanged = call(
+        &server,
+        "manage_tags",
+        json!({"path": "plan.md", "operation": "add", "tags": ["work"]}),
+    )
+    .await;
+    assert_eq!(unchanged["data"]["status"], "unchanged");
+
+    let done = PLAN.replace("status: draft", "status: done");
+    let tagged = done.replace("tags: [work, home]", "tags: [work, home, urgent]");
+    for (tool, arguments, before, after) in [
+        (
+            "update_frontmatter",
+            json!({"path": "plan.md", "frontmatter": {"status": "done"}}),
+            PLAN,
+            done.as_str(),
+        ),
+        (
+            "manage_tags",
+            json!({"path": "plan.md", "operation": "add", "tags": ["urgent"]}),
+            done.as_str(),
+            tagged.as_str(),
+        ),
+    ] {
+        let (text, _) = call_failure(&server, tool, arguments.clone()).await;
+        assert!(text.contains("commit message"), "{tool}: {text}");
+        assert_eq!(read(&temp, "plan.md"), before, "{tool}");
+
+        let mut with_message = arguments;
+        with_message["commit_message"] = json!(format!("{tool}: plan"));
+        let updated = call(&server, tool, with_message).await;
+        assert_eq!(updated["data"]["status"], "updated", "{tool}");
+        assert_eq!(read(&temp, "plan.md"), after, "{tool}");
+    }
+}

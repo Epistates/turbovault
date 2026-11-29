@@ -674,29 +674,6 @@ pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
     }
 }
 
-/// [`split_frontmatter`] for a caller about to rewrite the frontmatter.
-///
-/// TurboVault writes frontmatter as YAML. A note whose front matter is TOML
-/// is read, but rewriting it would put a YAML block above the TOML one and
-/// turn the TOML into body text, so it is refused.
-pub(crate) fn split_editable_frontmatter(
-    path: &str,
-    content: &str,
-) -> Result<(Option<String>, String)> {
-    use turbovault_parser::FrontmatterFormat;
-
-    match turbovault_parser::frontmatter_block(content) {
-        Some(block) if block.format == FrontmatterFormat::Toml => {
-            Err(Error::validation_error(format!(
-                "{path} has TOML front matter (between `+++` lines), which TurboVault reads but \
-                 doesn't rewrite. Change it with edit_note, or convert the block to YAML between \
-                 `---` lines."
-            )))
-        }
-        _ => Ok(split_frontmatter(content)),
-    }
-}
-
 /// Reconstruct file content from frontmatter and body
 pub fn reconstruct_content(
     frontmatter: Option<&serde_json::Map<String, serde_json::Value>>,
