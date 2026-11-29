@@ -15,6 +15,11 @@ use turbovault_parser::parse_tags;
 use turbovault_vault::VaultManager;
 
 /// Metadata query filter
+///
+/// `query_metadata` no longer produces or reads this type: it parses a
+/// pattern into one condition of its own, which can also compare dates and
+/// match list elements. The enum stays so code that names it still compiles.
+#[deprecated(note = "query_metadata parses its pattern internally; this type is unused")]
 #[derive(Debug, Clone)]
 pub enum QueryFilter {
     /// The property equals the value.
@@ -31,103 +36,219 @@ pub enum QueryFilter {
     Or(Vec<QueryFilter>),
 }
 
-impl QueryFilter {
-    /// Check if metadata matches this filter
+/// One `query_metadata` condition: a property, how it is tested, and the
+/// value it is tested against.
+#[derive(Debug, Clone, PartialEq)]
+struct Condition {
+    key: String,
+    test: Test,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Test {
+    /// `key: value`. The property's scalar text form equals the value, or
+    /// both are numbers and equal.
+    Equals(Operand),
+    /// `key: contains("text")`. A text property contains the text, or a
+    /// list property has an element equal to it.
+    Contains(String),
+    /// `key > value` (`Greater`) or `key < value` (`Less`), over numbers or
+    /// dates.
+    Compare(std::cmp::Ordering, Operand),
+}
+
+/// The right-hand side of a condition, as written.
+#[derive(Debug, Clone, PartialEq)]
+struct Operand {
+    /// The text of the value without its quotes.
+    text: String,
+}
+
+impl Operand {
+    fn number(&self) -> Option<f64> {
+        self.text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+    }
+
+    fn date(&self) -> Option<chrono::NaiveDateTime> {
+        crate::bases::parse_date(&self.text)
+    }
+}
+
+/// The text form of a scalar property: a string as is, a number or boolean
+/// as YAML writes it. Lists, maps and null have none.
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn scalar_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    }
+}
+
+impl Condition {
     fn matches(&self, metadata: &HashMap<String, Value>) -> bool {
-        match self {
-            QueryFilter::Equals(key, expected) => metadata.get(key) == Some(expected),
-            QueryFilter::GreaterThan(key, threshold) => {
-                if let Some(Value::Number(num)) = metadata.get(key)
-                    && let Some(n) = num.as_f64()
-                {
-                    return n > *threshold;
+        let Some(value) = metadata.get(&self.key) else {
+            return false;
+        };
+        match &self.test {
+            Test::Equals(operand) => {
+                if let (Some(a), Some(b)) = (scalar_number(value), operand.number()) {
+                    return a == b;
                 }
-                false
+                scalar_text(value).is_some_and(|text| text == operand.text)
             }
-            QueryFilter::LessThan(key, threshold) => {
-                if let Some(Value::Number(num)) = metadata.get(key)
-                    && let Some(n) = num.as_f64()
-                {
-                    return n < *threshold;
+            Test::Contains(needle) => match value {
+                Value::Array(items) => items
+                    .iter()
+                    .any(|item| scalar_text(item).is_some_and(|text| &text == needle)),
+                other => scalar_text(other).is_some_and(|text| text.contains(needle.as_str())),
+            },
+            Test::Compare(wanted, operand) => {
+                if let Some(threshold) = operand.number() {
+                    return scalar_number(value)
+                        .and_then(|n| n.partial_cmp(&threshold))
+                        .is_some_and(|ordering| ordering == *wanted);
                 }
-                false
+                // `parse_query` admits only numbers and dates here.
+                let Some(threshold) = operand.date() else {
+                    return false;
+                };
+                value
+                    .as_str()
+                    .and_then(crate::bases::parse_date)
+                    .is_some_and(|at| at.cmp(&threshold) == *wanted)
             }
-            QueryFilter::Contains(key, substring) => metadata
-                .get(key)
-                .and_then(|v| v.as_str())
-                .map(|s| s.contains(substring))
-                .unwrap_or(false),
-            QueryFilter::And(filters) => filters.iter().all(|f| f.matches(metadata)),
-            QueryFilter::Or(filters) => filters.iter().any(|f| f.matches(metadata)),
         }
     }
 }
 
-/// Parse simple query patterns
-/// Examples:
-/// - 'status: "draft"' → Equals("status", String("draft"))
-/// - 'priority > 3' → GreaterThan("priority", 3.0)
-/// - 'priority < 5' → LessThan("priority", 5.0)
-/// - 'tags: contains("important")' → Contains("tags", "important")
-fn parse_query(pattern: &str) -> Result<QueryFilter> {
+/// How the parser points at the SQL tool when a pattern has more than one
+/// condition.
+const ONE_CONDITION: &str = "query_metadata takes one condition; for several conditions joined with and/or, use query_frontmatter_sql";
+
+/// Parse one `query_metadata` condition.
+///
+/// - `status: "draft"` or `priority: 5`: equals. Numbers, `true`/`false` and
+///   ISO dates may be written bare or quoted; other text must be quoted.
+/// - `tags: contains("work")`: a text property contains the text, or a list
+///   property has it as an element.
+/// - `priority > 3`, `due < 2026-12-01`: numbers or dates.
+///
+/// Anything left after the condition is refused, so `a: "x" and b > 3`
+/// is an error rather than one condition that can never match.
+fn parse_query(pattern: &str) -> Result<Condition> {
     let pattern = pattern.trim();
+    let invalid = |why: &str| {
+        Error::validation_error(format!(
+            "Unable to parse query pattern `{pattern}`: {why}. Use `key: \"value\"`, `key: 5`, `key: contains(\"text\")`, `key > 3` or `key < 2026-01-01`"
+        ))
+    };
 
-    // Try: key: "value" (equals string)
-    if let Some(colon_pos) = pattern.find(':') {
-        let key = pattern[..colon_pos].trim();
-        let rest = pattern[colon_pos + 1..].trim();
-
-        // Check for string literal. Strip the quotes one after the other: a
-        // lone `"` both starts and ends with one, and slicing both off at once
-        // panicked on it.
-        if let Some(value) = strip_quotes(rest) {
-            return Ok(QueryFilter::Equals(
-                key.to_string(),
-                Value::String(value.to_string()),
-            ));
-        }
-
-        // Check for contains()
-        if let Some(inner) = rest
-            .strip_prefix("contains(")
-            .and_then(|r| r.strip_suffix(')'))
-            && let Some(substring) = strip_quotes(inner)
-        {
-            return Ok(QueryFilter::Contains(
-                key.to_string(),
-                substring.to_string(),
-            ));
-        }
+    let Some(op_at) = pattern.find([':', '<', '>']) else {
+        return Err(invalid("no `:`, `<` or `>`"));
+    };
+    let key = pattern[..op_at].trim();
+    if key.is_empty() {
+        return Err(invalid("no property name before the operator"));
     }
+    let op = pattern.as_bytes()[op_at];
+    let rest = pattern[op_at + 1..].trim_start();
 
-    // Try: key > number
-    if let Some(gt_pos) = pattern.find(" > ") {
-        let key = pattern[..gt_pos].trim();
-        let rest = pattern[gt_pos + 3..].trim();
-        if let Ok(num) = rest.parse::<f64>() {
-            return Ok(QueryFilter::GreaterThan(key.to_string(), num));
+    let (test, leftover) = if op == b':' {
+        if let Some(inner) = rest.strip_prefix("contains(") {
+            let (needle, after) = read_quoted(inner.trim_start())
+                .ok_or_else(|| invalid("contains() takes a quoted text"))?;
+            let after = after
+                .trim_start()
+                .strip_prefix(')')
+                .ok_or_else(|| invalid("contains(\"...\") is missing its `)`"))?;
+            (Test::Contains(needle), after)
+        } else {
+            let (operand, after) = read_operand(rest).map_err(|why| invalid(&why))?;
+            (Test::Equals(operand), after)
         }
-    }
-
-    // Try: key < number
-    if let Some(lt_pos) = pattern.find(" < ") {
-        let key = pattern[..lt_pos].trim();
-        let rest = pattern[lt_pos + 3..].trim();
-        if let Ok(num) = rest.parse::<f64>() {
-            return Ok(QueryFilter::LessThan(key.to_string(), num));
+    } else {
+        let (operand, after) = read_operand(rest).map_err(|why| invalid(&why))?;
+        if operand.number().is_none() && operand.date().is_none() {
+            return Err(invalid("`<` and `>` compare numbers or ISO dates"));
         }
-    }
+        let ordering = if op == b'>' {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+        (Test::Compare(ordering, operand), after)
+    };
 
-    Err(Error::validation_error(format!(
-        "Unable to parse query pattern: {}. Use `key: \"value\"`, `key: contains(\"text\")`, `key > 3` or `key < 3`",
-        pattern
-    )))
+    let leftover = leftover.trim();
+    if !leftover.is_empty() {
+        return Err(Error::validation_error(format!(
+            "Unable to parse query pattern `{pattern}`: unexpected `{leftover}` after the condition. {ONE_CONDITION}. Quote a text value that has spaces."
+        )));
+    }
+    Ok(Condition {
+        key: key.to_string(),
+        test,
+    })
 }
 
-/// The text between a pair of double quotes, if `s` is exactly one quoted
-/// string.
-fn strip_quotes(s: &str) -> Option<&str> {
-    s.strip_prefix('"')?.strip_suffix('"')
+/// A quoted string at the start of `s` (`\"` and `\\` escape), and the text
+/// after its closing quote.
+fn read_quoted(s: &str) -> Option<(String, &str)> {
+    let body = s.strip_prefix('"')?;
+    let mut text = String::new();
+    let mut chars = body.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Some((text, &body[at + 1..])),
+            '\\' => match chars.next() {
+                Some((_, escaped @ ('"' | '\\'))) => text.push(escaped),
+                Some((_, other)) => {
+                    text.push('\\');
+                    text.push(other);
+                }
+                None => return None,
+            },
+            other => text.push(other),
+        }
+    }
+    None
+}
+
+/// The value after an operator: a quoted string, or one bare number,
+/// boolean or ISO date. Returns the text after it.
+fn read_operand(s: &str) -> std::result::Result<(Operand, &str), String> {
+    if s.starts_with('"') {
+        let (text, after) = read_quoted(s).ok_or("the quoted value has no closing quote")?;
+        return Ok((Operand { text }, after));
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    let (word, after) = s.split_at(end);
+    if word.is_empty() {
+        return Err("no value after the operator".to_string());
+    }
+    let operand = Operand {
+        text: word.to_string(),
+    };
+    if operand.number().is_some() || word == "true" || word == "false" || operand.date().is_some() {
+        Ok((operand, after))
+    } else {
+        Err(format!(
+            "`{word}` must be quoted; only numbers, true, false and ISO dates may be written bare"
+        ))
+    }
 }
 
 /// Metadata tools for querying and extracting file metadata
@@ -594,101 +715,163 @@ mod tests {
         }
     }
 
+    fn meta(value: Value) -> HashMap<String, Value> {
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn holds(pattern: &str, metadata: Value) -> bool {
+        parse_query(pattern).unwrap().matches(&meta(metadata))
+    }
+
     #[test]
     fn an_empty_quoted_value_still_parses() {
-        let filter = parse_query(r#"status: """#).unwrap();
-        assert!(matches!(filter, QueryFilter::Equals(_, Value::String(ref s)) if s.is_empty()));
-        let filter = parse_query(r#"tags: contains("")"#).unwrap();
-        assert!(matches!(filter, QueryFilter::Contains(_, ref s) if s.is_empty()));
+        let condition = parse_query(r#"status: """#).unwrap();
+        assert_eq!(
+            condition.test,
+            Test::Equals(Operand {
+                text: String::new()
+            })
+        );
+        let condition = parse_query(r#"tags: contains("")"#).unwrap();
+        assert_eq!(condition.test, Test::Contains(String::new()));
     }
 
     #[test]
     fn test_parse_query_equals_string() {
-        let filter = parse_query(r#"status: "draft""#).unwrap();
-        assert!(matches!(filter, QueryFilter::Equals(_, _)));
+        let condition = parse_query(r#"status: "draft""#).unwrap();
+        assert_eq!(condition.key, "status");
+        assert!(matches!(condition.test, Test::Equals(_)));
     }
 
     #[test]
-    fn test_parse_query_greater_than() {
-        let filter = parse_query("priority > 3").unwrap();
-        assert!(matches!(filter, QueryFilter::GreaterThan(_, _)));
-    }
-
-    #[test]
-    fn test_parse_query_less_than() {
-        let filter = parse_query("priority < 5").unwrap();
-        assert!(matches!(filter, QueryFilter::LessThan(_, _)));
+    fn test_parse_query_greater_and_less_than() {
+        let condition = parse_query("priority > 3").unwrap();
+        assert!(matches!(
+            condition.test,
+            Test::Compare(std::cmp::Ordering::Greater, _)
+        ));
+        let condition = parse_query("priority < 5").unwrap();
+        assert!(matches!(
+            condition.test,
+            Test::Compare(std::cmp::Ordering::Less, _)
+        ));
+        // No spaces around the operator is the same condition.
+        assert_eq!(parse_query("priority<5").unwrap(), condition);
     }
 
     #[test]
     fn test_parse_query_contains() {
-        let filter = parse_query(r#"tags: contains("important")"#).unwrap();
-        assert!(matches!(filter, QueryFilter::Contains(_, _)));
+        let condition = parse_query(r#"tags: contains("important")"#).unwrap();
+        assert_eq!(condition.test, Test::Contains("important".to_string()));
     }
 
     #[test]
-    fn test_filter_matches_equals() {
-        let mut metadata = HashMap::new();
-        metadata.insert("status".to_string(), Value::String("draft".to_string()));
-
-        let filter = QueryFilter::Equals("status".to_string(), Value::String("draft".to_string()));
-        assert!(filter.matches(&metadata));
-
-        let filter_no_match =
-            QueryFilter::Equals("status".to_string(), Value::String("active".to_string()));
-        assert!(!filter_no_match.matches(&metadata));
+    fn equality_compares_the_text_form_of_numbers_and_booleans() {
+        let note = json!({"priority": 5, "published": true, "status": "draft", "rating": 4.5});
+        for pattern in [
+            "priority: 5",
+            r#"priority: "5""#,
+            "priority: 5.0",
+            "published: true",
+            r#"published: "true""#,
+            r#"status: "draft""#,
+            "rating: 4.5",
+        ] {
+            assert!(holds(pattern, note.clone()), "{pattern}");
+        }
+        for pattern in ["priority: 6", "published: false", r#"status: "done""#] {
+            assert!(!holds(pattern, note.clone()), "{pattern}");
+        }
     }
 
     #[test]
-    fn test_filter_matches_greater_than() {
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "priority".to_string(),
-            Value::Number(serde_json::Number::from(5)),
-        );
-
-        let filter = QueryFilter::GreaterThan("priority".to_string(), 3.0);
-        assert!(filter.matches(&metadata));
-
-        let filter_no_match = QueryFilter::GreaterThan("priority".to_string(), 5.0);
-        assert!(!filter_no_match.matches(&metadata));
+    fn equality_takes_a_bare_iso_date() {
+        let note = json!({"due": "2026-11-01"});
+        assert!(holds("due: 2026-11-01", note.clone()));
+        assert!(holds(r#"due: "2026-11-01""#, note));
     }
 
     #[test]
-    fn test_filter_matches_contains() {
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "tags".to_string(),
-            Value::String("important task".to_string()),
-        );
-
-        let filter = QueryFilter::Contains("tags".to_string(), "important".to_string());
-        assert!(filter.matches(&metadata));
-
-        let filter_no_match = QueryFilter::Contains("tags".to_string(), "urgent".to_string());
-        assert!(!filter_no_match.matches(&metadata));
+    fn bare_text_must_be_quoted() {
+        let error = parse_query("status: draft").unwrap_err().to_string();
+        assert!(error.contains("must be quoted"), "{error}");
     }
 
     #[test]
-    fn test_filter_matches_and() {
-        let mut metadata = HashMap::new();
-        metadata.insert("status".to_string(), Value::String("draft".to_string()));
-        metadata.insert(
-            "priority".to_string(),
-            Value::Number(serde_json::Number::from(5)),
-        );
+    fn comparisons_take_numbers_and_dates() {
+        let note = json!({"priority": 5, "due": "2026-11-01", "at": "2026-11-01T09:30:00"});
+        assert!(holds("priority > 3", note.clone()));
+        assert!(holds(r#"priority > "3""#, note.clone()));
+        assert!(!holds("priority > 5", note.clone()));
+        assert!(!holds("priority < 5", note.clone()));
+        assert!(holds("due > 2026-10-31", note.clone()));
+        assert!(holds(r#"due < "2026-11-02""#, note.clone()));
+        assert!(!holds("due < 2026-11-01", note.clone()));
+        assert!(holds("at > 2026-11-01", note.clone()));
+        assert!(holds("at < 2026-11-01T10:00", note.clone()));
+        // A number property is not a date, and a date is not a number.
+        assert!(!holds("priority > 2026-01-01", note.clone()));
+        assert!(!holds("due > 3", note));
+        // Text can't be ordered.
+        assert!(parse_query(r#"status > "draft""#).is_err());
+    }
 
-        let filter = QueryFilter::And(vec![
-            QueryFilter::Equals("status".to_string(), Value::String("draft".to_string())),
-            QueryFilter::GreaterThan("priority".to_string(), 3.0),
-        ]);
-        assert!(filter.matches(&metadata));
+    #[test]
+    fn contains_matches_a_list_element_or_a_substring_of_text() {
+        assert!(holds(
+            r#"tags: contains("work")"#,
+            json!({"tags": ["work", "home"]})
+        ));
+        assert!(!holds(
+            r#"tags: contains("wor")"#,
+            json!({"tags": ["work"]})
+        ));
+        assert!(holds(
+            r#"tags: contains("work")"#,
+            json!({"tags": "work, home"})
+        ));
+        assert!(holds(r#"ids: contains("3")"#, json!({"ids": [1, 2, 3]})));
+        assert!(!holds(
+            r#"tags: contains("urgent")"#,
+            json!({"tags": ["work"]})
+        ));
+    }
 
-        let filter_no_match = QueryFilter::And(vec![
-            QueryFilter::Equals("status".to_string(), Value::String("draft".to_string())),
-            QueryFilter::GreaterThan("priority".to_string(), 5.0),
-        ]);
-        assert!(!filter_no_match.matches(&metadata));
+    #[test]
+    fn a_second_condition_is_refused_and_points_at_sql() {
+        for pattern in [
+            r#"status: "draft" and priority > 3"#,
+            r#"status: "draft" or status: "done""#,
+            "priority > 3 and priority < 8",
+            r#"status: "draft" AND priority: "5""#,
+            r#"tags: contains("a") and x: 1"#,
+        ] {
+            let error = parse_query(pattern).unwrap_err().to_string();
+            assert!(
+                error.contains("query_frontmatter_sql"),
+                "{pattern}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_key_matches_nothing() {
+        assert!(!holds("priority > 3", json!({})));
+        assert!(!holds(r#"status: "draft""#, json!({"other": "draft"})));
+    }
+
+    #[test]
+    fn a_list_or_map_is_never_equal_to_a_scalar() {
+        assert!(!holds(r#"tags: "work""#, json!({"tags": ["work"]})));
+        assert!(!holds(
+            r#"author: "Ann""#,
+            json!({"author": {"name": "Ann"}})
+        ));
     }
 
     #[test]
@@ -773,89 +956,36 @@ mod tests {
 
     #[test]
     fn test_parse_query_key_with_colon_in_value() {
-        let filter = parse_query(r#"url: "http://example.com""#).unwrap();
-        assert!(matches!(filter, QueryFilter::Equals(_, _)));
-        if let QueryFilter::Equals(key, Value::String(val)) = filter {
-            assert_eq!(key, "url");
-            assert_eq!(val, "http://example.com");
-        } else {
-            panic!("Expected Equals filter");
-        }
+        let condition = parse_query(r#"url: "http://example.com""#).unwrap();
+        assert_eq!(condition.key, "url");
+        assert_eq!(
+            condition.test,
+            Test::Equals(Operand {
+                text: "http://example.com".to_string()
+            })
+        );
     }
 
     #[test]
     fn test_parse_query_leading_trailing_whitespace() {
-        let filter = parse_query(r#"  status: "draft"  "#).unwrap();
-        assert!(matches!(filter, QueryFilter::Equals(_, _)));
+        let condition = parse_query(r#"  status: "draft"  "#).unwrap();
+        assert!(matches!(condition.test, Test::Equals(_)));
     }
 
-    // ==================== QueryFilter::matches edge cases ====================
-
     #[test]
-    fn test_filter_matches_greater_than_missing_key() {
-        let metadata = HashMap::new();
-        let filter = QueryFilter::GreaterThan("missing".to_string(), 3.0);
-        assert!(!filter.matches(&metadata));
+    fn an_escaped_quote_stays_in_the_value() {
+        let condition = parse_query(r#"title: "say \"hi\"""#).unwrap();
+        assert_eq!(
+            condition.test,
+            Test::Equals(Operand {
+                text: r#"say "hi""#.to_string()
+            })
+        );
     }
 
     #[test]
     fn test_filter_matches_greater_than_non_numeric() {
-        let mut metadata = HashMap::new();
-        metadata.insert("priority".to_string(), Value::String("high".to_string()));
-        let filter = QueryFilter::GreaterThan("priority".to_string(), 3.0);
-        assert!(!filter.matches(&metadata));
-    }
-
-    #[test]
-    fn test_filter_matches_less_than_boundary() {
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "priority".to_string(),
-            Value::Number(serde_json::Number::from(5)),
-        );
-        // Exactly equal should NOT match LessThan
-        let filter = QueryFilter::LessThan("priority".to_string(), 5.0);
-        assert!(!filter.matches(&metadata));
-    }
-
-    #[test]
-    fn test_filter_matches_contains_non_string_value() {
-        let mut metadata = HashMap::new();
-        metadata.insert("tags".to_string(), serde_json::json!(["a", "b"]));
-        let filter = QueryFilter::Contains("tags".to_string(), "a".to_string());
-        assert!(!filter.matches(&metadata)); // Array is not a string
-    }
-
-    #[test]
-    fn test_filter_matches_and_empty() {
-        let metadata = HashMap::new();
-        let filter = QueryFilter::And(vec![]);
-        assert!(filter.matches(&metadata)); // all() on empty is true
-    }
-
-    #[test]
-    fn test_filter_matches_or_empty() {
-        let metadata = HashMap::new();
-        let filter = QueryFilter::Or(vec![]);
-        assert!(!filter.matches(&metadata)); // any() on empty is false
-    }
-
-    #[test]
-    fn test_filter_matches_or() {
-        let mut metadata = HashMap::new();
-        metadata.insert("status".to_string(), Value::String("draft".to_string()));
-
-        let filter = QueryFilter::Or(vec![
-            QueryFilter::Equals("status".to_string(), Value::String("active".to_string())),
-            QueryFilter::Equals("status".to_string(), Value::String("draft".to_string())),
-        ]);
-        assert!(filter.matches(&metadata));
-
-        let filter_no_match = QueryFilter::Or(vec![
-            QueryFilter::Equals("status".to_string(), Value::String("archived".to_string())),
-            QueryFilter::Equals("status".to_string(), Value::String("active".to_string())),
-        ]);
-        assert!(!filter_no_match.matches(&metadata));
+        assert!(!holds("priority > 3", json!({"priority": "high"})));
     }
 
     // ── query_metadata integration ───────────────────────────────────────────

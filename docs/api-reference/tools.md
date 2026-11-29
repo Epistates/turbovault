@@ -36,7 +36,7 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 ## Search & Similarity (6)
 - `search`: BM25 search by keyword, with the note named for the query first; narrowed by tags, folders and frontmatter, or `related_to` a note. Each result has the passage that matched, its line and its heading
 - `find_similar`: Notes that share the most distinctive words with a topic or a given note (TF-IDF over the words as written)
-- `query_metadata`: One frontmatter condition (`equals`, `contains`, `>`, `<`), with each match's frontmatter
+- `query_metadata`: One frontmatter condition, with each match's frontmatter: equals (`status: "draft"`, `priority: 5`), contains (a list element or text inside text), and `>` or `<` over numbers and ISO dates. A second condition is an error that points at `query_frontmatter_sql`
 - `find_duplicates` *(advanced)*: Every pair of notes at or above a similarity threshold, most alike first
 - `compare_notes` *(advanced)*: How alike two notes are and how strongly the graph links them
 - `suggest_links` *(advanced)*: Notes a note could link to, with reasons

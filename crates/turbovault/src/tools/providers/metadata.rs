@@ -158,7 +158,7 @@ impl MetadataProvider {
     async fn query_metadata(
         &self,
         #[description(
-            "One condition: `status: \"draft\"` (equals), `tags: contains(\"work\")` (text contains), `priority > 3` or `priority < 3` (numbers)."
+            "One condition: `status: \"draft\"` or `priority: 5` (equals; numbers, true/false and ISO dates may be bare), `tags: contains(\"work\")` (a list element, or text inside a text value), `priority > 3` or `due < 2026-12-01` (numbers or dates). Joining conditions with and/or is an error; use query_frontmatter_sql for that."
         )]
         pattern: String,
         #[description("Most notes to return. Default 50, maximum 500.")] limit: Option<usize>,

@@ -40,6 +40,7 @@ use turbovault_core::prelude::*;
 use turbovault_core::{LinkType, VaultFile, property_tags};
 use turbovault_vault::VaultManager;
 
+pub(crate) use self::eval::parse_date;
 use self::eval::{Env, FileInfo, Row, to_json, truthy};
 use self::expr::Expr;
 
