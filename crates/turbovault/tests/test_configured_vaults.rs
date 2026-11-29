@@ -220,3 +220,31 @@ fn two_vaults_marked_is_default_stop_startup() {
         "{error}"
     );
 }
+
+/// A `--vault` folder that doesn't exist stops startup, naming it, and isn't
+/// created: a mistyped path would otherwise serve an empty vault.
+#[test]
+fn a_missing_vault_folder_stops_startup() {
+    let parent = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let missing = parent.path().join("Obsidain");
+    let args = vec!["--vault".to_string(), missing.display().to_string()];
+    let error = startup_error(&args, cache.path()).expect("startup is refused");
+    assert!(error.contains("Obsidain"), "{error}");
+    assert!(!missing.exists(), "the folder must not be created");
+}
+
+/// The same for a config file vault, whose error names the vault too.
+#[test]
+fn a_missing_config_file_vault_folder_stops_startup() {
+    let parent = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let missing = parent.path().join("Notse");
+    let (_config, args) = config_file(&format!(
+        "vaults:\n  - name: notes\n    path: {}\n",
+        missing.display()
+    ));
+    let error = startup_error(&args, cache.path()).expect("startup is refused");
+    assert!(error.contains("'notes'") && error.contains("Notse"), "{error}");
+    assert!(!missing.exists(), "the folder must not be created");
+}

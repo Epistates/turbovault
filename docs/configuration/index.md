@@ -30,7 +30,7 @@ TurboVault reads `~/.turbovault/config.yaml` when it exists; `--config <PATH>` (
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | | The vault's registered name |
-| `path` | | The vault folder (`~` and `$VAR` are expanded) |
+| `path` | | The vault folder (`~` and `$VAR` are expanded). It must exist: a missing folder stops startup rather than being created |
 | `is_default` | `false` | Make this the active vault at startup, unless the registry remembers another that is still registered. At most one vault may set it |
 | `write_backend` | `direct` | `direct` (atomic renames) or `git` (one commit per write) |
 | `git.branch` | current branch | Branch the Git backend commits to |
@@ -46,7 +46,7 @@ TurboVault reads `~/.turbovault/config.yaml` when it exists; `--config <PATH>` (
 
 `enable_caching`, `cache_ttl`, `template_dirs` and `watch_for_changes` were never read and are gone in 4.0. A file that still sets them loads, and they're ignored.
 
-The `--vault` shorthand registers one vault named `default`. Give it a write backend with `--vault-write-backend git` (`TURBOVAULT_VAULT_WRITE_BACKEND`) and Git settings as JSON with `--vault-backend-opts '{"branch":"main"}'`.
+The `--vault` shorthand registers one vault named `default`. Its folder must exist too. Give it a write backend with `--vault-write-backend git` (`TURBOVAULT_VAULT_WRITE_BACKEND`) and Git settings as JSON with `--vault-backend-opts '{"branch":"main"}'`.
 
 ## Tool visibility
 

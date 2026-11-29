@@ -603,11 +603,38 @@ async fn configured_vaults(
                 .into());
             }
             vault.path = expand_vault_path(&vault.path)?;
+            if !vault.path.is_dir() {
+                return Err(format!(
+                    "the config file {} gives vault '{}' a folder that {}: {}. Create it, or \
+                     correct the path",
+                    path.display(),
+                    vault.name,
+                    if vault.path.exists() {
+                        "isn't a directory"
+                    } else {
+                        "does not exist"
+                    },
+                    vault.path.display()
+                )
+                .into());
+            }
             vaults.push(vault);
         }
     }
     if let Some(vault_path) = &args.vault {
         let vault_path = expand_vault_path(vault_path)?;
+        if !vault_path.is_dir() {
+            return Err(format!(
+                "--vault names a folder that {}: {}. Create it, or correct the path",
+                if vault_path.exists() {
+                    "isn't a directory"
+                } else {
+                    "does not exist"
+                },
+                vault_path.display()
+            )
+            .into());
+        }
         let write_backend = args.vault_write_backend.unwrap_or_default();
         let backend_opts = args
             .vault_backend_opts

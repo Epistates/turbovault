@@ -289,7 +289,9 @@ impl VaultConfig {
         )))
     }
 
-    /// Validate the vault configuration
+    /// Validate the vault configuration: a name, known `allowed_operations`,
+    /// and a folder that exists. A missing folder is refused rather than
+    /// created, so a mistyped path can't quietly serve an empty vault.
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
             return Err(Error::config_error("Vault name cannot be empty"));
@@ -297,13 +299,11 @@ impl VaultConfig {
         self.validate_operations()?;
 
         if !self.path.exists() {
-            std::fs::create_dir_all(&self.path).map_err(|e| {
-                Error::config_error(format!(
-                    "Vault path does not exist and could not be created: {} ({})",
-                    self.path.display(),
-                    e
-                ))
-            })?;
+            return Err(Error::config_error(format!(
+                "the folder of vault '{}' does not exist: {}. Create it, or correct the path",
+                self.name,
+                self.path.display()
+            )));
         }
 
         if !self.path.is_dir() {
@@ -629,6 +629,20 @@ mod tests {
 
     fn vault_from_yaml(yaml: &str) -> VaultConfig {
         yaml_serde::from_str(yaml).unwrap()
+    }
+
+    /// A vault whose folder doesn't exist is refused, and the folder isn't
+    /// created.
+    #[test]
+    fn a_missing_folder_is_refused_not_created() {
+        let temp = TempDir::new().unwrap();
+        let missing = temp.path().join("Notse");
+        let error = VaultConfig::builder("notes", &missing)
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Notse") && error.contains("'notes'"), "{error}");
+        assert!(!missing.exists());
     }
 
     /// `is_default` is optional, as the documented examples write vaults.

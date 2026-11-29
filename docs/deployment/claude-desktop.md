@@ -57,7 +57,7 @@ To work with several vaults, drop `--vault` and pass `--config` instead, or let 
 ## Troubleshooting
 
 - **No tools**: check the JSON is valid and the `command` path exists; run it in a terminal with `--version`.
-- **"Vault path does not exist"**: check the path; TurboVault expands `~` and `$VAR` in `--vault` itself.
+- **"--vault names a folder that does not exist"**: check the path. TurboVault doesn't create a missing folder, and it expands `~` and `$VAR` in `--vault` itself.
 - **Logs**: Claude Desktop keeps each server's stderr in its MCP log (`~/Library/Logs/Claude/mcp-server-turbovault.log` on macOS).
 
 More in [Troubleshooting](../troubleshooting/index.md).

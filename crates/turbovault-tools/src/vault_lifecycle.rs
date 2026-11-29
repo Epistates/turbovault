@@ -129,9 +129,9 @@ impl VaultLifecycleTools {
         // the root policy before anything is created there.
         let expanded_path = self.root_policy.check(&Self::expand_path(path)?)?;
 
-        // Build the config before touching the filesystem: a rejected backend
-        // selection must not leave a half-created vault directory behind.
-        let mut config = Self::build_config(name, &expanded_path, write_backend, backend_opts)?;
+        // Check the backend selection before touching the filesystem: a
+        // rejected one must not leave a half-created vault directory behind.
+        Self::check_backend_selection(write_backend, backend_opts.as_ref())?;
 
         // If path doesn't exist, create it
         if !expanded_path.exists() {
@@ -151,7 +151,7 @@ impl VaultLifecycleTools {
         let expanded_path = expanded_path
             .canonicalize()
             .map_err(|e| Error::invalid_path(format!("Failed to resolve path: {}", e)))?;
-        config.path = expanded_path.clone();
+        let config = Self::build_config(name, &expanded_path, write_backend, backend_opts)?;
 
         // Create .obsidian directory (marks directory as Obsidian vault)
         let obsidian_dir = expanded_path.join(".obsidian");
@@ -272,17 +272,7 @@ impl VaultLifecycleTools {
         write_backend: WriteBackend,
         backend_opts: Option<VaultGitConfig>,
     ) -> Result<VaultConfig> {
-        // The direct backend has no options. Accepting the pair and dropping
-        // them would hand back a vault without the settings the caller asked
-        // for, with no signal at all — so refuse, and name both values so the
-        // caller can see which of the two to change.
-        if write_backend == WriteBackend::Direct && backend_opts.is_some() {
-            return Err(Error::validation_error(
-                "backend_opts was supplied with write_backend=direct, which has no backend \
-                 options: pass write_backend=git to use them, or omit backend_opts"
-                    .to_string(),
-            ));
-        }
+        Self::check_backend_selection(write_backend, backend_opts.as_ref())?;
         let mut builder = VaultConfig::builder(name, path).write_backend(write_backend);
         if let Some(backend_opts) = backend_opts {
             builder = builder.git(backend_opts);
@@ -294,6 +284,25 @@ impl VaultLifecycleTools {
             tracing::warn!("{warning}");
         }
         Ok(config)
+    }
+
+    /// Refuse backend options for a backend that has none. The direct
+    /// backend has no options. Accepting the pair and dropping them would
+    /// hand back a vault without the settings the caller asked for, with no
+    /// signal at all, so refuse, and name both values so the caller can see
+    /// which of the two to change.
+    fn check_backend_selection(
+        write_backend: WriteBackend,
+        backend_opts: Option<&VaultGitConfig>,
+    ) -> Result<()> {
+        if write_backend == WriteBackend::Direct && backend_opts.is_some() {
+            return Err(Error::validation_error(
+                "backend_opts was supplied with write_backend=direct, which has no backend \
+                 options: pass write_backend=git to use them, or omit backend_opts"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// List all registered vaults

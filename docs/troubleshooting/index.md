@@ -6,9 +6,9 @@
 - Check the client's log. Claude Desktop keeps each server's stderr in `~/Library/Logs/Claude/mcp-server-turbovault.log` on macOS.
 - Only the 30 core tools are listed by default. If a tool you expect is missing, it may be advanced: add `--show-advanced-tools`, or call it by name. `--allowed-tools`, `--disabled-tools` and `--profile read-only` also narrow the list.
 
-## "Vault path does not exist"
+## The server stops at startup over a vault's folder
 
-The path must exist and be a directory. `--vault` and the config file expand `~` and `$VAR`; paths an agent passes to `add_vault` expand `~` only.
+A folder named by `--vault` or the config file must exist and be a directory. TurboVault doesn't create a missing one, so a mistyped path stops startup with a message naming it, instead of serving an empty vault. Create the folder, or correct the path. `--vault` and the config file expand `~` and `$VAR`; paths an agent passes to `add_vault` expand `~` only. To have an agent make a new vault, call `add_vault` with `create: true`.
 
 ## `add_vault` is refused
 
