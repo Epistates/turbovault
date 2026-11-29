@@ -1,9 +1,10 @@
 //! Unified parsing engine - single source of truth for OFM parsing.
 //!
 //! This module provides a consolidated parsing engine that:
-//! - Uses pulldown-cmark for CommonMark foundation (headings, links, tasks, code blocks)
+//! - Uses pulldown-cmark for what Markdown's structure decides (headings,
+//!   links, list items and so tasks, block quotes and so callouts, code blocks)
 //! - Tracks code block/inline code ranges to exclude from OFM regex parsing
-//! - Uses regex only for Obsidian-specific syntax (wikilinks, embeds, tags, callouts)
+//! - Uses regex only for Obsidian's inline syntax (wikilinks, embeds, tags)
 //! - Builds LineIndex once and reuses for all position calculations
 //!
 //! All public parsing APIs delegate to this engine internally.
@@ -433,8 +434,9 @@ fn attribute_block_id(inside: &str) -> Option<Option<String>> {
 /// Unified parsing engine that handles all OFM element extraction.
 ///
 /// Uses a two-phase approach:
-/// 1. pulldown-cmark pass: Extract CommonMark elements + code block ranges
-/// 2. Regex pass: Extract OFM-specific elements, skipping excluded ranges
+/// 1. pulldown-cmark pass: Extract CommonMark elements, tasks and callouts,
+///    and the code block ranges
+/// 2. Regex pass: Extract wikilinks, embeds and tags, skipping excluded ranges
 pub(crate) struct ParseEngine<'a> {
     /// The document, with a lone `\r` read as the line ending it is. The
     /// swap keeps every byte where it was, so offsets index the caller's

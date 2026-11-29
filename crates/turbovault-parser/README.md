@@ -10,12 +10,15 @@ One pulldown-cmark pass finds code, links and structure; Obsidian syntax is then
 
 ## What it reads
 
-- **Wikilinks and embeds**: `[[Note]]`, `[[Note|alias]]`, `[[Note#Heading]]`, `[[Note#^block]]`, `![[image.png]]`, and the table-escaped `[[Note\|alias]]`.
-- **Markdown links**: inline (`[x](My%20Note.md)`, `[x](<My Note.md>)`), reference-style (`[x][ref]`, `[ref][]`, `[ref]` with `[ref]: target`), with destinations percent-decoded.
-- **Frontmatter** as YAML between `---` lines, or TOML between `+++` lines, at the start of the document only, bounded in size and depth; wikilinks and Markdown links in property values count as links. `frontmatter_block` reports where the block is.
-- **Tags** (`#tag`, `#parent/child`), **tasks** (`[ ]`, `[x]`, `[/]`, `[-]`, Tasks-plugin emoji, Dataview fields), **callouts**, **headings** with anchors (a trailing Pandoc attribute block such as `{#id .class}` sets the anchor; any other `{...}` is text), **citations**.
+- **Wikilinks and embeds**: `[[Note]]`, `[[Note|alias]]`, `[[Note#Heading]]`, `[[Note#^block]]`, `![[image.png]]`, and the table-escaped `[[Note\|alias]]`. A Markdown-style embed of a file in the vault, `![alt](Note.md)`, is an embed too.
+- **Markdown links**: inline (`[x](My%20Note.md)`, `[x](<My Note.md>)`), reference-style (`[x][ref]`, `[ref][]`, `[ref]` with `[ref]: target`), with destinations percent-decoded. Footnotes are footnotes, not links, and an email autolink is external.
+- **Frontmatter** as YAML between `---` lines, or TOML between `+++` lines, at the start of the document only, bounded in size and depth; wikilinks and Markdown links in property values count as links, and those in comments do not. `frontmatter_block` reports where the block is.
+- **Tags** in any script (`#tag`, `#parent/child`, `#café`, `#日本語`, `#🔥`; a number such as `#1984` is not a tag).
+- **Tasks**: every list item that opens with a checkbox, with any character as its status (`[ ]`, `[x]`, `[/]`, `[-]`, `[?]`), in bulleted and numbered lists, quotes and callouts, each nested task on its own, with Tasks-plugin emoji and Dataview fields.
+- **Callouts**: a quote whose first line is `[!type]`, with Obsidian's types and aliases, custom types, fold markers and callouts nested in callouts.
+- **Headings** with anchors (a trailing Pandoc attribute block such as `{#id .class}` sets the anchor; any other `{...}` is text), and **citations**.
 - **Any text file**: a UTF-8 byte order mark is skipped, and `\n`, `\r\n` and a lone `\r` all end a line. Offsets always index the text as given.
-- **Blocks**: `parse_blocks` turns a note into a tree of paragraphs, headings, lists, quotes, tables, code and callouts, for renderers and outline tools.
+- **Blocks**: `parse_blocks` turns a note into a tree of paragraphs, headings, lists, quotes, tables, code and `<details>` blocks, for renderers and outline tools. `to_plain_text` renders that tree as the text a reader sees, which is what search indexes.
 - **JSON Canvas 1.0**: `parse_canvas` reads `.canvas` files into nodes and edges; canvases validate and serialize back in Obsidian's own layout.
 
 ## Example
