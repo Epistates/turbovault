@@ -132,7 +132,7 @@ turbovault (binary)    CLI and MCP server
 
 `MultiVaultManager` (core) holds the registered vaults and the active one. `CoreToolHandler` in `tools.rs` keeps one `VaultRuntime` per vault (manager, audit log, snapshot store, Git lock registry), so `remove_vault` drops all of it at once. The search and similarity engines live in separate slots (`engine_slots.rs`) because the change listener holds them and must never hold the manager.
 
-Every vault-scoped tool takes an optional `vault` argument: an explicit `vault` wins, otherwise the active vault is used, and naming a vault never changes the active one. The dispatcher strips the argument and runs the call with that vault in a task-local.
+Every vault-scoped tool takes an optional `vault` argument: an explicit `vault` wins, otherwise the active vault is used, and naming a vault never changes the active one. The dispatcher strips the argument and pins the call's vault (the named one, or the one active as the call begins) in a task-local for the whole call, so a `set_active_vault` landing midway can't move it. Every decision that depends on a vault's settings reads them through `call_vault_config`.
 
 `VaultCache` persists the registry and the active vault per project (a hash of the working directory) under the cache root, so a fresh process per conversation remembers runtime-added vaults. It merges under a file lock, so processes sharing a project keep each other's vaults.
 

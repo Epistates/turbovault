@@ -1364,12 +1364,18 @@ impl ObsidianMcpServer {
             user_id: ctx.user_id.clone(),
             session_id: ctx.session_id.clone(),
         };
-        // A vault the call names in `vault` is the vault it runs against; the
-        // tool itself never sees the argument.
+        // The vault the call runs against is settled once, here: the one it
+        // names in `vault`, or else the vault active as it begins. Pinned for
+        // the whole call, a `set_active_vault` landing midway (while the user
+        // is asked to confirm a delete, say) can't move the rest of the call
+        // to another vault. The tool itself never sees the argument.
         let mut args = args;
-        let requested_vault = if self.vault_scoped.contains(name) {
+        let pinned_vault = if self.vault_scoped.contains(name) {
             match args.as_object_mut().and_then(|args| args.remove("vault")) {
-                None | Some(serde_json::Value::Null) => None,
+                None | Some(serde_json::Value::Null) => {
+                    Some(self.core.multi_vault().get_active_vault().await)
+                        .filter(|active| !active.is_empty())
+                }
                 Some(serde_json::Value::String(vault)) => {
                     Some(self.core.registered_vault(&vault).await?)
                 }
@@ -1382,21 +1388,24 @@ impl ObsidianMcpServer {
         } else {
             None
         };
-        let call = self.composite.call_tool(routed, args, ctx);
-        let call: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
-            match requested_vault {
-                Some(vault) => Box::pin(super::in_requested_vault(vault, call)),
-                None => Box::pin(call),
-            };
-        let call = std::panic::AssertUnwindSafe(audit_context.scope(call));
-        let result = call.catch_unwind().await.unwrap_or_else(|panic| {
-            let detail = turbovault_core::panic_message(panic.as_ref());
-            tracing::error!("tool {name:?} panicked: {detail}");
-            Err(McpError::internal(format!(
-                "tool {name:?} failed with an internal error: {detail}"
-            )))
-        })?;
-        let result = self.core.polish_error_result(result).await;
+        let call = async {
+            let call = self.composite.call_tool(routed, args, ctx);
+            let call = std::panic::AssertUnwindSafe(audit_context.scope(call));
+            let result = call.catch_unwind().await.unwrap_or_else(|panic| {
+                let detail = turbovault_core::panic_message(panic.as_ref());
+                tracing::error!("tool {name:?} panicked: {detail}");
+                Err(McpError::internal(format!(
+                    "tool {name:?} failed with an internal error: {detail}"
+                )))
+            })?;
+            // In the call's vault, so a missing note's suggestions come from
+            // the vault it was looked for in.
+            McpResult::Ok(self.core.polish_error_result(result).await)
+        };
+        let result = match pinned_vault {
+            Some(vault) => super::in_requested_vault(vault, call).await,
+            None => call.await,
+        }?;
         // A plugin's text block is the plugin's to word; it need not be
         // a copy of its structured result.
         #[cfg(feature = "plugin-api")]

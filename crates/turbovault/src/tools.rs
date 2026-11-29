@@ -811,15 +811,17 @@ pub(super) struct CoreToolHandler {
 }
 
 tokio::task_local! {
-    /// The vault a tool call named in its `vault` argument, for the length of
-    /// that call. Every vault-scoped tool resolves its vault through
+    /// The vault a tool call works on, for the length of that call: the one
+    /// it named in its `vault` argument, or the vault that was active when
+    /// it began. Every vault-scoped tool resolves its vault through
     /// `get_active_vault_name`, which answers with this when it's set.
     static REQUESTED_VAULT: String;
 }
 
-/// Run `call` against `vault_name` instead of the active vault. The server's
-/// active vault is untouched, so concurrent calls naming different vaults
-/// don't disturb each other or anyone relying on the active one.
+/// Run `call` against `vault_name`, whatever the active vault is or becomes
+/// meanwhile. The server's active vault is untouched, so concurrent calls
+/// naming different vaults don't disturb each other or anyone relying on the
+/// active one.
 pub(super) async fn in_requested_vault<F: std::future::Future>(
     vault_name: String,
     call: F,
@@ -1409,7 +1411,7 @@ impl CoreToolHandler {
     /// Finish a failed tool result for the model that reads it. A path under
     /// a registered vault is written relative to it, so no absolute server
     /// path leaves the server, and a note that was not found gets up to
-    /// three close matches from the active vault. Other results pass through.
+    /// three close matches from the call's vault. Other results pass through.
     async fn polish_error_result(&self, mut result: ToolResult) -> ToolResult {
         if result.is_error != Some(true) {
             return result;
@@ -1484,7 +1486,7 @@ impl CoreToolHandler {
         roots
     }
 
-    /// Up to three notes in the active vault whose names are closest to
+    /// Up to three notes in the call's vault whose names are closest to
     /// `missing`, for a not-found error.
     async fn closest_note_paths(&self, missing: &str) -> Vec<String> {
         let Ok(manager) = self.get_active_vault_manager().await else {
