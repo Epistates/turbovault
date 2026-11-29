@@ -27,6 +27,10 @@ Coming from 3.x, [the 4.0 migration guide](../migration/4.0.md) maps every old t
 - `get_related_notes`: Multi-hop graph traversal
 - `graph_report`: One list about the graph: `hubs`, `centrality`, `dead_ends`, `isolated_clusters`, `cycles` or `broken_links`
 - `vault_health`: 0-100 health score with counts; `depth: full` adds dead-end and hub counts
+
+`centrality` ranks notes by three measures, each from 0 to 1 and each reading a link as a connection in both directions. `betweenness` is the share of shortest paths between other notes that pass through the note, so a note joining two groups scores high and a note inside a tightly linked group scores 0. `closeness` is the share of other notes it can reach over its average distance to them. `eigenvector` is how well linked its neighbors are, scaled so the vault's top note has 1. `score` averages the three, each as a share of the vault's highest. Up to 2,000 notes the figures are exact. In a larger vault betweenness and closeness are estimated from a fixed sample of notes, the same on every call, and the result carries `sampled_notes` and a warning.
+
+The health score starts at 100 and loses up to 30 points for the share of links that are broken (broken links over broken and resolved links together), 20 for the share of notes that are orphans, 15 for isolated clusters and 10 for dead ends. [Which note a link means](ofm.md#which-note-a-link-means) says what counts as broken.
 - `explain_vault`: Holistic overview of structure, health, hubs and next actions
 
 ## Search & Similarity (6)

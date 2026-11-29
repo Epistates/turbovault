@@ -47,6 +47,22 @@ TurboVault classifies links into specific types for graph analysis:
 | `[text](#section)` | `Anchor` | Same-document anchor (markdown) |
 | `[text](https://...)` | `ExternalLink` | External URL: any URI scheme (`mailto:`, `obsidian://`, `FTP://`) or a leading `//` |
 
+### Which note a link means
+
+A link's target is read as a path, with any `#heading` cut off, and compared without regard to case, to a trailing `.md`, or to how accents are encoded (a name typed with a single `é` finds a file macOS stored as `e` plus a combining accent). The first of these that finds a note decides:
+
+1. The note at that path from the linking note's own folder, unless the target starts with `/`. `[[README]]` and `[setup](docs/setup.md)` written in `zeta/plan.md` mean `zeta/README.md` and `zeta/docs/setup.md` when those exist. `../` steps up a folder.
+2. The note at exactly that path from the vault root.
+3. A note with that name, then a note with that alias, then a note whose path ends with the target's folders and name. Of several, the one in the fewest folders wins, then the first by path.
+
+A link never resolves through the folders the vault itself sits in: with the vault at `~/notes`, `[[notes/Todo]]` needs a `notes/Todo.md` inside the vault.
+
+Notes are tried first, so `[[Node.js]]` is a link to the note `Node.js.md` when there is one. A target no note answers to can still name a file that isn't a note, such as `![[chart.png]]`, `[[Board.canvas]]` or `[report](files/report.pdf)`. Such a link is valid when the file exists in the vault (found by path or by name, like a note) and broken when it doesn't. It is not a backlink of anything, since the link graph's nodes are notes. A link to a note that could not be indexed (not UTF-8, or larger than `max_file_size`) is reported broken.
+
+An alias resolves a link here: `[[AI]]` reaches a note with `aliases: [AI]`. Obsidian itself leaves that link unresolved and writes `[[Artificial Intelligence|AI]]` instead.
+
+The graph follows the vault as it changes. Creating a note, removing one, changing an alias, or adding or removing an attachment re-points the links in other notes that the change affects, so a running server answers the same as one just started.
+
 ### Callouts
 
 ```markdown
