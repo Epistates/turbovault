@@ -7995,7 +7995,7 @@
           ]
         },
         "offset": {
-          "description": "How many top results to skip, for the next page. Default 0, at most 1000.",
+          "description": "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call.",
           "format": "uint",
           "minimum": 0,
           "type": [

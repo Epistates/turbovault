@@ -324,7 +324,7 @@ impl AnalysisProvider {
             }
             None => {
                 let request =
-                    PageRequest::ranked(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
+                    PageRequest::ranked(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS)?;
                 let mut report = tools
                     .find_ungrounded_notes(request.fetch())
                     .await
@@ -608,7 +608,7 @@ impl AnalysisProvider {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = QualityTools::new(manager);
-        let request = PageRequest::ranked(offset, limit, 20, MAX_REPORT_ITEMS);
+        let request = PageRequest::ranked(offset, limit, 20, MAX_REPORT_ITEMS)?;
         let result = tools
             .find_stale_notes(threshold_days.unwrap_or(90), request.fetch())
             .await
@@ -644,11 +644,13 @@ impl AnalysisProvider {
         )]
         path: Option<String>,
         #[description("Most notes to return. Default 10, maximum 100.")] limit: Option<usize>,
-        #[description("How many top results to skip, for the next page. Default 0, at most 1000.")]
+        #[description(
+            "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call."
+        )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
-        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS);
+        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS)?;
         let vault_name = self.get_active_vault_name().await?;
         let engine = self.get_similarity_engine().await?;
         let results = match (query, path) {

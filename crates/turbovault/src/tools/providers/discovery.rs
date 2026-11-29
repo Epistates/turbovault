@@ -178,7 +178,7 @@ impl DiscoveryProvider {
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let engine = self.get_search_engine(&vault_name, &manager).await?;
-        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS);
+        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS)?;
 
         let results = if let Some(path) = related_to {
             let filtered = query.is_some()

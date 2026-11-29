@@ -76,7 +76,7 @@ impl RelationshipProvider {
             limit.map(|limit| usize::try_from(limit).unwrap_or(0)),
             5,
             MAX_SEARCH_RESULTS,
-        );
+        )?;
         let mut result_data = tools
             .suggest_links(&file, request.fetch())
             .await
