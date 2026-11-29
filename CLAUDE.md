@@ -158,7 +158,9 @@ Search, the link graph, similarity, vault stats, note resources and the plugin c
 ### 3. Search, similarity and the graph
 - **Search** is tantivy BM25, fed from the parsed note cache, with one long-lived writer per index. The index persists under `<cache root>/search/<16 hex of the vault path>/` (never inside the vault) with each note's content hash, so a restart re-indexes only what changed. `TURBOVAULT_SEARCH_INDEX=memory` keeps it in memory.
 - **Similarity** (find_similar, find_duplicates, compare_notes) is TF-IDF over interned terms, built from the cache and updated in place.
-- **The graph** is a `StableDiGraph`. Unresolved links are keyed by target, so adding a note re-resolves only the links that could name it. A bare link to one of several same-named notes resolves to the one in the fewest folders, then the first by path.
+- **The graph** is a `StableDiGraph` whose nodes are notes, named by their path inside the vault (`LinkGraph::with_root`). A link is read from the linking note's own folder first, then as a path from the vault root, then by name, alias and trailing path; of several same-named notes the one in the fewest folders wins, then the first by path. Names compare case-insensitively and in Unicode NFC. Every link, resolved or not, is filed under the name it asks for, so a note, alias or attachment that comes or goes re-resolves only the links that could mean it, and the graph always equals a rebuild (`turbovault-graph/tests/test_incremental_matches_rebuild.rs`).
+- **Attachments.** Notes are tried first (`[[Node.js]]` reaches `Node.js.md`). A link no note answers to is valid when a file of that name exists and broken when none does: the vault walk lists every file that isn't a note and hands the listing to the graph (`set_attachments` on each freshness pass, `attachment_changed` after a write), which does no I/O itself.
+- **Centrality** (`LinkGraph::centrality`) is betweenness (Brandes), closeness (BFS) and eigenvector centrality (power iteration) over links read in both directions. Above 2,000 notes betweenness and closeness are estimated from a fixed sample of notes and `graph_report` says so.
 
 ### 4. Edit engine
 `EditEngine` (`turbovault-vault/src/edit.rs`) applies SEARCH/REPLACE blocks with a cascade: exact, whitespace-insensitive, indentation-preserving, then Levenshtein (85% similarity), bounded by a search length and work budget. Fuzzy matching runs on the blocking pool.
@@ -196,6 +198,7 @@ Unit tests sit next to the code in `#[cfg(test)]` modules; integration tests are
 - `crates/turbovault/tests/test_mcp_wire_e2e.rs` and `test_mcp_surface_wire.rs` spawn the real binary over stdio.
 - `wss_matrix.rs` and `write_safety_suite.rs` hold the clobber-safety matrix; CI ratchets the pending count against `docs/write-safety-suite/pending-baseline`.
 - `test_external_edit_coherence.rs` checks search and the graph after outside edits.
+- `turbovault-graph/tests/test_incremental_matches_rebuild.rs` holds the graph to its invariant: after random writes, renames, deletes, alias changes and attachment changes it equals a rebuild.
 - Proptests: `turbovault-parser/tests/proptest_parser.rs`, `turbovault-tools/tests/proptest_rewriter.rs`, `turbovault-vault/tests/proptest_edit.rs`.
 
 Tests use real temp directories and real Git repositories, no mocks. On Windows a temp path may resolve with a `\\?\` prefix, so compare vault-relative paths.
@@ -220,7 +223,7 @@ Without `sql`, the two SQL tools return a message saying how to enable them.
 `VaultManager::resolve_path` normalizes lexically, canonicalizes the root and the target (`soft_canonicalize`, so new paths work), checks the result stays inside the vault, then applies the protected-directory policy to the path as written and as resolved. `relative_path` renders a vault-relative `/` path for any form the root can take.
 
 ### Link graph updates
-A write publishes a change through the change listener: the cache entry is replaced, the graph removes the note's old edges and adds the new ones, and search and similarity apply the same change. Deleting a note turns its inbound links into broken links at once.
+A write publishes a change through the change listener: the cache entry is replaced, the graph removes the note's old edges and adds the new ones, and search and similarity apply the same change. Deleting a note turns its inbound links into broken links at once, or re-points them at another note of the same name; creating one takes the links that now mean it, including links that resolved elsewhere until then.
 
 ### Batch operations
 `turbovault-batch` defines the operation types and checks conflicts within a batch; it executes nothing. `batch_execute` translates a batch into one `ChangePlan`:
