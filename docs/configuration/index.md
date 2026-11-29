@@ -42,7 +42,7 @@ TurboVault reads `~/.turbovault/config.yaml` when it exists; `--config <PATH>` (
 | `allowed_extensions` | `.md .txt .canvas .base` | What discovery considers; not access control |
 | `excluded_paths` | `.obsidian .git .DS_Store node_modules` | Folders the note tools never enter; a vault's list is added to the server's, never in place of it |
 | `reconcile_external_changes` | `true` | Notice edits made outside TurboVault before serving derived results |
-| `allowed_operations` | `all` | `read`, `write`, `delete`, `move` or `all` (one name or a list); `read` alone makes the vault read-only |
+| `allowed_operations` | `all` | `read`, `write`, `delete`, `move` or `all` (one name or a list); `read` alone makes the vault read-only. An unknown name stops startup |
 
 `enable_caching`, `cache_ttl`, `template_dirs` and `watch_for_changes` were never read and are gone in 4.0. A file that still sets them loads, and they're ignored.
 

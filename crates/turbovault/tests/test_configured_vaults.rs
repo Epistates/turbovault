@@ -248,3 +248,17 @@ fn a_missing_config_file_vault_folder_stops_startup() {
     assert!(error.contains("'notes'") && error.contains("Notse"), "{error}");
     assert!(!missing.exists(), "the folder must not be created");
 }
+
+/// An `allowed_operations` name TurboVault doesn't know stops startup, naming
+/// the vault and the value, without `--init` as with it.
+#[test]
+fn an_unknown_allowed_operation_stops_startup() {
+    let vault = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let (_config, args) = config_file(&format!(
+        "vaults:\n  - name: notes\n    path: {}\n    allowed_operations: [read, wirte]\n",
+        vault.path().display()
+    ));
+    let error = startup_error(&args, cache.path()).expect("startup is refused");
+    assert!(error.contains("'notes'") && error.contains("wirte"), "{error}");
+}

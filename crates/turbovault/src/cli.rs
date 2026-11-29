@@ -618,6 +618,12 @@ async fn configured_vaults(
                 )
                 .into());
             }
+            // Every setting is checked now, not when the vault is first
+            // opened, so a misspelled allowed_operations name can't leave a
+            // vault meant to be locked down open until then.
+            vault.validate().map_err(|error| {
+                format!("the config file {} is invalid: {error}", path.display())
+            })?;
             vaults.push(vault);
         }
     }
