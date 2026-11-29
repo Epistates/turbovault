@@ -171,16 +171,66 @@ fn rewrite(
     old_vault_path: &str,
     new_vault_path: &str,
 ) -> String {
-    let old_parts = parts_of(old_vault_path);
-    let new_path = strip_md(new_vault_path);
-    let source_dir: Option<Vec<&str>> = source_vault_path.map(|source| {
-        let mut dir: Vec<&str> = source.split('/').filter(|s| !s.is_empty()).collect();
-        dir.pop();
-        dir
-    });
+    let moved = Moved {
+        old: old_vault_path,
+        new: new_vault_path,
+        // Without the link graph there is nothing to ask, so the name is
+        // taken to be the note's alone, as `links_named` takes it.
+        name_reaches_it: true,
+    };
+    match source_vault_path {
+        Some(source) => rewrite_links_to_moved(source, content, links, &moved),
+        None => {
+            let old_parts = parts_of(moved.old);
+            let new_path = strip_md(moved.new);
+            repath(content, links, |written| {
+                moved_path(written, None, &old_parts, &new_path, moved.name_reaches_it)
+            })
+        }
+    }
+}
+
+/// A move, as the rewriter is told of it.
+pub(crate) struct Moved<'a> {
+    /// The vault path the note had.
+    pub old: &'a str,
+    /// The vault path it has now.
+    pub new: &'a str,
+    /// Whether the new name on its own (`[[new]]`, `[x](new.md)`), written
+    /// in the note being rewritten, reaches the moved note. When another
+    /// note answers to the same name it may not, and a link by name alone
+    /// is then written with the note's vault path instead, which is
+    /// Obsidian's "shortest path when possible".
+    pub name_reaches_it: bool,
+}
+
+/// [`rewrite_links_from`] for a caller that has asked the link graph what
+/// the new name would resolve to ([`Moved::name_reaches_it`]).
+pub(crate) fn rewrite_links_to_moved(
+    source_vault_path: &str,
+    content: &str,
+    links: &[Link],
+    moved: &Moved,
+) -> String {
+    let old_parts = parts_of(moved.old);
+    let new_path = strip_md(moved.new);
+    let source_dir = folder_of(source_vault_path);
     repath(content, links, |written| {
-        moved_path(written, source_dir.as_deref(), &old_parts, &new_path)
+        moved_path(
+            written,
+            Some(&source_dir),
+            &old_parts,
+            &new_path,
+            moved.name_reaches_it,
+        )
     })
+}
+
+/// The folders a vault path's file is in, outermost first.
+fn folder_of(vault_path: &str) -> Vec<&str> {
+    let mut folder: Vec<&str> = vault_path.split('/').filter(|s| !s.is_empty()).collect();
+    folder.pop();
+    folder
 }
 
 /// The path of one link, as it is written and as [`repath`] hands it to the
@@ -423,11 +473,15 @@ fn opens_block_scalar(rest: &str) -> bool {
 /// `new_path` (a vault path without `.md`), in the form it was written in.
 /// `None` for a link that names another note, and for a relative Markdown
 /// link when the folder it is relative to (`source_dir`) isn't known.
+///
+/// A link by name alone stays one only while `name_reaches_it` (see
+/// [`Moved::name_reaches_it`]); otherwise it takes the vault path.
 fn moved_path(
     written: &Written,
     source_dir: Option<&[&str]>,
     old_parts: &[String],
     new_path: &str,
+    name_reaches_it: bool,
 ) -> Option<String> {
     let path = written.path;
     let parts = normalize_link_target(path)?;
@@ -444,10 +498,15 @@ fn moved_path(
     } else {
         ""
     };
+    let by_name = if name_reaches_it {
+        basename(new_path)
+    } else {
+        new_path
+    };
 
     if !written.markdown {
         return Some(if parts.len() == 1 {
-            format!("{}{extension}", basename(new_path))
+            format!("{by_name}{extension}")
         } else {
             let root = if path.starts_with('/') { "/" } else { "" };
             format!("{root}{new_path}{extension}")
@@ -466,7 +525,7 @@ fn moved_path(
             relative
         }
     } else if parts.len() == 1 {
-        format!("{}{extension}", basename(new_path))
+        format!("{by_name}{extension}")
     } else {
         format!("{new_path}{extension}")
     })
@@ -929,6 +988,27 @@ mod tests {
         let original = "no wikilinks here";
         let out = wrap_wikilinks_as_stale(original, "old.md");
         assert_eq!(out, original);
+    }
+
+    // ==================== A name another note answers to ====================
+
+    #[test]
+    fn a_link_by_name_takes_the_vault_path_when_the_name_is_not_the_notes_alone() {
+        let content = "[[notes]] [[notes#Part|shown]] ![[notes.md]] [n](notes.md) [p](B/notes.md) [[B/notes]]";
+        let links = links_in(content);
+        let moved = |name_reaches_it| Moved {
+            old: "Projects/B/notes.md",
+            new: "Projects/B/README.md",
+            name_reaches_it,
+        };
+        assert_eq!(
+            rewrite_links_to_moved("index.md", content, &links, &moved(true)),
+            "[[README]] [[README#Part|shown]] ![[README.md]] [n](README.md) [p](Projects/B/README.md) [[Projects/B/README]]"
+        );
+        assert_eq!(
+            rewrite_links_to_moved("index.md", content, &links, &moved(false)),
+            "[[Projects/B/README]] [[Projects/B/README#Part|shown]] ![[Projects/B/README.md]] [n](Projects/B/README.md) [p](Projects/B/README.md) [[Projects/B/README]]"
+        );
     }
 
     // ==================== Links in properties ====================

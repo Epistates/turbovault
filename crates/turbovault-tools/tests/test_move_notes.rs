@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use turbovault_core::config::WriteBackend;
 use turbovault_core::{ConfigProfile, VaultConfig};
-use turbovault_tools::{BatchOperation, BatchTools, MetadataTools};
+use turbovault_tools::{BatchOperation, BatchTools, GraphTools, MetadataTools};
 use turbovault_vault::VaultManager;
 
 /// A vault holding `files`, on `backend`. A Git vault starts with one commit
@@ -496,4 +496,110 @@ async fn a_percent_encoded_hash_is_part_of_the_note_name() {
 
     assert_eq!(backlinks(&manager, "C# Notes.md").await, ["index.md"]);
     assert!(backlinks(&manager, "C.md").await.is_empty());
+}
+
+// ==================== A name another note answers to ====================
+
+/// Every broken link in the vault, as `(note it is in, target as written)`.
+async fn broken_links(manager: &Arc<VaultManager>) -> Vec<(String, String)> {
+    let mut broken: Vec<(String, String)> = GraphTools::new(manager.clone())
+        .get_broken_links()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| {
+            let source = manager.relative_path(Path::new(&link.source_file));
+            (source, link.target)
+        })
+        .collect();
+    broken.sort();
+    broken
+}
+
+/// A link by name alone is rewritten to the new name alone only if that
+/// still reaches the moved note. Here the new name is taken in another
+/// folder, and `[[README]]` would have pointed at that other note.
+#[tokio::test]
+async fn a_rewritten_link_still_points_at_the_moved_note() {
+    let (dir, manager) = vault(&[
+        ("Projects/A/README.md", "# A\n"),
+        ("Projects/B/notes.md", "# B\n"),
+        (
+            "index.md",
+            "See [[notes]], [[notes#Part|a part]] and [n](notes.md).\n",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        backlinks(&manager, "Projects/B/notes.md").await,
+        ["index.md"]
+    );
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates(
+            "Projects/B/notes.md",
+            "Projects/B/README.md",
+            None,
+            None,
+            "move",
+        )
+        .await
+        .unwrap();
+
+    let index = read(&dir, "index.md");
+    assert_eq!(
+        backlinks(&manager, "Projects/B/README.md").await,
+        ["index.md"],
+        "{index}"
+    );
+    assert!(
+        backlinks(&manager, "Projects/A/README.md").await.is_empty(),
+        "{index}"
+    );
+    assert!(broken_links(&manager).await.is_empty(), "{index}");
+}
+
+/// The same when the note keeps its name and changes folder: `[[x]]` meant
+/// `a/x.md`, and once that is deeper in the vault than its namesake the
+/// name alone would mean the namesake.
+#[tokio::test]
+async fn a_link_by_name_follows_a_note_moved_past_its_namesake() {
+    let (dir, manager) = vault(&[
+        ("a/x.md", "# The one linked\n"),
+        ("c/d/x.md", "# Its namesake\n"),
+        ("index.md", "See [[x]].\n"),
+    ])
+    .await;
+    assert_eq!(backlinks(&manager, "a/x.md").await, ["index.md"]);
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("a/x.md", "b/e/f/x.md", None, None, "move")
+        .await
+        .unwrap();
+
+    let index = read(&dir, "index.md");
+    assert_eq!(
+        backlinks(&manager, "b/e/f/x.md").await,
+        ["index.md"],
+        "{index}"
+    );
+    assert!(backlinks(&manager, "c/d/x.md").await.is_empty(), "{index}");
+}
+
+/// A name that is the note's alone stays a name: nothing is gained by a
+/// path, and Obsidian wouldn't write one.
+#[tokio::test]
+async fn a_link_by_name_stays_a_name_when_the_name_is_the_notes_alone() {
+    let (dir, manager) = vault(&[
+        ("wiki/old.md", "# Old\n"),
+        ("index.md", "See [[old]] and [o](old.md).\n"),
+    ])
+    .await;
+
+    BatchTools::new(manager)
+        .move_file_with_link_updates("wiki/old.md", "archive/2024/new.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(read(&dir, "index.md"), "See [[new]] and [o](new.md).\n");
 }

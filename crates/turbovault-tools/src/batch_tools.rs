@@ -638,11 +638,16 @@ impl BatchTools {
         expected_from: Option<&str>,
         dest_expected_hash: Option<&str>,
     ) -> Result<(ChangePlan, Vec<String>)> {
-        use crate::wikilink_rewriter::rewrite_links_from;
+        use crate::wikilink_rewriter::{Moved, rewrite_links_to_moved};
 
         let content = self.read_file(from).await?;
         let ends = self.move_ends(from, to)?;
         let (from, to, from_full) = (ends.from.as_str(), ends.to.as_str(), &ends.from_full);
+        // What the note's new name will mean once it is there, to each note
+        // that links to it.
+        let new_name =
+            turbovault_core::path_to_slash(Path::new(ends.to_full.file_stem().unwrap_or_default()));
+        let after = self.after_move(&ends, [new_name.as_str()]).await?;
 
         let backlink_paths = {
             let lg = self.manager.link_graph_flushed().await;
@@ -666,7 +671,12 @@ impl BatchTools {
             let links = self
                 .links_resolving_to(full_src, &src_content, from_full)
                 .await;
-            let rewritten = rewrite_links_from(&rel_str, &src_content, &links, from, to);
+            let moved = Moved {
+                old: from,
+                new: to,
+                name_reaches_it: after.reaches_moved(full_src, &new_name),
+            };
+            let rewritten = rewrite_links_to_moved(&rel_str, &src_content, &links, &moved);
             if rewritten == src_content {
                 continue;
             }
@@ -677,7 +687,9 @@ impl BatchTools {
         // links to `from` follow the move the same way, in the same plan.
         link_updates.extend(
             crate::canvas_tools::CanvasTools::new(self.manager.clone())
-                .rewrites_for_move(from, to)
+                .rewrites_for_move_where(from, to, &|canvas| {
+                    after.reaches_moved(&self.manager.vault_path().join(canvas), &new_name)
+                })
                 .await?,
         );
 
@@ -855,7 +867,77 @@ impl BatchTools {
             from: self.manager.relative_path(&from_full),
             to: self.manager.relative_path(&target.path),
             from_full,
+            to_full: target.path,
             same_file: target.same_file,
+        })
+    }
+
+    /// What link targets will resolve to once the move in `ends` has
+    /// happened, for the targets in `texts`.
+    ///
+    /// The answer is the link graph's own: a small graph holding the moved
+    /// note at its new path and every other note one of `texts` could name,
+    /// by its file name or an alias. Whichever of them the graph prefers
+    /// when several answer to a name is then decided by the graph's rules,
+    /// not by a copy of them here. Asking the live graph would not do, since
+    /// there the note is still at its old path.
+    async fn after_move<'t>(
+        &self,
+        ends: &MoveEnds,
+        texts: impl IntoIterator<Item = &'t str>,
+    ) -> Result<AfterMove> {
+        let mut stems = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for parts in texts
+            .into_iter()
+            .filter_map(turbovault_core::okf::normalize_link_target)
+        {
+            names.insert(parts.join("/"));
+            stems.extend(parts.into_iter().next_back());
+        }
+
+        let mut graph = turbovault_graph::LinkGraph::new();
+        let mut moved = false;
+        for note in self.manager.cached_notes().await {
+            if note.path == ends.from_full {
+                let mut note = turbovault_core::VaultFile::clone(&note);
+                note.path = ends.to_full.clone();
+                graph.add_file(&note)?;
+                moved = true;
+                continue;
+            }
+            let stem = note.path.file_stem().and_then(|stem| stem.to_str());
+            let named = stem.is_some_and(|stem| stems.contains(&stem.to_lowercase()))
+                || note.frontmatter.as_ref().is_some_and(|frontmatter| {
+                    frontmatter
+                        .aliases()
+                        .iter()
+                        .any(|alias| names.contains(&alias.to_lowercase()))
+                });
+            if named {
+                graph.add_file(&note)?;
+            }
+        }
+        if !moved {
+            // Not a note the cache holds. It still has a name at its new
+            // path, and nothing else of it matters here.
+            let metadata = turbovault_core::FileMetadata {
+                path: ends.to_full.clone(),
+                size: 0,
+                created_at: 0.0,
+                modified_at: 0.0,
+                checksum: String::new(),
+                is_attachment: false,
+            };
+            graph.add_file(&turbovault_core::VaultFile::new(
+                ends.to_full.clone(),
+                String::new(),
+                metadata,
+            ))?;
+        }
+        Ok(AfterMove {
+            graph,
+            to_full: ends.to_full.clone(),
         })
     }
 
@@ -945,9 +1027,26 @@ struct MoveEnds {
     to: String,
     /// Absolute path of the source, the key the link graph holds it under.
     from_full: PathBuf,
+    /// Absolute path of the destination.
+    to_full: PathBuf,
     /// The destination is the source's own file under a new spelling of its
     /// name: a rename by case on a filesystem that folds names.
     same_file: bool,
+}
+
+/// The vault's names once a move has happened: see
+/// [`BatchTools::after_move`].
+struct AfterMove {
+    graph: turbovault_graph::LinkGraph,
+    to_full: PathBuf,
+}
+
+impl AfterMove {
+    /// Whether `target`, written in the note at `source` (an absolute
+    /// path), will resolve to the moved note.
+    fn reaches_moved(&self, source: &Path, target: &str) -> bool {
+        self.graph.resolve_from(source, target) == Some(&self.to_full)
+    }
 }
 
 /// Fold a rename by case onto `plan`: one rename, with no guard on the

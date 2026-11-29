@@ -19,7 +19,7 @@ use turbovault_core::prelude::*;
 use turbovault_parser::{Canvas, CanvasReference, parse_canvas};
 use turbovault_vault::VaultManager;
 
-use crate::wikilink_rewriter::{links_in, rewrite_links_from};
+use crate::wikilink_rewriter::{Moved, links_in, rewrite_links_to_moved};
 
 /// Whether `path` names a canvas file.
 pub fn is_canvas(path: &str) -> bool {
@@ -135,6 +135,18 @@ impl CanvasTools {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, String, String)>> {
+        self.rewrites_for_move_where(from, to, &|_| true).await
+    }
+
+    /// [`Self::rewrites_for_move`], asking for each canvas (by its vault
+    /// path) whether the note's new name on its own, written there, reaches
+    /// the moved note (see [`Moved::name_reaches_it`]).
+    pub(crate) async fn rewrites_for_move_where(
+        &self,
+        from: &str,
+        to: &str,
+        name_reaches_it: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Vec<(String, String, String)>> {
         let from_full = self.manager.resolve_path(Path::new(from))?;
         let from = self.manager.relative_path(&from_full);
         let from = from.as_str();
@@ -173,7 +185,12 @@ impl CanvasTools {
                         if links.is_empty() {
                             continue;
                         }
-                        let rewritten = rewrite_links_from(&canvas_path, text, &links, from, to);
+                        let moved = Moved {
+                            old: from,
+                            new: to,
+                            name_reaches_it: name_reaches_it(&canvas_path),
+                        };
+                        let rewritten = rewrite_links_to_moved(&canvas_path, text, &links, &moved);
                         if rewritten != *text {
                             *text = rewritten;
                             changed = true;
