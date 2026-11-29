@@ -3,7 +3,7 @@
 //! Provides validators for markdown content, frontmatter, links, and other
 //! vault elements. Extensible validator trait allows custom validation rules.
 
-use crate::models::{Frontmatter, Link, VaultFile};
+use crate::models::{Frontmatter, Link, LinkType, VaultFile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -343,8 +343,10 @@ impl LinkValidator {
             );
         }
 
-        // Check for suspicious characters in wikilinks
-        if link.target.contains("http://") || link.target.contains("https://") {
+        // A URL written as a wikilink, `[[https://example.com]]`, which
+        // Obsidian reads as a note by that name. A Markdown link to a URL is
+        // an external link and is fine.
+        if link.type_ != LinkType::ExternalLink && crate::is_external_target(&link.target) {
             issues.push(
                 ValidationIssue::new(
                     Severity::Warning,

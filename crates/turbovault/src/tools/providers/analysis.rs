@@ -116,6 +116,8 @@ struct ValidationPayload {
     warning_count: usize,
     error_count: usize,
     critical_count: usize,
+    /// How many issues each check found, by the check's name.
+    by_check: std::collections::BTreeMap<String, usize>,
     issues: Vec<ValidationIssue>,
 }
 
@@ -123,16 +125,46 @@ struct ValidationPayload {
 struct ValidationIssue {
     /// `info`, `warning`, `error` or `critical`.
     severity: String,
-    /// What the check is about, such as `frontmatter` or `links`.
+    /// The check that found it: `frontmatter`, `content`, `links`, `stale`,
+    /// `sources`, `lifecycle`, `catalog`, `orphans`, `mentions`, or `index`
+    /// for a note that couldn't be indexed.
     category: String,
     message: String,
-    /// Vault-relative path of the note.
+    /// Vault-relative path of the note to look at. Absent when the issue is
+    /// about a note that doesn't exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     line: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     suggestion: Option<String>,
+    /// Vault-relative paths of the other notes involved, such as the notes
+    /// that link to a missing page. At most 20; the message has the count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    related: Vec<String>,
+}
+
+/// The checks `validate_vault` runs, in the order their issues are listed
+/// within one severity: what stops a note from working first, then upkeep.
+const VALIDATION_CHECKS: [&str; 9] = [
+    "frontmatter",
+    "content",
+    "links",
+    "stale",
+    "sources",
+    "lifecycle",
+    "catalog",
+    "orphans",
+    "mentions",
+];
+
+/// Where `category` comes in [`VALIDATION_CHECKS`]. A note that couldn't be
+/// indexed (`index`) comes before everything.
+fn check_rank(category: &str) -> usize {
+    VALIDATION_CHECKS
+        .iter()
+        .position(|check| *check == category)
+        .map_or(0, |position| position + 1)
 }
 
 #[turbomcp::server(name = "obsidian-vault", version = env!("CARGO_PKG_VERSION"))]
@@ -803,7 +835,7 @@ impl AnalysisProvider {
     // ─── VALIDATION ──────────────────────────────────────────────────
 
     #[tool(
-        description = "Check notes for problems Obsidian would trip on: frontmatter that doesn't parse, `tags`, `aliases` and `cssclasses` written the pre-1.9 way (a string, or the singular keys, which Obsidian 1.9 and later ignore), broken links and malformed content. Each issue has its severity, note, line and a suggested fix. With `path`, one note; without it, the whole vault, including any note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on), which search and the graph leave out. Run it after upgrading from an older Obsidian.",
+        description = "Find what in the vault is broken or needs upkeep, most serious first, in one call. It checks frontmatter (a block that can't be read, or `tags`, `aliases` and `cssclasses` written the way Obsidian 1.9 dropped), links (to notes, headings or blocks that don't exist; each missing page is listed once with the notes that want it), pages past their `stale_after` or older than a source they cite, sources that are missing or that no page cites yet, links to deprecated pages and pages changed since they were verified, notes missing from their folder's index.md, notes nothing links to, and notes named in plain text without a link. Each issue has its severity, note, line where there is one, a suggested fix and the other notes involved. With `path`, one note. A note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on) is always listed.",
         title = "Validate Vault",
         tags = ["read", "health"],
         read_only = true,
@@ -819,6 +851,10 @@ impl AnalysisProvider {
         )]
         path: Option<String>,
         #[description(
+            "Which checks to run: any of `frontmatter`, `content`, `links`, `stale`, `sources`, `lifecycle`, `catalog`, `orphans` and `mentions`. Default: all of them."
+        )]
+        checks: Option<Vec<String>>,
+        #[description(
             "Only list issues at least this serious: `info` (default, everything), `warning`, `error` or `critical`. The counts always cover every issue."
         )]
         min_severity: Option<IssueSeverity>,
@@ -828,56 +864,146 @@ impl AnalysisProvider {
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
+        use turbovault_core::Severity;
+        use turbovault_tools::{LintCheck, LintTools};
+
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
-        let tools = turbovault_tools::ValidationTools::new(manager);
-        let report = match &path {
-            Some(path) => tools.validate_note(path).await,
-            None => tools.validate_vault().await,
-        }
-        .map_err(to_mcp_error)?;
 
-        let min_severity = min_severity.unwrap_or(IssueSeverity::Info);
-        let mut issues: Vec<ValidationIssue> = report
-            .issues
-            .into_iter()
-            .filter(|issue| IssueSeverity::parse(&issue.severity) >= min_severity)
-            .map(|issue| ValidationIssue {
-                severity: issue.severity,
-                category: issue.category,
+        let checks: Vec<&str> = match &checks {
+            None => VALIDATION_CHECKS.to_vec(),
+            Some(named) => named
+                .iter()
+                .map(|name| {
+                    let name = name.trim();
+                    VALIDATION_CHECKS
+                        .iter()
+                        .copied()
+                        .find(|check| check.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| {
+                            McpError::invalid_params(format!(
+                                "unknown check `{name}`; use any of {}",
+                                VALIDATION_CHECKS.join(", ")
+                            ))
+                        })
+                })
+                .collect::<McpResult<_>>()?,
+        };
+        let wanted = |category: &str| checks.contains(&category);
+
+        // What stops a note from working: one pass of the note validators.
+        // The rules run together, so a check that wasn't asked for is
+        // dropped from what they found.
+        let mut issues: Vec<ValidationIssue> = Vec::new();
+        if wanted("frontmatter") || wanted("content") || wanted("links") {
+            let tools = turbovault_tools::ValidationTools::new(manager.clone());
+            let report = match &path {
+                Some(path) => tools.validate_note(path).await,
+                None => tools.validate_vault().await,
+            }
+            .map_err(to_mcp_error)?;
+            issues.extend(report.issues.into_iter().filter_map(|issue| {
+                // The note validators call their link rules `link`; the vault
+                // has one name for everything about links.
+                let category = match issue.category.as_str() {
+                    "link" => "links".to_string(),
+                    _ => issue.category,
+                };
+                (category == "index" || wanted(&category)).then_some(ValidationIssue {
+                    severity: issue.severity,
+                    category,
+                    message: issue.message,
+                    path: issue.path,
+                    line: issue.line,
+                    suggestion: issue.suggestion,
+                    related: Vec::new(),
+                })
+            }));
+            issues.sort_by(|a, b| {
+                a.path
+                    .cmp(&b.path)
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| a.message.cmp(&b.message))
+            });
+        }
+
+        // What needs upkeep: the lint, which lists each check's issues in
+        // the order they are worth reading in.
+        let lint: Vec<LintCheck> = checks
+            .iter()
+            .filter_map(|check| LintCheck::parse(check))
+            .collect();
+        let found = LintTools::new(manager)
+            .lint(&lint, path.as_deref())
+            .await
+            .map_err(to_mcp_error)?;
+        issues.extend(found.into_iter().map(|issue| {
+            ValidationIssue {
+                severity: match issue.severity {
+                    Severity::Critical => "critical",
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    _ => "info",
+                }
+                .to_string(),
+                category: issue.check.name().to_string(),
                 message: issue.message,
                 path: issue.path,
                 line: issue.line,
                 suggestion: issue.suggestion,
-            })
-            .collect();
-        // Most serious first, then by note and line, so pages are stable.
+                related: issue.related,
+            }
+        }));
+
+        let count = |severity: IssueSeverity| {
+            issues
+                .iter()
+                .filter(|issue| IssueSeverity::parse(&issue.severity) == severity)
+                .count()
+        };
+        let (info_count, warning_count, error_count, critical_count) = (
+            count(IssueSeverity::Info),
+            count(IssueSeverity::Warning),
+            count(IssueSeverity::Error),
+            count(IssueSeverity::Critical),
+        );
+        let total_issues = issues.len();
+        let mut by_check = std::collections::BTreeMap::new();
+        for issue in &issues {
+            *by_check.entry(issue.category.clone()).or_insert(0) += 1;
+        }
+
+        // Most serious first, then check by check. The sort is stable, so
+        // each check's own order holds and every page is the same on every
+        // call.
+        let min_severity = min_severity.unwrap_or(IssueSeverity::Info);
+        issues.retain(|issue| IssueSeverity::parse(&issue.severity) >= min_severity);
         issues.sort_by(|a, b| {
             IssueSeverity::parse(&b.severity)
                 .cmp(&IssueSeverity::parse(&a.severity))
-                .then_with(|| a.path.cmp(&b.path))
-                .then_with(|| a.line.cmp(&b.line))
-                .then_with(|| a.message.cmp(&b.message))
+                .then_with(|| check_rank(&a.category).cmp(&check_rank(&b.category)))
         });
         let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
         let (issues, page) = request.slice(issues);
 
+        let passed = error_count == 0 && critical_count == 0;
         let mut response = StandardResponse::new(
             &vault_name,
             "validate_vault",
             ValidationPayload {
-                passed: report.passed,
-                total_issues: report.total_issues,
-                info_count: report.info_count,
-                warning_count: report.warning_count,
-                error_count: report.error_count,
-                critical_count: report.critical_count,
+                passed,
+                total_issues,
+                info_count,
+                warning_count,
+                error_count,
+                critical_count,
+                by_check,
                 issues,
             },
         )
         .with_page(page)
         .with_duration(start.elapsed().as_millis() as u64);
-        if !report.passed {
+        if total_issues > 0 {
             response = response.with_next_steps(&["read_note", "edit_note", "update_frontmatter"]);
         }
         response.to_json()

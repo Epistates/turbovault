@@ -2262,3 +2262,93 @@ async fn a_note_that_cannot_be_indexed_is_reported_and_costs_nothing_else() {
             .contains("UTF-8")
     );
 }
+
+/// One call lists what is broken and what needs upkeep. A vault with a
+/// broken link and frontmatter that can't be read used to pass, with its
+/// only issue raised against a correct link to a website.
+#[tokio::test]
+async fn validate_vault_lists_what_is_broken_and_what_needs_upkeep() {
+    let temp = TempDir::new().expect("temporary vault");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, text).expect("write note");
+    };
+    write("index.md", "# Home\n\n* [[Plan]]\n");
+    write(
+        "Plan.md",
+        "---\ntitle: [unclosed\n---\nSee [[Ghost Note]] and [the site](https://example.com).\n",
+    );
+    write("Review.md", "Covers [[Ghost Note]] and [[Plan]] too.\n");
+    write(
+        "Lonely.md",
+        "The Review should link here, and nothing does.\n",
+    );
+    let server = ObsidianMcpServer::new().expect("provider composition");
+    call(
+        &server,
+        "add_vault",
+        json!({"name": "lint", "path": temp.path().to_string_lossy()}),
+    )
+    .await;
+
+    let report = call(&server, "validate_vault", json!({})).await;
+    let data = &report["data"];
+    assert_eq!(data["passed"], false, "{data}");
+    let found: Vec<(&str, &str, Option<&str>)> = data["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .map(|issue| {
+            (
+                issue["severity"].as_str().expect("severity"),
+                issue["category"].as_str().expect("category"),
+                issue["path"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("error", "frontmatter", Some("Plan.md")),
+            ("warning", "links", None),
+            ("info", "catalog", Some("index.md")),
+            ("info", "orphans", Some("Lonely.md")),
+            ("info", "orphans", Some("Review.md")),
+            ("info", "mentions", Some("Lonely.md")),
+        ],
+        "{data}"
+    );
+    let wanted = &data["issues"][1];
+    assert_eq!(
+        wanted["message"],
+        "`Ghost Note` doesn't exist, and 2 notes link to it"
+    );
+    assert_eq!(wanted["related"], json!(["Plan.md", "Review.md"]));
+    assert_eq!(
+        data["by_check"],
+        json!({"catalog": 1, "frontmatter": 1, "links": 1, "mentions": 1, "orphans": 2})
+    );
+    assert_eq!(data["total_issues"], 6);
+    assert_eq!(data["error_count"], 1);
+
+    // Only the checks asked for run, and the counts cover only those.
+    let links = call(&server, "validate_vault", json!({"checks": ["links"]})).await;
+    assert_eq!(links["data"]["total_issues"], 1);
+    assert_eq!(links["data"]["passed"], true);
+
+    // One note: its own issues, with each broken link on its line.
+    let plan = call(&server, "validate_vault", json!({"path": "Plan.md"})).await;
+    let categories: Vec<&str> = plan["data"]["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .map(|issue| issue["category"].as_str().expect("category"))
+        .collect();
+    assert_eq!(categories, ["frontmatter", "links"]);
+    assert_eq!(plan["data"]["issues"][1]["line"], 4);
+
+    let error = call_error(&server, "validate_vault", json!({"checks": ["typos"]})).await;
+    assert!(error.contains("unknown check `typos`"), "{error}");
+    assert!(error.contains("mentions"), "{error}");
+}

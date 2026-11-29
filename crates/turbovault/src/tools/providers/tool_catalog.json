@@ -8602,7 +8602,7 @@
       "readOnlyHint": true,
       "title": "Validate Vault"
     },
-    "description": "Check notes for problems Obsidian would trip on: frontmatter that doesn't parse, `tags`, `aliases` and `cssclasses` written the pre-1.9 way (a string, or the singular keys, which Obsidian 1.9 and later ignore), broken links and malformed content. Each issue has its severity, note, line and a suggested fix. With `path`, one note; without it, the whole vault, including any note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on), which search and the graph leave out. Run it after upgrading from an older Obsidian.",
+    "description": "Find what in the vault is broken or needs upkeep, most serious first, in one call. It checks frontmatter (a block that can't be read, or `tags`, `aliases` and `cssclasses` written the way Obsidian 1.9 dropped), links (to notes, headings or blocks that don't exist; each missing page is listed once with the notes that want it), pages past their `stale_after` or older than a source they cite, sources that are missing or that no page cites yet, links to deprecated pages and pages changed since they were verified, notes missing from their folder's index.md, notes nothing links to, and notes named in plain text without a link. Each issue has its severity, note, line where there is one, a suggested fix and the other notes involved. With `path`, one note. A note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on) is always listed.",
     "inputSchema": {
       "$defs": {
         "IssueSeverity": {
@@ -8619,6 +8619,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "checks": {
+          "description": "Which checks to run: any of `frontmatter`, `content`, `links`, `stale`, `sources`, `lifecycle`, `catalog`, `orphans` and `mentions`. Default: all of them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "limit": {
           "description": "Most issues to return. Default 50, maximum 500.",
           "format": "uint",
@@ -8732,6 +8742,12 @@
                 "null"
               ]
             },
+            "related": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "severity": {
               "type": "string"
             },
@@ -8751,6 +8767,12 @@
         },
         "ValidationPayload": {
           "properties": {
+            "by_check": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
             "critical_count": {
               "type": "integer"
             },
@@ -8783,6 +8805,7 @@
             "warning_count",
             "error_count",
             "critical_count",
+            "by_check",
             "issues"
           ],
           "type": "object"
