@@ -31,6 +31,8 @@
 //! case-insensitively like Obsidian; the move and delete paths pass
 //! [`links_in`] filtered through the link graph's own resolution, so they
 //! rewrite exactly the links the graph reported as backlinks.
+//! [`retarget_links`] picks the links written as one target and writes
+//! another in its place, which is the batch `UpdateLinks` operation.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -78,6 +80,48 @@ pub fn rewrite_wikilinks(content: &str, old_vault_path: &str, new_vault_path: &s
 pub fn wrap_wikilinks_as_stale(content: &str, deleted_vault_path: &str) -> String {
     let links = links_named(content, deleted_vault_path);
     wrap_links_as_stale(content, &links)
+}
+
+/// Re-point every link in `content` whose target is written as `old_target`
+/// at `new_target`: `[[Plan]]`, `[[Plan|shown]]`, `![[Plan#Part]]` and
+/// `[x](Plan.md)` for the target `Plan`. Only links the parser finds are
+/// touched, so the same word in prose, a heading, code or a longer link
+/// (`[[Planning Poker]]`) is left alone.
+///
+/// The targets are compared as link paths: without regard to case, to a
+/// `.md` extension or to a leading `./`. A link keeps its form: its alias,
+/// fragment, embed marker, and `.md` extension if it had one.
+pub fn retarget_links(content: &str, old_target: &str, new_target: &str) -> String {
+    let old = written_key(old_target);
+    let new_path = strip_md(new_target.trim());
+    let links: Vec<Link> = links_in(content)
+        .into_iter()
+        .filter(|link| {
+            let path = link.target.split('#').next().unwrap_or_default();
+            written_key(path) == old
+        })
+        .collect();
+    repath(content, &links, |written| {
+        (written_key(written.path) == old).then(|| {
+            let extension = if has_md_extension(written.path.trim_end()) {
+                ".md"
+            } else {
+                ""
+            };
+            format!("{new_path}{extension}")
+        })
+    })
+}
+
+/// A link path as [`retarget_links`] compares it: lowercased, with `/`
+/// separators, and without a leading `./` or a `.md` extension. A leading
+/// `/` or `../` stays, since it changes which note the path names.
+fn written_key(path: &str) -> String {
+    let mut path = path.trim().replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_string();
+    }
+    strip_md(&path).to_lowercase()
 }
 
 /// Rewrite exactly `links`, which must be spans of `content` as the parser
@@ -730,6 +774,54 @@ mod tests {
         let original = "no wikilinks here";
         let out = wrap_wikilinks_as_stale(original, "old.md");
         assert_eq!(out, original);
+    }
+
+    // ==================== retarget_links ====================
+
+    #[test]
+    fn retarget_changes_links_and_nothing_else() {
+        let note = "\
+---
+title: Planning notes
+---
+# Planning
+
+See [[Plan]] and [[Plan|the plan]]. The Plan is due Friday.
+A different note: [[Planning Poker]].
+
+```sh
+cp Plan.md backup/
+```
+";
+        let expected = note
+            .replace("[[Plan]]", "[[Roadmap]]")
+            .replace("[[Plan|the plan]]", "[[Roadmap|the plan]]");
+        assert_eq!(retarget_links(note, "Plan", "Roadmap"), expected);
+    }
+
+    #[test]
+    fn retarget_keeps_each_links_form() {
+        let note =
+            "![[plan#Goals]] [a](Plan.md) [b](./plan.md#Goals) [c](<Plan.md> \"t\") [[PLAN.md]]";
+        assert_eq!(
+            retarget_links(note, "Plan", "Road Map"),
+            "![[Road Map#Goals]] [a](Road%20Map.md) [b](Road%20Map.md#Goals) [c](<Road Map.md> \"t\") [[Road Map.md]]"
+        );
+    }
+
+    #[test]
+    fn retarget_takes_the_target_as_written() {
+        // `wiki/Plan` and `../Plan` are other paths than `Plan`, and may be
+        // other notes.
+        let note = "[[Plan]] [[wiki/Plan]] [x](../Plan.md) [y][r]\n\n[r]: Plan.md\n";
+        assert_eq!(
+            retarget_links(note, "Plan.md", "Archive/Roadmap"),
+            "[[Archive/Roadmap]] [[wiki/Plan]] [x](../Plan.md) [y][r]\n\n[r]: Archive/Roadmap.md\n"
+        );
+        assert_eq!(
+            retarget_links(note, "wiki/Plan", "Roadmap"),
+            "[[Plan]] [[Roadmap]] [x](../Plan.md) [y][r]\n\n[r]: Plan.md\n"
+        );
     }
 
     // ==================== Markdown links ====================

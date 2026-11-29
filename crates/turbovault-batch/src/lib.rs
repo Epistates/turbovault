@@ -210,19 +210,25 @@ pub enum BatchOperation {
         update_backlinks: Option<bool>,
     },
 
-    /// Update links in a note (find and replace link target).
-    /// `expected_hash` guards the source file from concurrent
-    /// modification — important when several batch ops update siblings
-    /// of the same renamed page.
+    /// In one note, re-point the links to one target at another. Only links
+    /// the parser finds are touched (wikilinks, embeds, Markdown links and
+    /// reference definitions), each keeping its alias, fragment and form;
+    /// the same text in prose, a heading or code is left alone.
+    /// `expected_hash` guards the note against a change made since it was
+    /// read.
     #[serde(rename = "UpdateLinks")]
-    #[schemars(description = "In one note, re-point every link to one target at another.")]
+    #[schemars(
+        description = "In one note, re-point every link to one target at another. Only links change; the same text elsewhere in the note is left alone."
+    )]
     UpdateLinks {
         /// Vault-relative path of the note whose links to change.
         #[schemars(description = "Vault-relative path of the note whose links to change.")]
         file: String,
-        /// The link target to replace, as written in the links, such as `Old Note`.
+        /// The link target to replace, as written in the links, such as
+        /// `Old Note` or `folder/Old Note`. Case and a `.md` extension don't
+        /// matter.
         #[schemars(
-            description = "The link target to replace, as written in the links, such as `Old Note`."
+            description = "The link target to replace, as written in the links, such as `Old Note` or `folder/Old Note`. Case and a `.md` extension don't matter."
         )]
         old_target: String,
         /// The target to put instead, such as `New Note`.

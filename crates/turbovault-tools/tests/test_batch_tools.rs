@@ -1578,3 +1578,55 @@ async fn test_batch_create_note_never_replaces_a_note() {
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
     }
 }
+
+// ==================== UpdateLinks ====================
+
+/// `UpdateLinks` re-points the links to one target at another. It was a text
+/// replace over the whole note, so re-pointing `Plan` at `Roadmap` also
+/// rewrote the title, a heading, the prose, a code block and the link to
+/// `Planning Poker`.
+#[tokio::test]
+async fn test_batch_update_links_changes_links_only() {
+    let note = "\
+---
+title: Planning notes
+---
+# Planning
+
+See [[Plan]], [[Plan|the plan]] and [the plan](Plan.md#Goals). The Plan is due Friday.
+A different note: [[Planning Poker]].
+
+```sh
+cp Plan.md backup/
+```
+";
+    let (temp_dir, manager) = setup_vault_with_files(&[
+        ("n.md", note),
+        ("Plan.md", "# Plan\n"),
+        ("Planning Poker.md", "# Poker\n"),
+    ])
+    .await;
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![BatchOperation::UpdateLinks {
+                file: "n.md".into(),
+                old_target: "Plan".into(),
+                new_target: "Roadmap".into(),
+                expected_hash: None,
+            }],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.errors);
+    let expected = note
+        .replace("[[Plan]]", "[[Roadmap]]")
+        .replace("[[Plan|the plan]]", "[[Roadmap|the plan]]")
+        .replace("(Plan.md#Goals)", "(Roadmap.md#Goals)");
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("n.md")).unwrap(),
+        expected
+    );
+}

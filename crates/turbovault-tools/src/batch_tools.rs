@@ -379,14 +379,18 @@ impl BatchTools {
                 new_target,
                 expected_hash,
             } => {
-                if old_target.is_empty() {
+                if old_target.trim().is_empty() || new_target.trim().is_empty() {
                     return Err(Error::validation_error(
-                        "UpdateLinks: old_target must not be empty (str::replace(\"\", _) would insert new_target at every character boundary)",
+                        "UpdateLinks: old_target and new_target must each name a link target, such as `Old Note`",
                     ));
                 }
                 let file = &self.stored_path(file)?;
                 let current = self.read_file(file).await?;
-                let updated = current.replace(old_target, new_target);
+                // Only links the parser finds, whose target is the old one.
+                // This was a text replace over the whole note, which also
+                // rewrote prose, headings, code and longer names.
+                let updated =
+                    crate::wikilink_rewriter::retarget_links(&current, old_target, new_target);
                 self.replace_what_was_read(plan, file, &current, updated, expected_hash.as_deref())?
             }
             BatchOperation::EditNote {

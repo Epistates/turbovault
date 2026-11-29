@@ -4222,7 +4222,7 @@
               "type": "object"
             },
             {
-              "description": "In one note, re-point every link to one target at another.",
+              "description": "In one note, re-point every link to one target at another. Only links change; the same text elsewhere in the note is left alone.",
               "properties": {
                 "expected_hash": {
                   "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
@@ -4240,7 +4240,7 @@
                   "type": "string"
                 },
                 "old_target": {
-                  "description": "The link target to replace, as written in the links, such as `Old Note`.",
+                  "description": "The link target to replace, as written in the links, such as `Old Note` or `folder/Old Note`. Case and a `.md` extension don't matter.",
                   "type": "string"
                 },
                 "type": {
