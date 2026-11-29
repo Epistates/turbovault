@@ -2321,7 +2321,7 @@
       "readOnlyHint": true,
       "title": "Search Notes"
     },
-    "description": "Find notes, ranked by relevance (BM25). Give `query` for keywords, narrow with `tags`, `frontmatter_filters` and `exclude_paths`, or give only filters to list every note that matches them. With `related_to` instead, find notes whose content resembles that note's. Each result has the path, title, a snippet, tags and links. For conditions, joins or aggregates over frontmatter use query_frontmatter_sql; for meaning rather than words, find_similar.",
+    "description": "Find notes, best match first (BM25). `query` words are matched in each note's names (title, file name, aliases), text, tags and property values, in any letter case and whatever their endings (`plans` finds `plan`), and the note named for them ranks first. Narrow with `tags`, `paths`, `exclude_paths` and `frontmatter_filters`, or give only filters to list every note they match, in path order. With `related_to` instead, find the notes that share the most distinctive words with that note. Each result has the passage that matched (`snippet`), the `line` it starts on and the `heading` it is under; `meta.pagination.total` counts every match. A plain query that matches nothing is retried with words one typo away, and a warning names them. For conditions or aggregates over frontmatter use query_frontmatter_sql; to rank notes by shared wording, find_similar.",
     "inputSchema": {
       "$defs": {
         "FrontmatterFilter": {
@@ -2355,7 +2355,7 @@
       "additionalProperties": false,
       "properties": {
         "exclude_paths": {
-          "description": "Leave out notes under these vault-relative folders or paths, such as `[\"archive/\", \"templates/\"]`.",
+          "description": "Leave out notes under these vault-relative folders, or at these exact paths, such as `[\"archive/\", \"templates/\"]`.",
           "items": {
             "type": "string"
           },
@@ -2365,7 +2365,7 @@
           ]
         },
         "frontmatter_filters": {
-          "description": "Only notes whose frontmatter matches every filter. Each filter is `{key, value}` and matches when the value contains `value`, such as `{\"key\": \"status\", \"value\": \"draft\"}`.",
+          "description": "Only notes whose frontmatter matches every filter. Each filter is `{key, value}` and matches when the property `key` holds every word of `value`, in any letter case, such as `{\"key\": \"status\", \"value\": \"draft\"}`. An empty `value` matches any note that has the property.",
           "items": {
             "$ref": "#/$defs/FrontmatterFilter"
           },
@@ -2392,15 +2392,25 @@
             "null"
           ]
         },
+        "paths": {
+          "description": "Only notes under these vault-relative folders, or at these exact paths, such as `[\"projects/\", \"people/Ada.md\"]`. With no query, this lists a folder.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "query": {
-          "description": "Words to search for, in tantivy query syntax: `\"exact phrase\"`, `+required`, `-excluded`, `title:word`. Omit (or `*`) to match every note and rank by the filters alone.",
+          "description": "Words to search for. Any of them matches, and a note with more of them, or with them side by side, ranks higher. Tantivy query syntax narrows it: `\"exact phrase\"`, `+required`, `-excluded`, and `title:word`, `content:word` or `tags:word` to look in one place. Omit (or `*`) to match every note and list by the filters alone.",
           "type": [
             "string",
             "null"
           ]
         },
         "related_to": {
-          "description": "Vault-relative path of a note: find notes whose content resembles it, instead of searching by keyword. Not combined with the other filters.",
+          "description": "Vault-relative path of a note: find the notes that share the most distinctive words with it, instead of searching by keyword. Not combined with the query or the filters.",
           "type": [
             "string",
             "null"
@@ -2415,10 +2425,10 @@
               "type": "null"
             }
           ],
-          "description": "`detailed` (default) or `concise`. Concise leaves out each result's `preview`, `outgoing_links`, `word_count` and `char_count`, keeping the path, title, score, snippet, tags and backlink count."
+          "description": "`detailed` (default) or `concise`. Concise leaves out each result's `preview`, `outgoing_links`, `word_count` and `char_count`, keeping the path, title, score, snippet, line, heading, tags and backlink count."
         },
         "tags": {
-          "description": "Only notes carrying all of these tags, without `#`, such as `[\"project\", \"active\"]`.",
+          "description": "Only notes carrying all of these tags, such as `[\"project\", \"active\"]`. A tag matches in any letter case, with or without `#`, whether it is in the note's properties or its text, and matches the tags nested under it: `project` finds `project/web`.",
           "items": {
             "type": "string"
           },
@@ -2490,6 +2500,18 @@
               "type": "integer"
             },
             "char_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "heading": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
               "type": [
                 "integer",
                 "null"

@@ -321,6 +321,16 @@ impl PageRequest {
         self.take(items, Some(total))
     }
 
+    /// The page a source cut to this request itself: `returned` items from
+    /// `offset` on, of the `total` there are.
+    fn page_of(&self, returned: usize, total: usize) -> Page {
+        self.page(
+            returned,
+            Some(total),
+            self.offset.saturating_add(returned) < total,
+        )
+    }
+
     /// Cut the array under `key` in `data` to this page. `ranked` says the
     /// array holds only the first [`Self::fetch`] items of a longer list.
     fn slice_field(&self, data: &mut serde_json::Value, key: &str, ranked: bool) -> Page {

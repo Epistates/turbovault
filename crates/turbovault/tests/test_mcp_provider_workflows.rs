@@ -1122,7 +1122,8 @@ async fn advanced_discovery_recommendations_and_sql_return_real_results() {
             .expect("advanced-search path")
             .ends_with("alpha.md")
     );
-    assert_eq!(filtered["data"][0]["tags"], json!(["seed"]));
+    // A result lists the note's tags from its properties and from its text.
+    assert_eq!(filtered["data"][0]["tags"], json!(["seed", "architecture"]));
 
     let recommendations = call(&server, "search", json!({"related_to": "alpha.md"})).await;
     assert!(
