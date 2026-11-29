@@ -230,6 +230,35 @@ async fn manage_tags_refuses_to_add_text_that_cannot_be_a_tag() {
     assert_eq!(read(&temp, "plan.md"), PLAN);
 }
 
+// ==================== write_note ====================
+
+/// A path with no extension would make a file that isn't a note, so it is
+/// refused with the fix. Any extension is written as asked.
+#[tokio::test]
+async fn write_note_refuses_a_path_with_no_extension() {
+    let (temp, server) = vault_with_notes(&[]).await;
+
+    let (text, category) = call_failure(
+        &server,
+        "write_note",
+        json!({"path": "inbox/NoExtension", "content": "# Idea\n"}),
+    )
+    .await;
+    assert_eq!(category, "invalid_input", "{text}");
+    assert!(text.contains("inbox/NoExtension.md"), "{text}");
+    assert!(!temp.path().join("inbox").exists());
+
+    for path in ["inbox/Idea.md", "inbox/Shout.MD", "inbox/data.txt"] {
+        call(
+            &server,
+            "write_note",
+            json!({"path": path, "content": "# Idea\n"}),
+        )
+        .await;
+        assert_eq!(read(&temp, path), "# Idea\n");
+    }
+}
+
 // ==================== edit_note ====================
 
 const LOG: &str = "## 2026-11-27\nShipped the importer.\n\n## 2026-11-29\nFixed the build.\n";

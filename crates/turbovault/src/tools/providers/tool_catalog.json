@@ -727,7 +727,7 @@
           ]
         },
         "path": {
-          "description": "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. Missing folders are created.",
+          "description": "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. A path with no extension is refused. Missing folders are created.",
           "type": "string"
         },
         "vault": {

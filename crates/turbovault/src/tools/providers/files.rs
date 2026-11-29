@@ -213,7 +213,7 @@ impl FileProvider {
     async fn write_note(
         &self,
         #[description(
-            "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. Missing folders are created."
+            "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. A path with no extension is refused. Missing folders are created."
         )]
         path: String,
         #[description("The markdown to write, frontmatter included if the note has any.")]
@@ -232,6 +232,14 @@ impl FileProvider {
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let write_mode = WriteMode::from_str_opt(mode.as_deref()).map_err(to_mcp_error)?;
+        // A file with no extension isn't a note: nothing indexes it, and no
+        // note tool can read it back. Another extension is the caller's
+        // explicit choice and is written as asked.
+        if std::path::Path::new(&path).extension().is_none() {
+            return Err(to_mcp_error(turbovault_core::Error::invalid_path(format!(
+                "'{path}' has no extension, so it would not be a note. Add `.md`, as in '{path}.md'."
+            ))));
+        }
         let prepared = self
             .prepare_complete_note_write(&path, commit_message, "write_note")
             .await?;
