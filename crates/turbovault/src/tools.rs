@@ -1415,6 +1415,12 @@ impl CoreToolHandler {
         let vault_path = manager.vault_path().clone();
         match AuditLog::new(&vault_path).await {
             Ok(audit_log) => {
+                // Kept under the cache root, out of the vault's reach, so a
+                // log cut short or replaced in the vault is reported.
+                let audit_log = match turbovault_audit::default_anchor_path(&vault_path) {
+                    Some(anchor) => audit_log.with_anchor(anchor),
+                    None => audit_log,
+                };
                 let audit_log = Arc::new(audit_log);
                 let retention = self
                     .multi_vault_mgr

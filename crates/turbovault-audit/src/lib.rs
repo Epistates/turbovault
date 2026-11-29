@@ -14,7 +14,8 @@ pub mod rollback;
 pub mod snapshot;
 
 pub use log::{
-    AuditContext, AuditEntry, AuditFilter, AuditLog, AuditStats, ChainVerification, OperationType,
+    AuditContext, AuditEntry, AuditFilter, AuditLog, AuditStats, ChainStatus, ChainVerification,
+    OperationType, default_anchor_path,
 };
 pub use rollback::{
     RollbackEngine, RollbackPlan, RollbackPreview, RollbackResult, UndoPlan, UndoStep,

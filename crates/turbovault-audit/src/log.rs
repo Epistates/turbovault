@@ -266,11 +266,74 @@ pub struct ChainVerification {
     /// or entries were added out of order. `None` when the chain is intact.
     ///
     /// A chain shows changes to everything but its last entry, which has no
-    /// successor to vouch for it.
+    /// successor to vouch for it. The log's anchor (see [`AuditLog::with_anchor`])
+    /// vouches for that one, and when the log no longer agrees with it this is
+    /// set too: to the line after the last when entries are missing from the
+    /// end, or to the line the anchor recorded when that line is different.
     pub broken_at: Option<usize>,
+    /// What the check found, in one word.
+    #[serde(default)]
+    pub status: ChainStatus,
+}
+
+/// What checking an audit log found:
+///
+/// - `intact`: every entry follows from the one before it, and the log agrees
+///   with its anchor.
+/// - `unverifiable`: nothing contradicts the log, but some entries carry no
+///   chain (`unchained`), so they could have been written by anyone.
+/// - `broken`: an entry doesn't follow from the one before it (`broken_at`):
+///   an entry was edited or removed.
+/// - `truncated`: the log has fewer entries than its anchor recorded:
+///   entries were removed from its end, or the log was deleted or replaced
+///   by a shorter one.
+/// - `replaced`: the entry the anchor recorded isn't in the log any more, so
+///   the log was rewritten, however consistent it is now.
+// The variants are described here: a doc comment on each would turn the
+// enum's JSON Schema from a plain `enum` into a longer `oneOf`.
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ChainStatus {
+    #[default]
+    Intact,
+    Unverifiable,
+    Broken,
+    Truncated,
+    Replaced,
 }
 
 impl ChainVerification {
+    /// Whether the log checked out: intact, every entry chained and in
+    /// agreement with the anchor.
+    pub fn is_intact(&self) -> bool {
+        self.status == ChainStatus::Intact
+    }
+
+    /// This check, held against what `anchor` recorded about the log.
+    fn against(mut self, content: &str, anchor: &Anchor) -> Self {
+        let lines = content.lines().count();
+        let mismatch = if lines < anchor.entries {
+            Some((ChainStatus::Truncated, lines + 1))
+        } else if anchor.entries > 0
+            && content
+                .lines()
+                .nth(anchor.entries - 1)
+                .is_none_or(|line| line_hash(line.as_bytes()) != anchor.last_hash)
+        {
+            Some((ChainStatus::Replaced, anchor.entries))
+        } else {
+            None
+        };
+        if let Some((status, line)) = mismatch {
+            self.status = status;
+            self.broken_at = Some(self.broken_at.map_or(line, |broken| broken.min(line)));
+        }
+        self
+    }
+
     fn of(content: &str) -> Self {
         let mut verification = Self::default();
         let mut previous = "";
@@ -290,8 +353,155 @@ impl ChainVerification {
             }
             previous = line;
         }
+        verification.status = if verification.broken_at.is_some() {
+            ChainStatus::Broken
+        } else if verification.unchained > 0 {
+            ChainStatus::Unverifiable
+        } else {
+            ChainStatus::Intact
+        };
         verification
     }
+}
+
+/// What a log's anchor records: how many entries the log had when this
+/// server last wrote or checked it, and the hash of the last one.
+///
+/// The hash chain shows an entry edited or removed in the middle of the log,
+/// but a log cut short, or replaced by another self-consistent chain, is
+/// still a valid chain. The log arrives with the vault, so anyone who wrote
+/// the vault could have done either. The anchor is kept outside the vault
+/// ([`default_anchor_path`]), where the vault's contents can't reach it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Anchor {
+    /// The vault whose log this is, so anchors of vaults that are gone can
+    /// be removed.
+    vault: PathBuf,
+    /// Lines in the log.
+    entries: usize,
+    /// [`line_hash`] of the last line (of an empty line, for an empty log).
+    last_hash: String,
+}
+
+impl Anchor {
+    /// The anchor for a log holding `content`.
+    fn of(vault: &Path, content: &str) -> Self {
+        Self {
+            vault: vault.to_path_buf(),
+            entries: content.lines().count(),
+            last_hash: line_hash(content.lines().last().unwrap_or("").as_bytes()),
+        }
+    }
+
+    /// The anchor at `path`, or `None` when there is none. One that can't be
+    /// read is reported and treated as none, so it is written afresh.
+    fn read(path: &Path) -> Option<Self> {
+        let bytes = match turbovault_core::safe_fs::read_regular_file(path, 64 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                tracing::warn!("Audit anchor {} can't be read: {error}", path.display());
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(anchor) => Some(anchor),
+            Err(error) => {
+                tracing::warn!("Audit anchor {} can't be read: {error}", path.display());
+                None
+            }
+        }
+    }
+
+    /// Write the anchor to `path`, owner-only. A new one also removes the
+    /// anchors beside it whose vault is gone.
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        turbovault_core::safe_fs::create_private_dir_all(dir)?;
+        let new = !path.exists();
+        let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        turbovault_core::write_atomic(path, &json)?;
+        restrict_to_owner(path)?;
+        if new {
+            remove_orphaned_anchors(dir, path);
+        }
+        Ok(())
+    }
+}
+
+/// Where the server keeps the anchor of `vault`'s audit log: a file under the
+/// cache root named for the vault's path, as the search index is. `None`
+/// when there's no cache root (no home directory).
+pub fn default_anchor_path(vault: &Path) -> Option<PathBuf> {
+    let root = turbovault_core::cache::VaultCache::cache_root().ok()?;
+    let key = turbovault_core::compute_hash(&vault.to_string_lossy());
+    Some(root.join("audit").join(format!("{}.json", &key[..16])))
+}
+
+/// Remove the anchors in `dir` whose vault no longer exists, sparing `keep`.
+/// Best effort: anything unreadable is left alone.
+fn remove_orphaned_anchors(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep || path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        if let Some(anchor) = Anchor::read(&path)
+            && !anchor.vault.exists()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Move the anchor at `anchor_path` on past the entry just appended, whose
+/// line is `appended`. `previous` is the line it was chained to and `file`
+/// the log, locked.
+///
+/// An anchor that no longer agrees with the log is left as it is, so the
+/// next check still reports what happened rather than vouching for it.
+fn advance_anchor(
+    anchor_path: &Path,
+    vault: &Path,
+    file: &mut std::fs::File,
+    previous: &[u8],
+    appended: &str,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let appended_hash = line_hash(appended.as_bytes());
+    let entries = match Anchor::read(anchor_path) {
+        // The usual case: the entry before this one is the one anchored.
+        Some(anchor) if anchor.last_hash == line_hash(previous) => Some(anchor.entries + 1),
+        // Read the log to see whether it only grew since (another server, or
+        // another machine syncing the vault, appended to it), and count it.
+        anchor => {
+            let mut content = String::new();
+            file.seek(SeekFrom::Start(0)).map_err(Error::io)?;
+            file.read_to_string(&mut content).map_err(Error::io)?;
+            let lines: Vec<&str> = content.lines().collect();
+            let grew = anchor.is_none_or(|anchor| {
+                anchor.entries == 0
+                    || lines
+                        .get(anchor.entries - 1)
+                        .is_some_and(|line| line_hash(line.as_bytes()) == anchor.last_hash)
+            });
+            grew.then_some(lines.len())
+        }
+    };
+    if let Some(entries) = entries {
+        Anchor {
+            vault: vault.to_path_buf(),
+            entries,
+            last_hash: appended_hash,
+        }
+        .write(anchor_path)
+        .map_err(Error::io)?;
+    }
+    Ok(())
 }
 
 /// SHA-256 of one log line, without its newline: what the next entry's
@@ -305,7 +515,14 @@ fn line_hash(line: &[u8]) -> String {
 /// Holds an exclusive lock on the file throughout, so another process
 /// appending at the same moment lands wholly before or after and the chain
 /// stays one chain, and syncs the entry to disk before returning.
-fn append_chained(path: &Path, mut entry: AuditEntry) -> Result<()> {
+///
+/// With an anchor (its path and the vault's), the anchor is moved on past
+/// the entry under the same lock; see [`advance_anchor`].
+fn append_chained(
+    path: &Path,
+    mut entry: AuditEntry,
+    anchor: Option<(&Path, &Path)>,
+) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
     let mut file = no_follow(owner_only(
@@ -359,7 +576,17 @@ fn append_chained(path: &Path, mut entry: AuditEntry) -> Result<()> {
         json.insert(0, '\n');
     }
     file.write_all(json.as_bytes()).map_err(Error::io)?;
-    file.sync_data().map_err(Error::io)
+    file.sync_data().map_err(Error::io)?;
+    if let Some((anchor_path, vault)) = anchor {
+        let appended = json.trim_matches('\n');
+        if let Err(error) = advance_anchor(anchor_path, vault, &mut file, last, appended) {
+            tracing::warn!(
+                "Audit anchor {} not updated: {error}",
+                anchor_path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Create `dir` if it is missing, and check it is a folder rather than a
@@ -389,11 +616,46 @@ fn real_dir(dir: &Path, private: bool) -> std::io::Result<()> {
     }
 }
 
+/// Check the log at `log_file` ([`AuditLog::verify`]), holding a shared lock
+/// on it so no entry is appended meanwhile. This blocks.
+fn check_log(log_file: &Path, anchor: Option<&Path>, vault: &Path) -> Result<ChainVerification> {
+    use std::io::Read;
+
+    let mut content = String::new();
+    match turbovault_core::safe_fs::open_regular_file(log_file) {
+        Ok(mut file) => {
+            file.lock_shared().map_err(Error::io)?;
+            file.read_to_string(&mut content).map_err(Error::io)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::io(error)),
+    }
+    let chain = ChainVerification::of(&content);
+    let Some(anchor_path) = anchor else {
+        return Ok(chain);
+    };
+    match Anchor::read(anchor_path) {
+        Some(recorded) => Ok(chain.against(&content, &recorded)),
+        None => {
+            if let Err(error) = Anchor::of(vault, &content).write(anchor_path) {
+                tracing::warn!(
+                    "Audit anchor {} not written: {error}",
+                    anchor_path.display()
+                );
+            }
+            Ok(chain)
+        }
+    }
+}
+
 /// Audit log manager — append-only JSONL storage
 pub struct AuditLog {
+    vault_path: PathBuf,
     audit_dir: PathBuf,
     log_file: PathBuf,
     snapshot_dir: PathBuf,
+    /// Where the log's anchor is kept, if it has one.
+    anchor: Option<PathBuf>,
     write_lock: tokio::sync::Mutex<()>,
 }
 
@@ -438,11 +700,25 @@ impl AuditLog {
         })?;
 
         Ok(Self {
+            vault_path: vault_path.to_path_buf(),
             audit_dir,
             log_file,
             snapshot_dir,
+            anchor: None,
             write_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Anchor the log at `path`, outside the vault: a record of how many
+    /// entries it has and the hash of the last, updated on every entry
+    /// recorded. [`Self::verify`] then also reports a log cut short or
+    /// replaced, which its hash chain alone can't show. A log without an
+    /// anchor at `path` yet gets one the next time it is recorded to or
+    /// checked. [`default_anchor_path`] is where the server keeps it.
+    #[must_use]
+    pub fn with_anchor(mut self, path: impl Into<PathBuf>) -> Self {
+        self.anchor = Some(path.into());
+        self
     }
 
     /// Get the snapshot directory path
@@ -461,6 +737,8 @@ impl AuditLog {
         }
         let log_file = self.log_file.clone();
         let audit_dir = self.audit_dir.clone();
+        let anchor = self.anchor.clone();
+        let vault = self.vault_path.clone();
         tokio::task::spawn_blocking(move || {
             // Checked again for a folder swapped for a symlink since `new`.
             audit_dir
@@ -473,20 +751,28 @@ impl AuditLog {
                         "Can't use the vault's .turbovault/audit folder: {error}"
                     ))
                 })?;
-            append_chained(&log_file, entry)
+            append_chained(
+                &log_file,
+                entry,
+                anchor.as_deref().map(|anchor| (anchor, vault.as_path())),
+            )
         })
         .await
         .map_err(|e| Error::Other(format!("audit write task failed: {e}")))?
     }
 
     /// Check the log's hash chain: whether any entry but the last was edited
-    /// or removed since it was recorded.
+    /// or removed since it was recorded. With an anchor
+    /// ([`Self::with_anchor`]), also whether the log was cut short or
+    /// replaced since this server last wrote or checked it; a log with no
+    /// anchor yet is checked by its chain alone and anchored as it is now.
     pub async fn verify(&self) -> Result<ChainVerification> {
-        Ok(self
-            .read_log()
-            .await?
-            .map(|content| ChainVerification::of(&content))
-            .unwrap_or_default())
+        let log_file = self.log_file.clone();
+        let anchor = self.anchor.clone();
+        let vault = self.vault_path.clone();
+        tokio::task::spawn_blocking(move || check_log(&log_file, anchor.as_deref(), &vault))
+            .await
+            .map_err(|e| Error::Other(format!("audit check task failed: {e}")))?
     }
 
     /// The log's contents, or `None` if nothing has been recorded. Only a
@@ -612,7 +898,7 @@ impl AuditLog {
         let mut chain = ChainVerification::default();
 
         if let Some(content) = self.read_log().await? {
-            chain = ChainVerification::of(&content);
+            chain = self.verify().await?;
 
             for line in content.lines() {
                 if line.trim().is_empty() {

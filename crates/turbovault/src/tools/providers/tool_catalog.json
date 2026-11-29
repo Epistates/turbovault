@@ -9184,6 +9184,16 @@
           ],
           "type": "object"
         },
+        "ChainStatus": {
+          "enum": [
+            "intact",
+            "unverifiable",
+            "broken",
+            "truncated",
+            "replaced"
+          ],
+          "type": "string"
+        },
         "ChainVerification": {
           "properties": {
             "broken_at": {
@@ -9194,6 +9204,9 @@
             },
             "entries": {
               "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/ChainStatus"
             },
             "unchained": {
               "type": "integer"
