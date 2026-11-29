@@ -646,6 +646,30 @@ async fn move_file_never_replaces_a_file_unless_asked_to_and_confirmed() {
     );
 }
 
+/// move_note is for notes. On an image it used to try to read the file as
+/// one; it now says which tool moves it.
+#[tokio::test]
+async fn move_note_points_a_file_that_is_not_a_note_at_move_file() {
+    let (vault, server) = server_with_vault().await;
+    let result = server
+        .call_tool(
+            "move_note",
+            json!({"from": "picture.png", "to": "img/picture.png"}),
+            &RequestContext::new(),
+        )
+        .await;
+    let message = match result {
+        Ok(result) => {
+            assert!(result.is_error());
+            result.first_text().unwrap_or_default().to_string()
+        }
+        Err(error) => error.to_string(),
+    };
+    assert!(message.contains("move_file"), "{message}");
+    assert!(vault.path().join("picture.png").exists());
+    assert!(!vault.path().join("img/picture.png").exists());
+}
+
 #[tokio::test]
 async fn a_batch_asks_before_it_deletes_and_a_declined_one_changes_nothing() {
     let (vault, server) = server_with_vault().await;

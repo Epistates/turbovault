@@ -516,7 +516,7 @@ impl FileProvider {
 
     /// Move or rename a note
     #[tool(
-        description = "Move or rename a note. Git-backed vaults update inbound links (wikilinks, Markdown links and canvas references) atomically by default; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. For attachments and other files, use move_file.",
+        description = "Move or rename a note. Git-backed vaults update inbound links (wikilinks, Markdown links and canvas references) atomically by default; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. Only notes: for attachments, canvases and other files, use move_file.",
         title = "Move Note",
         tags = ["write"],
         read_only = false,
@@ -556,6 +556,15 @@ impl FileProvider {
         update_backlinks: Option<bool>,
         ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
+        // Only a note is this tool's to move. A file of any other kind goes
+        // to move_file, which renames it byte for byte.
+        if !turbovault_core::is_note(std::path::Path::new(&from)) {
+            return Err(to_mcp_error(turbovault_core::Error::validation_error(
+                format!(
+                    "'{from}' isn't a note. Use move_file to move an attachment, a canvas or any other file; it updates the links to it too."
+                ),
+            )));
+        }
         let vault_name = self.get_active_vault_name().await?;
         let manager = self.get_active_vault_manager().await?;
         self.confirm_move_replacing(
