@@ -3483,8 +3483,7 @@
           },
           "required": [
             "name",
-            "path",
-            "is_default"
+            "path"
           ],
           "type": "object"
         },
@@ -3834,8 +3833,7 @@
           },
           "required": [
             "name",
-            "path",
-            "is_default"
+            "path"
           ],
           "type": "object"
         },

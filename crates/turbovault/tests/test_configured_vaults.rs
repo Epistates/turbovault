@@ -34,6 +34,28 @@ async fn start_with(args: Vec<String>, cache_home: &Path) -> Client<ChildProcess
     client
 }
 
+/// Run the binary with `args` and stdin closed, and return what it printed
+/// to stderr if it refused to start. A server that starts serves stdio until
+/// stdin closes, so it exits at once either way.
+fn startup_error(args: &[String], cache_home: &Path) -> Option<String> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_turbovault"))
+        .args(args)
+        .env("XDG_CACHE_HOME", cache_home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the binary");
+    (!output.status.success()).then(|| String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// A config file in its own temp directory.
+fn config_file(yaml: &str) -> (TempDir, Vec<String>) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("turbovault.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let args = vec!["--config".to_string(), path.display().to_string()];
+    (dir, args)
+}
+
 async fn start(vault: &Path, cache_home: &Path) -> Client<ChildProcessTransport> {
     start_with(
         vec!["--vault".to_string(), vault.display().to_string()],
@@ -107,7 +129,7 @@ async fn a_config_file_change_to_a_saved_vault_takes_effect() {
     let config_args = vec!["--config".to_string(), config_path.display().to_string()];
     let yaml = |extra: &str| {
         format!(
-            "vaults:\n  - name: notes\n    path: {}\n    is_default: true\n{extra}",
+            "vaults:\n  - name: notes\n    path: {}\n{extra}",
             vault.path().display()
         )
     };
@@ -162,4 +184,39 @@ async fn the_registry_remembers_runtime_vaults_and_the_active_one() {
         .collect();
     names.sort();
     assert_eq!(names, ["default", "extra"]);
+}
+
+/// With no active vault remembered, the configured vault marked `is_default`
+/// is active, wherever it is in the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_vault_marked_is_default_is_active_on_a_first_start() {
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let (_config, args) = config_file(&format!(
+        "vaults:\n  - name: first\n    path: {}\n  - name: second\n    path: {}\n    is_default: true\n",
+        first.path().display(),
+        second.path().display()
+    ));
+    let client = start_with(args, cache.path()).await;
+    let listed = call(&client, "list_vaults", json!({})).await;
+    assert_eq!(listed["data"]["active_vault"], "second", "{listed}");
+}
+
+/// Two vaults marked `is_default` is a configuration error naming both.
+#[test]
+fn two_vaults_marked_is_default_stop_startup() {
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let (_config, args) = config_file(&format!(
+        "vaults:\n  - name: first\n    path: {}\n    is_default: true\n  - name: second\n    path: {}\n    is_default: true\n",
+        first.path().display(),
+        second.path().display()
+    ));
+    let error = startup_error(&args, cache.path()).expect("startup is refused");
+    assert!(
+        error.contains("'first'") && error.contains("'second'") && error.contains("is_default"),
+        "{error}"
+    );
 }

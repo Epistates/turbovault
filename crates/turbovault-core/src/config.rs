@@ -185,7 +185,10 @@ pub struct VaultConfig {
     pub name: String,
     /// Path to the vault directory
     pub path: PathBuf,
-    /// Whether this is the default vault
+    /// Whether this configured vault is the one active at startup when the
+    /// registry remembers no active vault that is still registered. Optional,
+    /// default `false`; at most one configured vault may set it.
+    #[serde(default)]
     pub is_default: bool,
 
     // Optional overrides of the server's settings, for this vault only (see
@@ -626,6 +629,13 @@ mod tests {
 
     fn vault_from_yaml(yaml: &str) -> VaultConfig {
         yaml_serde::from_str(yaml).unwrap()
+    }
+
+    /// `is_default` is optional, as the documented examples write vaults.
+    #[test]
+    fn is_default_is_optional() {
+        assert!(!vault_from_yaml("name: v\npath: /v\n").is_default);
+        assert!(vault_from_yaml("name: v\npath: /v\nis_default: true\n").is_default);
     }
 
     /// `allowed_operations` reads as one name or a list, as the example

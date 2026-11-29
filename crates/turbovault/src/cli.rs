@@ -628,11 +628,29 @@ async fn configured_vaults(
         }
         vaults.push(vault);
     }
+    let marked: Vec<&str> = vaults
+        .iter()
+        .filter(|vault| vault.is_default)
+        .map(|vault| vault.name.as_str())
+        .collect();
+    if marked.len() > 1 {
+        return Err(format!(
+            "only one vault may set is_default, but {} all do",
+            marked
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    }
     Ok(vaults)
 }
 
 /// Register the configured vaults, then the saved ones they don't name, and
-/// make the vault the registry remembers active.
+/// choose the active vault: the one the registry remembers, if it's still
+/// registered, else the configured vault marked `is_default`, else the first
+/// registered.
 ///
 /// A configured vault always takes the configured settings: a saved vault of
 /// the same name, left by an earlier session, is not registered, so a changed
@@ -647,6 +665,7 @@ async fn register_vaults(
     root_policy: &VaultRootPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let vaults = server.multi_vault();
+    let mut registered: Vec<String> = Vec::new();
     for vault in &configured {
         if vault.write_backend == WriteBackend::Git
             && !turbovault_tools::VaultRepo::is_git_repo(&vault.path)
@@ -673,6 +692,7 @@ async fn register_vaults(
             .add_vault(vault.clone())
             .await
             .map_err(|error| format!("Failed to add vault '{}': {error}", vault.name))?;
+        registered.push(vault.name.clone());
     }
 
     for vault in saved {
@@ -696,20 +716,34 @@ async fn register_vaults(
         }
         let (name, path) = (vault.name.clone(), vault.path.clone());
         match vaults.add_vault(vault).await {
-            Ok(()) => tracing::info!("Restored vault '{name}' at {}", path.display()),
+            Ok(()) => {
+                tracing::info!("Restored vault '{name}' at {}", path.display());
+                registered.push(name);
+            }
             Err(error) => tracing::warn!("Couldn't restore vault '{name}': {error}"),
         }
     }
-    server.set_configured_vaults(configured.into_iter().map(|vault| vault.name));
 
-    if !remembered_active.is_empty() {
-        match vaults.set_active_vault(remembered_active).await {
-            Ok(()) => tracing::info!("Active vault: '{remembered_active}', as last time"),
-            Err(_) => tracing::info!(
-                "The vault active last time, '{remembered_active}', is no longer registered"
-            ),
-        }
+    let remembered = (!remembered_active.is_empty())
+        .then_some(remembered_active)
+        .filter(|name| registered.iter().any(|known| known == name));
+    if remembered.is_none() && !remembered_active.is_empty() {
+        tracing::info!(
+            "The vault active last time, '{remembered_active}', is no longer registered"
+        );
     }
+    let marked = configured
+        .iter()
+        .find(|vault| vault.is_default)
+        .map(|vault| vault.name.as_str());
+    if let Some(active) = remembered
+        .or(marked)
+        .or(registered.first().map(String::as_str))
+    {
+        vaults.set_active_vault(active).await?;
+        tracing::info!("Active vault: '{active}'");
+    }
+    server.set_configured_vaults(configured.into_iter().map(|vault| vault.name));
     Ok(())
 }
 
@@ -1219,6 +1253,44 @@ mod tests {
     fn absolute_vault_path_expansion_is_stable() {
         let temp = tempfile::TempDir::new().unwrap();
         assert_eq!(expand_vault_path(temp.path()).unwrap(), temp.path());
+    }
+
+    /// The active vault at startup: the one the registry remembers while it
+    /// is registered, else the configured vault marked `is_default`, else
+    /// the first registered.
+    #[tokio::test]
+    async fn the_active_vault_is_remembered_then_marked_then_first() {
+        let dirs: Vec<tempfile::TempDir> =
+            (0..3).map(|_| tempfile::TempDir::new().unwrap()).collect();
+        let vault = |name: &str, dir: usize, marked: bool| {
+            let mut builder = turbovault_core::VaultConfig::builder(name, dirs[dir].path());
+            if marked {
+                builder = builder.as_default();
+            }
+            builder.build().unwrap()
+        };
+        let active_after = |configured, saved, remembered: &'static str| async move {
+            let server = ObsidianMcpServer::new().unwrap();
+            register_vaults(
+                &server,
+                configured,
+                saved,
+                remembered,
+                &VaultRootPolicy::anywhere(),
+            )
+            .await
+            .unwrap();
+            server.multi_vault().get_active_vault().await
+        };
+
+        let configured = || vec![vault("a", 0, false), vault("b", 1, true)];
+        let saved = || vec![vault("c", 2, false)];
+        assert_eq!(active_after(configured(), saved(), "c").await, "c");
+        assert_eq!(active_after(configured(), saved(), "gone").await, "b");
+        assert_eq!(active_after(configured(), saved(), "").await, "b");
+        let unmarked = vec![vault("a", 0, false), vault("b", 1, false)];
+        assert_eq!(active_after(unmarked, saved(), "").await, "a");
+        assert_eq!(active_after(Vec::new(), saved(), "").await, "c");
     }
 
     /// A configured vault takes the place of a saved one of the same name,

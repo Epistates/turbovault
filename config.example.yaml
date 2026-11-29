@@ -22,7 +22,9 @@
 #      settings written here on every start.
 #   2. Vaults added at runtime with add_vault, restored from the registry in
 #      TurboVault's cache directory, unless a vault from step 1 has the name.
-#   The active vault is the one the registry remembers as active last time.
+#   The active vault is the one the registry remembers as active last time,
+#   if it's still registered; otherwise the vault marked `is_default: true`
+#   (optional, at most one), and otherwise the first vault registered.
 #
 # ==============================================================================
 

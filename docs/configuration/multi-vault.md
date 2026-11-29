@@ -39,6 +39,8 @@ Claude Desktop starts a new server process per conversation. TurboVault keeps a 
 
 Vaults from the config file and `--vault` (registered as `default`) are never saved to the registry. They're registered from the configuration on every start, so changing a configured vault's folder or settings takes effect on the next start, even when the registry holds a vault of the same name from an earlier session. `--vault` takes the place of a config file vault named `default`. Registry vaults fill in the names the configuration doesn't use.
 
+The active vault at startup is the one the registry remembers as active last time, if it's still registered. Otherwise it's the configured vault marked `is_default: true`, and otherwise the first vault registered: the config file's first vault, then `--vault`, then the registry's. Marking more than one vault `is_default` stops startup with an error naming them.
+
 ## Isolation
 
 Each vault has its own note cache, link graph, search index, similarity engine, audit trail and write lock. A batch and a fanout work within one vault. Removing a vault drops all of its server-side state.
