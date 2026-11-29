@@ -45,10 +45,9 @@ fn mutating_tool_descriptions_match_current_safety_contract() {
         .find(|tool| tool.name == "move_note")
         .expect("move_note descriptor");
     let move_description = move_note.description.as_deref().unwrap_or_default();
-    assert!(
-        move_description
-            .contains("update inbound links (wikilinks, Markdown links and canvas references) atomically by default")
-    );
+    assert!(move_description.contains(
+        "By default the links to it in other notes and canvases (wikilinks, embeds, Markdown links and file cards) are rewritten to follow it, on every kind of vault"
+    ));
     assert!(move_description.contains("update_backlinks=false"));
 }
 

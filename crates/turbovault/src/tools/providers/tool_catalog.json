@@ -991,7 +991,7 @@
       "readOnlyHint": false,
       "title": "Delete Note"
     },
-    "description": "Delete a note. On a Git-backed vault it refuses when other notes link to it, unless on_backlinks is `rewrite-stale-callout` (strike those links through in the same commit) or force is true (leave them broken). On a plain-folder vault force defaults to true. get_links shows what links to it. A client that supports elicitation asks the user to confirm first. A note that is not there answers not found, so if a retried delete answers not found, the note is already gone.",
+    "description": "Delete a note. When other notes or canvases link to it, it refuses unless on_backlinks is `rewrite-stale-callout` (strike those links through as part of the delete) or `force` (leave them broken), on every kind of vault. get_links shows what links to it. A client that supports elicitation asks the user to confirm first, saying how many notes link to it. A note that is not there answers not found, so if a retried delete answers not found, the note is already gone.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -1015,14 +1015,14 @@
           ]
         },
         "force": {
-          "description": "Delete even when other notes link to it, leaving their links broken. Default false on a Git-backed vault, true on a plain-folder vault.",
+          "description": "Delete even when other notes link to it, leaving their links broken; the same as on_backlinks `force`. Default false. on_backlinks, when given, decides instead.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "on_backlinks": {
-          "description": "`rewrite-stale-callout` to strike through the links to it in other notes, as part of the same delete.",
+          "description": "What to do when other notes link to it: `refuse` (the default) refuses the delete, `rewrite-stale-callout` strikes those links through as part of the delete, and `force` deletes it and leaves them broken.",
           "type": [
             "string",
             "null"
@@ -1132,7 +1132,7 @@
       "readOnlyHint": false,
       "title": "Move Note"
     },
-    "description": "Move or rename a note. Git-backed vaults update inbound links (wikilinks, Markdown links and canvas references) atomically by default; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. Only notes: for attachments, canvases and other files, use move_file.",
+    "description": "Move or rename a note. By default the links to it in other notes and canvases (wikilinks, embeds, Markdown links and file cards) are rewritten to follow it, on every kind of vault, and on a Git-backed vault the move and the rewrites are one commit; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. Only notes: for attachments, canvases and other files, use move_file.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -1167,7 +1167,7 @@
           "type": "string"
         },
         "update_backlinks": {
-          "description": "Rewrite links to the note in other notes so they follow it. Default true on a Git-backed vault, false on a plain-folder vault.",
+          "description": "Rewrite links to the note in other notes and canvases so they follow it. Default true; false leaves them pointing at the old path.",
           "type": [
             "boolean",
             "null"

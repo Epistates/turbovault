@@ -1727,20 +1727,6 @@ impl CoreToolHandler {
             .unwrap_or(false)
     }
 
-    /// write-substrate-layering M4d: true when the active vault is on the git
-    /// backend. The manager already dispatches the substrate per write; this is
-    /// only for the handlers' backend-dependent DEFAULTS (delete_note's
-    /// force-by-default, move_note's update-backlinks-by-default) which differ
-    /// by backend and must be preserved (R10).
-    async fn active_vault_is_git(&self) -> McpResult<bool> {
-        Ok(self
-            .multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map(|c| matches!(c.write_backend, WriteBackend::Git))
-            .unwrap_or(false))
-    }
-
     /// turbovault-qae.5.2: check-only half of the commit-message gate —
     /// trims/filters the caller-supplied message (whitespace-only counts as
     /// missing) and, when none remains, refuses if the active vault requires

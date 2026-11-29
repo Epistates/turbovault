@@ -438,8 +438,10 @@ async fn a_cancelled_call_stops_before_it_changes_anything() {
     );
 }
 
+/// `Notes.md` has a link to it from `projects/Plan.md`, so these deletes say
+/// what to do about it.
 fn delete_args(path: &str) -> Value {
-    json!({"path": path, "confirm_path": path})
+    json!({"path": path, "confirm_path": path, "on_backlinks": "rewrite-stale-callout"})
 }
 
 #[tokio::test]
@@ -480,11 +482,11 @@ async fn the_user_confirms_a_delete_through_the_client() {
     let requests = session.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].0, "elicitation/create");
+    let question = requests[0].1["message"].as_str().unwrap();
+    assert!(question.contains("Notes.md"), "{question}");
     assert!(
-        requests[0].1["message"]
-            .as_str()
-            .unwrap()
-            .contains("Notes.md")
+        question.contains("1 note links to it, and the links in notes will be struck through"),
+        "{question}"
     );
 }
 

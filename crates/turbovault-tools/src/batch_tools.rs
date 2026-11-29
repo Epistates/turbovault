@@ -1363,8 +1363,9 @@ fn mentions(content: &str, name: &str) -> bool {
     })
 }
 
-/// Fold a rename by case onto `plan`: one rename, with no guard on the
-/// destination, which is the source's own file and replaces nothing.
+/// Fold the move in `ends` onto `plan` as one rename, with no guard on the
+/// destination: a rename by case replaces nothing, since the destination is
+/// the source's own file, and any other caller adds the guard it needs.
 fn rename_in_place(plan: ChangePlan, ends: &MoveEnds) -> ChangePlan {
     plan.with_change(Change::Rename {
         from: ends.from.clone(),
