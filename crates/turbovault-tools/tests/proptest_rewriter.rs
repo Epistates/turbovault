@@ -3,11 +3,40 @@
 //! back restores the linking note byte for byte, a second rewrite finds
 //! nothing left to change, text outside the links is never touched, and a
 //! link in a property leaves the note's front matter readable whatever the
-//! new name holds.
+//! new name holds, and every link that meant the note before the move still
+//! resolves to it after.
+
+use std::path::{Path, PathBuf};
 
 use proptest::prelude::*;
 use turbovault_parser::parsers::link_utils::markdown_link_path;
-use turbovault_tools::wikilink_rewriter::{rewrite_wikilinks, wrap_wikilinks_as_stale};
+use turbovault_tools::wikilink_rewriter::{links_in, rewrite_wikilinks, wrap_wikilinks_as_stale};
+
+/// A note as the link graph needs it to answer for its name: a path.
+fn named(path: PathBuf) -> turbovault_core::VaultFile {
+    let metadata = turbovault_core::FileMetadata {
+        path: path.clone(),
+        size: 0,
+        created_at: 0.0,
+        modified_at: 0.0,
+        checksum: String::new(),
+        is_attachment: false,
+    };
+    turbovault_core::VaultFile::new(path, String::new(), metadata)
+}
+
+/// Every link in `content`, written in the note at `source`, mapped to the
+/// note the link graph of `notes` resolves it to.
+fn resolved(content: &str, source: &Path, notes: &[PathBuf]) -> Vec<Option<PathBuf>> {
+    let mut graph = turbovault_graph::LinkGraph::new();
+    for note in notes {
+        graph.add_file(&named(note.clone())).unwrap();
+    }
+    links_in(content)
+        .iter()
+        .map(|link| graph.resolve_from(source, &link.target).cloned())
+        .collect()
+}
 
 /// A note name: letters, digits, spaces and a dash, never empty and never
 /// starting or ending with a space (Obsidian trims those).
@@ -77,6 +106,36 @@ proptest! {
         );
         let back = rewrite_wikilinks(&moved, &new_path, &old_path);
         prop_assert_eq!(back, content);
+    }
+
+    #[test]
+    fn every_link_to_a_moved_note_still_resolves_to_it(
+        old in note_name(),
+        new in note_name(),
+        forms in prop::collection::vec(any::<u8>(), 1..6),
+        gaps in prop::collection::vec(prose(), 7),
+    ) {
+        prop_assume!(!old.eq_ignore_ascii_case(&new));
+        let mut content = gaps[0].clone();
+        for (i, form) in forms.iter().enumerate() {
+            content.push_str(&link_to(&old, "notes", *form));
+            content.push_str(&gaps[i + 1]);
+        }
+        let root = Path::new("/vault");
+        let source = root.join("index.md");
+        let old_note = root.join(format!("notes/{old}.md"));
+        let new_note = root.join(format!("archive/{new}.md"));
+
+        let before = resolved(&content, &source, &[source.clone(), old_note.clone()]);
+        prop_assert!(before.iter().all(|note| note.as_ref() == Some(&old_note)), "{:?}", before);
+
+        let moved = rewrite_wikilinks(&content, &format!("notes/{old}.md"), &format!("archive/{new}.md"));
+        let after = resolved(&moved, &source, &[source.clone(), new_note.clone()]);
+        prop_assert_eq!(after.len(), before.len(), "{}", moved);
+        prop_assert!(
+            after.iter().all(|note| note.as_ref() == Some(&new_note)),
+            "{:?} in {}", after, moved
+        );
     }
 
     #[test]
