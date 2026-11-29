@@ -103,7 +103,8 @@ pub use precondition::Precondition;
 pub use profiles::ConfigProfile;
 pub use utils::{
     PathValidator, ResolvedPath, bytes_to_lower_hex, compute_hash, compute_hash_bytes,
-    fold_link_name, is_external_target, is_note, panic_message, path_to_slash, to_json_string,
+    ensure_linkable_name, fold_link_name, is_external_target, is_note, panic_message,
+    path_to_slash, to_json_string, unlinkable_in_name,
 };
 pub use validation::{
     CompositeValidator, ContentValidator, FrontmatterValidator, LinkValidator, Severity,

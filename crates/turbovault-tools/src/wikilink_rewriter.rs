@@ -37,7 +37,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use turbovault_core::okf::normalize_link_target;
+use turbovault_core::okf::{escape_link_path, normalize_link_target, unescape_link_path};
 use turbovault_core::{Link, LinkType};
 use turbovault_parser::parsers::link_utils::{
     link_destination_end, markdown_link_path, markdown_link_target,
@@ -115,9 +115,11 @@ pub fn retarget_links(content: &str, old_target: &str, new_target: &str) -> Stri
 
 /// A link path as [`retarget_links`] compares it: lowercased, with `/`
 /// separators, and without a leading `./` or a `.md` extension. A leading
-/// `/` or `../` stays, since it changes which note the path names.
+/// `/` or `../` stays, since it changes which note the path names. A `#` a
+/// Markdown link's path carries as `%23` is read as `#`.
 fn written_key(path: &str) -> String {
-    let mut path = path.trim().replace('\\', "/");
+    let path = unescape_link_path(path.trim());
+    let mut path = path.replace('\\', "/");
     while let Some(rest) = path.strip_prefix("./") {
         path = rest.to_string();
     }
@@ -530,17 +532,19 @@ fn markdown_destination(span: &str) -> Option<(usize, usize)> {
 /// The note `path` names when read from the folder `dir`, as the lowercased,
 /// `.md`-stripped components [`parts_of`] gives a vault path.
 fn resolve_from(dir: &[&str], path: &str) -> Vec<String> {
-    let mut resolved: Vec<&str> = dir.to_vec();
+    // `dir` holds a vault path's names and `path` is a link's, which keeps a
+    // `#` in a name escaped. The folder's names are escaped to match.
+    let mut resolved: Vec<String> = dir.iter().map(|name| escape_link_path(name)).collect();
     for segment in path.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
                 resolved.pop();
             }
-            segment => resolved.push(segment),
+            segment => resolved.push(segment.to_string()),
         }
     }
-    parts_of(&resolved.join("/"))
+    normalize_link_target(&strip_md(&resolved.join("/"))).unwrap_or_default()
 }
 
 /// `target` (a vault path) as a path relative to the folder `dir`.
@@ -657,7 +661,9 @@ fn path_end(inner: &str) -> usize {
 /// A vault path as the lowercased, `.md`-stripped components the link graph
 /// resolves against.
 fn parts_of(vault_path: &str) -> Vec<String> {
-    normalize_link_target(&strip_md(vault_path)).unwrap_or_default()
+    // A `#` in a vault path is part of a name. Escaped, it isn't read as
+    // the start of a link's fragment.
+    normalize_link_target(&escape_link_path(&strip_md(vault_path))).unwrap_or_default()
 }
 
 fn has_md_extension(p: &str) -> bool {

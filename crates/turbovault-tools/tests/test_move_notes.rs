@@ -387,3 +387,113 @@ async fn renaming_to_a_name_with_a_double_quote_keeps_properties_valid() {
         "{after}"
     );
 }
+
+// ==================== Names a link can't carry ====================
+
+/// Vault-relative paths of the notes linking to `path`, sorted.
+async fn backlinks(manager: &VaultManager, path: &str) -> Vec<String> {
+    let mut sources: Vec<String> = manager
+        .get_backlinks(Path::new(path))
+        .await
+        .unwrap()
+        .iter()
+        .map(|source| manager.relative_path(source))
+        .collect();
+    sources.sort();
+    sources
+}
+
+/// `[[C# Notes]]` is the note `C` at the heading ` Notes`. A move to such a
+/// name used to re-point every link to the note at another note, or at none.
+/// It is refused, with the note and the links to it as they were.
+#[tokio::test]
+async fn a_move_to_a_name_no_link_can_carry_is_refused() {
+    const INDEX: &str = "See [[old]] and [[old|shown]].\n";
+    let (dir, manager) = vault(&[
+        ("old.md", "# Old\n"),
+        ("C.md", "# C\n"),
+        ("index.md", INDEX),
+    ])
+    .await;
+    let tools = BatchTools::new(manager.clone());
+
+    for name in [
+        "C# Notes.md",
+        "a^b.md",
+        "a|b.md",
+        "[draft].md",
+        "50%% off.md",
+    ] {
+        let error = tools
+            .move_file_with_link_updates("old.md", name, None, None, "move")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, turbovault_core::Error::ValidationError { .. }),
+            "{name}: {error}"
+        );
+        assert!(error.to_string().contains("Obsidian"), "{error}");
+
+        let batch = tools
+            .batch_execute(
+                vec![BatchOperation::MoveNote {
+                    from: "old.md".into(),
+                    to: name.into(),
+                    expected_hash: None,
+                    dest_expected_hash: None,
+                    update_backlinks: Some(false),
+                }],
+                "batch",
+            )
+            .await
+            .unwrap();
+        assert!(!batch.success, "{name}");
+    }
+
+    assert_eq!(read(&dir, "old.md"), "# Old\n");
+    assert_eq!(read(&dir, "index.md"), INDEX);
+    assert_eq!(backlinks(&manager, "old.md").await, ["index.md"]);
+    assert!(backlinks(&manager, "C.md").await.is_empty());
+}
+
+/// A note that already has such a name can still change folder: its name
+/// stays what it was, so no link gets worse.
+#[tokio::test]
+async fn a_note_with_a_name_no_wikilink_can_carry_can_still_change_folder() {
+    let (dir, manager) = vault(&[
+        ("C# Notes.md", "# C sharp\n"),
+        ("index.md", "See [notes](/C%23%20Notes.md).\n"),
+    ])
+    .await;
+
+    BatchTools::new(manager.clone())
+        .move_file_with_link_updates("C# Notes.md", "lang/C# Notes.md", None, None, "move")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read(&dir, "index.md"),
+        "See [notes](/lang/C%23%20Notes.md).\n"
+    );
+    assert_eq!(backlinks(&manager, "lang/C# Notes.md").await, ["index.md"]);
+}
+
+/// A Markdown link reaches a note with `#` in its name by writing it `%23`.
+/// The destination was percent-decoded whole and then cut at the first `#`,
+/// so the link TurboVault itself writes for `C# Notes.md` read back as a
+/// link to `C.md`.
+#[tokio::test]
+async fn a_percent_encoded_hash_is_part_of_the_note_name() {
+    let (_dir, manager) = vault(&[
+        ("C# Notes.md", "# C sharp\n\n## Part\n"),
+        ("C.md", "# C\n"),
+        (
+            "index.md",
+            "See [notes](C%23%20Notes.md) and [a part](C%23%20Notes.md#Part).\n",
+        ),
+    ])
+    .await;
+
+    assert_eq!(backlinks(&manager, "C# Notes.md").await, ["index.md"]);
+    assert!(backlinks(&manager, "C.md").await.is_empty());
+}

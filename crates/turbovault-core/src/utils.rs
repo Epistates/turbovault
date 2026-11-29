@@ -54,6 +54,41 @@ pub fn is_note(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// The first thing in `name`, a file name, that an Obsidian link can't
+/// carry, if it holds one. In a link `#` starts a heading, `^` a block and
+/// `|` the display text, `[` and `]` are the link's own brackets, and `%%`
+/// opens a comment, so `[[C# Notes]]` is the note `C` at the heading
+/// ` Notes`, not a note named `C# Notes`.
+///
+/// ```
+/// use turbovault_core::unlinkable_in_name;
+///
+/// assert_eq!(unlinkable_in_name("C# Notes.md"), Some("#"));
+/// assert_eq!(unlinkable_in_name("Plan (v2).md"), None);
+/// ```
+pub fn unlinkable_in_name(name: &str) -> Option<&'static str> {
+    ["#", "^", "|", "[", "]", "%%"]
+        .into_iter()
+        .find(|unlinkable| name.contains(unlinkable))
+}
+
+/// Refuse a path whose file name Obsidian can't link to
+/// ([`unlinkable_in_name`]): a note created or moved there could never be
+/// reached by a wikilink, and every link rewritten to follow it would point
+/// somewhere else.
+pub fn ensure_linkable_name(path: &Path) -> crate::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    match unlinkable_in_name(&name) {
+        Some(unlinkable) => Err(crate::Error::validation_error(format!(
+            "`{name}` has `{unlinkable}` in its name, and Obsidian can't link to a name holding any of # ^ | [ ] or %%: a link to it would point at another note, or at none. Choose a name without them."
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Whether a link target names something outside the vault: a URL with a
 /// scheme (`https://…`, `mailto:…`, `obsidian://…`, in any case) or a
 /// network path (`//host/file`). Everything else is a path to a file.

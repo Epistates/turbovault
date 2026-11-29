@@ -384,6 +384,9 @@ impl BatchTools {
                         "UpdateLinks: old_target and new_target must each name a link target, such as `Old Note`",
                     ));
                 }
+                // The new target is a note's name or path, written into
+                // every kind of link, so it has to be one a link can carry.
+                turbovault_core::ensure_linkable_name(Path::new(new_target.trim()))?;
                 let file = &self.stored_path(file)?;
                 let current = self.read_file(file).await?;
                 // Only links the parser finds, whose target is the old one.
@@ -836,12 +839,18 @@ impl BatchTools {
     /// Resolve the two ends of a move. Both come back as the vault stores
     /// them, so the plan, the link graph lookup and the link rewriter all
     /// name the note the same way. A destination that is the source itself
-    /// is refused.
+    /// is refused, and so is a new name Obsidian can't link to.
     fn move_ends(&self, from: &str, to: &str) -> Result<MoveEnds> {
         let from_full = self.manager.resolve_path(Path::new(from))?;
         let target = self
             .manager
             .resolve_move_target(&from_full, Path::new(to))?;
+        // A new name no link can carry would break every link rewritten to
+        // follow the file. A file that already has such a name keeps it
+        // when it only changes folder: nothing links to it that could break.
+        if target.path.file_name() != from_full.file_name() {
+            turbovault_core::ensure_linkable_name(&target.path)?;
+        }
         Ok(MoveEnds {
             from: self.manager.relative_path(&from_full),
             to: self.manager.relative_path(&target.path),

@@ -132,6 +132,59 @@ pub fn concept_id(bundle_root: &Path, path: &Path) -> String {
     s.strip_suffix(".md").unwrap_or(s).to_string()
 }
 
+/// A link path with the characters a link target reads as its own syntax
+/// written as percent escapes: `#`, which starts the fragment, as `%23`, and
+/// a `%` that would otherwise read as one of these two escapes as `%25`.
+///
+/// A link target is one string, path then `#fragment`. A Markdown link can
+/// point at a note with `#` in its name by writing it `%23`
+/// (`[x](C%23%20Notes.md)`); decoded all the way, that target would read as
+/// the note `C` at the heading ` Notes`. Keeping this one escape keeps the
+/// first `#` of a target where its fragment starts.
+/// [`unescape_link_path`] undoes it once the fragment is split off.
+///
+/// ```
+/// use turbovault_core::okf::{escape_link_path, unescape_link_path};
+///
+/// assert_eq!(escape_link_path("C# Notes.md"), "C%23 Notes.md");
+/// assert_eq!(escape_link_path("100% done.md"), "100% done.md");
+/// assert_eq!(unescape_link_path(&escape_link_path("50%23.md")), "50%23.md");
+/// ```
+pub fn escape_link_path(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for (at, c) in path.char_indices() {
+        let rest = &path[at + c.len_utf8()..];
+        match c {
+            '#' => escaped.push_str("%23"),
+            '%' if rest.starts_with("23") || rest.starts_with("25") => escaped.push_str("%25"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/// The path [`escape_link_path`] was given: `%23` read as `#` and `%25` as
+/// `%`, in one pass.
+pub fn unescape_link_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains("%2") {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut unescaped = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(at) = rest.find("%2") {
+        unescaped.push_str(&rest[..at]);
+        let (replacement, skip) = match rest.as_bytes().get(at + 2) {
+            Some(b'3') => ("#", 3),
+            Some(b'5') => ("%", 3),
+            _ => ("%2", 2),
+        };
+        unescaped.push_str(replacement);
+        rest = &rest[at + skip..];
+    }
+    unescaped.push_str(rest);
+    std::borrow::Cow::Owned(unescaped)
+}
+
 /// Normalize an OKF cross-link / citation target into the path-shaped form the
 /// link graph resolves against.
 ///
@@ -141,9 +194,10 @@ pub fn concept_id(bundle_root: &Path, path: &Path) -> String {
 ///
 /// Any `#heading` / `#^block` fragment is removed, the `.md` suffix is stripped,
 /// and the result is folded ([`crate::fold_link_name`]: lowercased, Unicode
-/// NFC) into `/`-joined path components for suffix-matching. Returns `None`
-/// for external URLs, pure anchors, or empty targets (nothing a vault file
-/// could resolve to).
+/// NFC) into `/`-joined path components for suffix-matching. A `#` that is
+/// part of the path arrives as `%23` (see [`escape_link_path`]) and is read
+/// back as `#` once the fragment is off. Returns `None` for external URLs,
+/// pure anchors, or empty targets (nothing a vault file could resolve to).
 ///
 /// # Examples
 /// ```
@@ -151,6 +205,7 @@ pub fn concept_id(bundle_root: &Path, path: &Path) -> String {
 ///
 /// assert_eq!(normalize_link_target("/tables/orders.md"), Some(vec!["tables".into(), "orders".into()]));
 /// assert_eq!(normalize_link_target("./customers.md#schema"), Some(vec!["customers".into()]));
+/// assert_eq!(normalize_link_target("C%23 Notes.md#Part"), Some(vec!["c# notes".into()]));
 /// assert_eq!(normalize_link_target("https://example.com"), None);
 /// assert_eq!(normalize_link_target("#section"), None);
 /// ```
@@ -160,11 +215,12 @@ pub fn normalize_link_target(target: &str) -> Option<Vec<String>> {
         return None;
     }
 
-    // Drop any heading/block fragment.
+    // Drop any heading/block fragment, then read a `#` the path carries.
     let path_part = target.split('#').next().unwrap_or("").trim();
     if path_part.is_empty() {
         return None;
     }
+    let path_part = unescape_link_path(path_part);
 
     let parts: Vec<String> = path_part
         .split(['/', '\\'])
@@ -438,6 +494,16 @@ mod tests {
         assert_eq!(normalize_link_target("https://example.com"), None);
         assert_eq!(normalize_link_target("#anchor"), None);
         assert_eq!(normalize_link_target(""), None);
+        // A `#` in a note's name, kept escaped so it isn't read as the
+        // start of a fragment.
+        assert_eq!(
+            normalize_link_target("C%23 Notes.md#Part"),
+            Some(vec!["c# notes".to_string()])
+        );
+        assert_eq!(
+            normalize_link_target("C# Notes.md"),
+            Some(vec!["c".to_string()])
+        );
         // Backslash separators normalize the same as `/` (consistent with concept_id).
         assert_eq!(
             normalize_link_target("\\tables\\orders.md"),
@@ -448,6 +514,26 @@ mod tests {
             normalize_link_target("Notes/Cafe\u{301}.md"),
             normalize_link_target("notes/CAF\u{c9}")
         );
+    }
+
+    #[test]
+    fn link_path_escapes_round_trip() {
+        for path in [
+            "C# Notes.md",
+            "100% done.md",
+            "50%23.md",
+            "a%25b.md",
+            "%2523 #%.md",
+            "plain.md",
+            "%2",
+        ] {
+            let escaped = escape_link_path(path);
+            assert!(!escaped.contains('#'), "{escaped}");
+            assert_eq!(unescape_link_path(&escaped), path, "{escaped}");
+        }
+        assert_eq!(escape_link_path("C# Notes.md"), "C%23 Notes.md");
+        assert_eq!(escape_link_path("50%23.md"), "50%2523.md");
+        assert_eq!(escape_link_path("100% done.md"), "100% done.md");
     }
 
     #[test]
