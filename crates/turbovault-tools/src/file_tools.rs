@@ -402,7 +402,7 @@ impl FileTools {
                     .await
             }
             WriteMode::Append => {
-                let existing = self.read_file(path).await.unwrap_or_default();
+                let existing = self.read_existing(path).await?;
                 let combined = if existing.is_empty() {
                     content.to_string()
                 } else {
@@ -414,7 +414,7 @@ impl FileTools {
                     .await
             }
             WriteMode::Prepend => {
-                let existing = self.read_file(path).await.unwrap_or_default();
+                let existing = self.read_existing(path).await?;
                 if existing.is_empty() {
                     let file_path = PathBuf::from(path);
                     return self
@@ -444,6 +444,20 @@ impl FileTools {
                     .write_file(&file_path, &combined, precondition, message)
                     .await
             }
+        }
+    }
+
+    /// The note's text for a write that adds to it, empty when there is no
+    /// note yet.
+    ///
+    /// Only a missing note reads as empty. A note that can't be read (it
+    /// isn't UTF-8, or it is over `max_file_size`) is an error: treating it
+    /// as empty made an append write the new text alone over the note.
+    async fn read_existing(&self, path: &str) -> Result<String> {
+        match self.read_file(path).await {
+            Ok(text) => Ok(text),
+            Err(Error::FileNotFound { .. }) => Ok(String::new()),
+            Err(error) => Err(error),
         }
     }
 
