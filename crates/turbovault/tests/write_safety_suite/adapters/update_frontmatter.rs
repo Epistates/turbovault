@@ -2,8 +2,9 @@
 //! `ExpectExists`, dirty-gated). Single-path → [`Op`] mold.
 //!
 //! `invoke` passes the [`Precondition`] straight to the tools-layer surface, which
-//! takes one since the qae.9.1 cutover. The precond-vs-workdir cells are still
-//! `pending` (the nbl.8 burndown).
+//! takes one since the qae.9.1 cutover. On git a dirty path refuses unless the
+//! caller proves its current bytes (`Workdir`), when an unstaged outside edit is
+//! committed first and the update goes ahead (`dirty-tree-policy.md`).
 
 use std::collections::HashMap;
 
@@ -88,44 +89,36 @@ impl Op<WireWorld> for UpdateFrontmatter {
 
 /// The **full** `update_frontmatter` matrix. In-place op → precondition axis
 /// {Exists, Head, Index, Workdir, Wrong}; desired outcomes are identical to
-/// `edit_note`'s (same matrix rows). `pending` = a cell current code gets wrong
-/// (the nbl.8 burndown), with a trial-name-derived reason; `--include-ignored` is
-/// the source of truth. The `e---u`/Untracked cells split the two backends with
-/// DIFFERENT `expected`: on git a dirty untracked tree refuses, on direct the file
-/// is merely present so `ExpectExists` is satisfied. Both values come from the CSV's
-/// `backend` column and `just wss-audit` enforces them.
+/// `edit_note`'s. With no hash the change is held to the bytes it read, so on
+/// an outside edit (`etc-u`, `e---u`) it commits that edit first and goes
+/// ahead, as `docs/write-safety-suite/dirty-tree-policy.md` says.
 const CASES: &[Case] = &[
     // ── ExpectExists (in-place default, dirty-gated) ─────────────────────────
     Case::new(P::Exists, S::Absent, O::NoFile),
     Case::new(P::Exists, S::CleanCommitted, O::Ok),
     Case::new(P::Exists, S::CommittedStaged, O::ConcurrencyError),
-    Case::new(P::Exists, S::CommittedUnstaged, O::ConcurrencyError),
+    Case::new(P::Exists, S::CommittedUnstaged, O::Ok),
     Case::new(P::Exists, S::CommittedStagedUnstaged, O::ConcurrencyError),
     Case::new(P::Exists, S::NewStaged, O::ConcurrencyError),
     Case::new(P::Exists, S::IntentToAdd, O::ConcurrencyError),
     Case::new(P::Exists, S::NewStagedUnstaged, O::ConcurrencyError),
-    // DIFFERENT `expected` per backend, straight from the CSV's `backend` column:
-    // on git `e---u` is a dirty untracked tree, so the update refuses; on direct it
-    // is merely a present file (direct is git-blind), so `ExpectExists` is satisfied
-    // and the update proceeds. Not a backend lag — do not unify them.
-    Case::new(P::Exists, S::Untracked, O::ConcurrencyError).on(Backend::Git),
-    Case::new(P::Exists, S::Untracked, O::Ok).on(Backend::Direct),
+    Case::new(P::Exists, S::Untracked, O::Ok),
     // ── ExpectBlob(HEAD) — defined iff committed ─────────────────────────────
     Case::new(P::Head, S::CleanCommitted, O::Ok),
     Case::new(P::Head, S::CommittedStaged, O::ConcurrencyError),
     Case::new(P::Head, S::CommittedUnstaged, O::ConcurrencyError),
     Case::new(P::Head, S::CommittedStagedUnstaged, O::ConcurrencyError),
     // ── ExpectBlob(INDEX) — defined iff staged ───────────────────────────────
-    Case::pending(P::Index, S::CommittedStaged, O::Ok),
+    Case::new(P::Index, S::CommittedStaged, O::ConcurrencyError),
     Case::new(P::Index, S::CommittedStagedUnstaged, O::ConcurrencyError),
-    Case::pending(P::Index, S::NewStaged, O::Ok),
+    Case::new(P::Index, S::NewStaged, O::ConcurrencyError),
     Case::new(P::Index, S::NewStagedUnstaged, O::ConcurrencyError),
     // ── ExpectBlob(WORKDIR) — proving on-disk bytes; SKIP where == HEAD/INDEX ─
-    Case::pending(P::Workdir, S::CommittedUnstaged, O::Ok),
-    Case::pending(P::Workdir, S::CommittedStagedUnstaged, O::Ok),
-    Case::pending(P::Workdir, S::IntentToAdd, O::Ok),
-    Case::pending(P::Workdir, S::NewStagedUnstaged, O::Ok),
-    Case::pending(P::Workdir, S::Untracked, O::Ok).on(Backend::Git),
+    Case::new(P::Workdir, S::CommittedUnstaged, O::Ok),
+    Case::new(P::Workdir, S::CommittedStagedUnstaged, O::ConcurrencyError),
+    Case::new(P::Workdir, S::IntentToAdd, O::ConcurrencyError),
+    Case::new(P::Workdir, S::NewStagedUnstaged, O::ConcurrencyError),
+    Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Git),
     Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Direct),
     // ── ExpectBlob(WRONG) → refuse everywhere; NoFile on absent ──────────────
     Case::new(P::Wrong, S::Absent, O::NoFile),

@@ -76,9 +76,10 @@ impl Parser {
         // Transfer results to VaultFile
         vault_file.frontmatter = result.frontmatter;
 
-        // Strip frontmatter using pulldown-cmark's byte offset (avoids redundant regex parse)
-        if result.frontmatter_end_offset > 0 {
-            vault_file.content = content[result.frontmatter_end_offset..].to_string();
+        // The note's content is its body: what follows a byte order mark and
+        // the front matter block.
+        if result.body_start > 0 {
+            vault_file.content = content[result.body_start..].to_string();
         }
 
         // Links (wikilinks, embeds, markdown links)
@@ -160,6 +161,58 @@ title: Test
         assert_eq!(result.tags.len(), 1);
         assert_eq!(result.tasks.len(), 1);
         assert_eq!(result.callouts.len(), 1);
+    }
+
+    /// A daily note: properties, then sections set off by rules, each rule
+    /// directly followed by its heading. A rule, a line of text and another
+    /// rule used to be read as a second frontmatter block, which dropped
+    /// everything above it from the note.
+    #[test]
+    fn a_note_with_ruled_sections_is_read_whole() {
+        let daily = "---\ntags: [daily]\n---\n# 2024-01-01\n\nMorning #journal [[Yesterday]]\n\n- [ ] early task\n- [/] half done\n\n> [!note] Early callout\n\n```\nexample: [[in-code]]\n```\n\n---\n## Tasks\n- [ ] write report #work\n\n---\n## Notes\nSaw [[Alice]] #people\n";
+        let file = Parser::new(PathBuf::from("/vault"))
+            .parse_file(Path::new("/vault/daily.md"), daily)
+            .unwrap();
+
+        let frontmatter = file.frontmatter.as_ref().unwrap();
+        assert_eq!(frontmatter.data.keys().collect::<Vec<_>>(), ["tags"]);
+        // The note's content is everything after its properties.
+        assert!(file.content.trim_start().starts_with("# 2024-01-01"));
+        assert!(file.content.contains("write report"));
+
+        let headings: Vec<_> = file.headings.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(headings, ["2024-01-01", "Tasks", "Notes"]);
+        let tags: Vec<_> = file.tags.iter().map(|tag| tag.name.as_str()).collect();
+        assert_eq!(tags, ["journal", "work", "people"]);
+        let links: Vec<_> = file.links.iter().map(|link| link.target.as_str()).collect();
+        assert_eq!(links, ["Yesterday", "Alice"]);
+        // A task's trailing tag is its metadata, not its text.
+        let tasks: Vec<_> = file
+            .tasks
+            .iter()
+            .map(|task| (task.status, task.content.as_str(), task.tags.as_slice()))
+            .collect();
+        assert_eq!(
+            tasks,
+            [
+                (' ', "early task", &[][..]),
+                ('/', "half done", &[][..]),
+                (' ', "write report", &["work".to_string()][..]),
+            ]
+        );
+        assert_eq!(file.callouts.len(), 1);
+    }
+
+    /// A ruled section whose lines read as `key: value` does not replace
+    /// the note's properties.
+    #[test]
+    fn a_ruled_section_does_not_replace_the_notes_properties() {
+        let note = "---\ntags: [meeting]\n---\n# Standup\n\n---\nDate: 2024-01-01\nAttendees: Ann, Bob\n---\n\nNotes\n";
+        let file = Parser::new(PathBuf::from("/vault"))
+            .parse_file(Path::new("/vault/standup.md"), note)
+            .unwrap();
+        let frontmatter = file.frontmatter.unwrap();
+        assert_eq!(frontmatter.data.keys().collect::<Vec<_>>(), ["tags"]);
     }
 
     #[test]

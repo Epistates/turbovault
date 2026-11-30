@@ -54,6 +54,98 @@ pub fn is_note(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// The first thing in `name`, a file name, that an Obsidian link can't
+/// carry, if it holds one. In a link `#` starts a heading, `^` a block and
+/// `|` the display text, `[` and `]` are the link's own brackets, and `%%`
+/// opens a comment, so `[[C# Notes]]` is the note `C` at the heading
+/// ` Notes`, not a note named `C# Notes`.
+///
+/// ```
+/// use turbovault_core::unlinkable_in_name;
+///
+/// assert_eq!(unlinkable_in_name("C# Notes.md"), Some("#"));
+/// assert_eq!(unlinkable_in_name("Plan (v2).md"), None);
+/// ```
+pub fn unlinkable_in_name(name: &str) -> Option<&'static str> {
+    ["#", "^", "|", "[", "]", "%%"]
+        .into_iter()
+        .find(|unlinkable| name.contains(unlinkable))
+}
+
+/// Refuse a path whose file name Obsidian can't link to
+/// ([`unlinkable_in_name`]): a note created or moved there could never be
+/// reached by a wikilink, and every link rewritten to follow it would point
+/// somewhere else.
+pub fn ensure_linkable_name(path: &Path) -> crate::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    match unlinkable_in_name(&name) {
+        Some(unlinkable) => Err(crate::Error::validation_error(format!(
+            "`{name}` has `{unlinkable}` in its name, and Obsidian can't link to a name holding any of # ^ | [ ] or %%: a link to it would point at another note, or at none. Choose a name without them."
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether a link target names something outside the vault: a URL with a
+/// scheme (`https://…`, `mailto:…`, `obsidian://…`, in any case) or a
+/// network path (`//host/file`). Everything else is a path to a file.
+///
+/// A scheme is a letter followed by letters, digits, `+`, `-` or `.`, as RFC
+/// 3986 defines it, and at least two characters long, so the drive letter of
+/// a Windows path such as `C:\notes\a.md` isn't one.
+///
+/// ```
+/// use turbovault_core::is_external_target;
+///
+/// assert!(is_external_target("HTTPS://example.com"));
+/// assert!(is_external_target("tel:+15550100"));
+/// assert!(is_external_target("//cdn.example.com/a.png"));
+/// assert!(!is_external_target("projects/Plan.md"));
+/// assert!(!is_external_target("C:/notes/a.md"));
+/// ```
+pub fn is_external_target(target: &str) -> bool {
+    if target.starts_with("//") {
+        return true;
+    }
+    let Some((scheme, _)) = target.split_once(':') else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// A file, folder or alias name in the form link resolution compares names
+/// in: lowercased, and in Unicode NFC.
+///
+/// A link names a note whatever its case, as in Obsidian. It also names it
+/// whichever way its accents are encoded: macOS and iCloud Drive often store
+/// `é` in a file name as `e` followed by a combining accent, while a
+/// keyboard types the single character, and the two look the same.
+///
+/// ```
+/// use turbovault_core::fold_link_name;
+///
+/// assert_eq!(fold_link_name("Projects"), "projects");
+/// // One character for the é, or an e and a combining accent.
+/// assert_eq!(fold_link_name("Caf\u{e9}"), fold_link_name("Cafe\u{301}"));
+/// ```
+pub fn fold_link_name(name: &str) -> String {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+
+    let lower = name.to_lowercase();
+    if is_nfc_quick(lower.chars()) == IsNormalized::Yes {
+        lower
+    } else {
+        lower.nfc().collect()
+    }
+}
+
 /// The content hash TurboVault hands out for a note: lowercase hex SHA-256 of
 /// its Unicode NFC form. It is the `expected_hash` a Direct-backed write
 /// checks, the hash `read_note` reports, the before/after hash on an audit

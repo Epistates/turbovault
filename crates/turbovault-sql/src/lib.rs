@@ -7,7 +7,8 @@
 //!
 //! - **`files`** — One row per markdown file with `path` + all frontmatter keys
 //! - **`tags`** — Unnested `(path, tag)` pairs from frontmatter tag arrays
-//! - **`links`** — `(source, target, link_type, is_valid)` from the vault link graph
+//! - **`links`**: `(source, target, link_type, is_valid)` for every link in
+//!   the vault link graph, with `is_valid = FALSE` for a broken one
 //!
 //! ## Example queries
 //!

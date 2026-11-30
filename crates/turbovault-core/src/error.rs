@@ -97,14 +97,16 @@ pub enum Error {
         reason: String,
     },
 
-    /// Not found in graph
-    #[error("Not found in graph: {key}")]
+    /// Something looked up by name, such as a vault, template or audit
+    /// entry, doesn't exist. `key` says what wasn't found, as a sentence.
+    #[error("{key}")]
     NotFound {
-        /// What was looked up.
+        /// What wasn't found, such as "Vault 'notes' not found".
         key: String,
     },
 
-    /// A change the vault's `allowed_operations` setting doesn't permit.
+    /// A change the vault's `allowed_operations` setting, or a rule of its own
+    /// (an immutable folder, its conventions note), doesn't permit.
     #[error("{reason}")]
     OperationNotAllowed {
         /// Which operation, on which vault.

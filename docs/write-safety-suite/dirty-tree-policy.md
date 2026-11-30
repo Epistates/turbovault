@@ -1,16 +1,66 @@
 # Dirty-tree write policy
 
-**Status:** ratified default (2026-08-14); implementation not started.
+**Status:** ratified default (2026-08-14), amended 2026-11-29 for outside edits the
+caller has read (see [Writing over an outside edit](#writing-over-an-outside-edit)).
+On the git backend a staged change anywhere refuses every write, whatever the
+precondition. An unstaged change to a path the write touches (a person editing a note
+in Obsidian, or creating one) refuses the write unless the write is based on that
+path's bytes as they are now; then the change is committed first, on its own, and the
+write lands on top. `just wss-audit` checks the matrix against the CSV. The force
+switch (`allow_blind`, `DirtyPolicy`, and the cells that exercise them under each
+setting) is not built; it is future work.
 **Scope:** the git write backend only. Direct has no index and no HEAD, so "dirty"
 is not a state it can be in — its only guard is the sha256 CAS, already expressed
 by `ExpectBlob`.
 
+## Writing over an outside edit
+
+The strict default below left a hole: a note a person had edited in the working tree
+could not be written by an agent at all. Every write to it was refused, and the error
+told the agent to re-read and retry, which could never work, since re-reading changes
+nothing on disk. An agent with no shell had no way forward.
+
+The amended contract, for a path the write touches whose working file differs from
+HEAD while nothing is staged:
+
+- **The write is based on the bytes on disk now**: its `ExpectBlob` token is the hash
+  of the working file as it is (what `read_note` returns for it), or the path is the
+  source of a rename, whose bytes move as they are. The person's change is committed
+  on its own first (`Outside edit to <path>`, authored as the vault's `git.author`),
+  then the write as a second commit on top of it. Both land with one ref move, in one
+  plan, so nothing can slip in between. The person's text is in history, and the
+  write was made knowing it.
+- **Anything else** (a token for HEAD's version, `ExpectExists`, `ExpectAbsent`,
+  `Blind`) is refused as before, with an error that says a person has uncommitted
+  changes to the note and says to read it again and pass the hash `read_note`
+  returns. The error doesn't carry that hash itself, so a write over a person's
+  edit always follows a read of it. The working tree is untouched.
+- An untracked file a person created is handled the same way: its first commit is the
+  outside edit.
+- A deleted working file (tracked in HEAD, gone from disk) is refused: there are no
+  bytes for a write to be based on.
+- A staged change still refuses everything. `git add` says "keep this, but not yet",
+  and committing it would consume the commit the person was about to make.
+
+Tools that read the note themselves and hold their write to what they read count as
+based on the bytes on disk: `edit_note`, `update_frontmatter` and `manage_tags` with no
+`expected_hash`, on their own or in a batch, apply their change to the person's text,
+so on an outside edit they commit that edit and go ahead, as they would on the direct
+backend.
+
+The outside edit's commit is authored as the repository's own `user.name` and `user.email`, since the content is the person's, with TurboVault as committer; with no identity configured, `git.author`, then TurboVault's. A vault that sets `git.commit_outside_edits: false` keeps the strict rule: every such write is refused, and the refusal says to commit or discard the edit.
+
+This reverses Option 2's rejection below for one case only, the case where the caller
+has demonstrably seen the person's change: then the commit records what was on disk
+when the agent read it, rather than fabricating a decision the person didn't make.
+
 ## Summary
 
 When an agent writes to a vault path that has uncommitted changes, TurboVault must
-decide what happens to those changes. Today the answer is implicit in the code and
-under-specified in the matrix: the write-safety suite asserts that such a write
-returns `Ok`, but asserts *nothing* about what became of the human's work.
+decide what happens to those changes. The code already refuses such a write. Until
+the strict default was written into the matrix, the write-safety suite said the
+opposite: it expected `Ok` for a proof-carrying or `Blind` write to a dirty path,
+and asserted *nothing* about what became of the human's work.
 
 The ratified answer is **strict**: a write to a dirty path is refused. `Blind` is
 the explicit force escape hatch, and is **disabled by default**. Both the policy
@@ -44,8 +94,9 @@ be replaced by the specified tree."* Every write therefore rewrites the whole
 index. This is why refusal (1) has to be repo-wide: without it, a write would
 silently discard a staged change to an unrelated path.
 
-### Why the matrix cannot currently settle the question
+### Why the matrix could not settle the question as it stood
 
+This section records the matrix as it was before the strict default was written in.
 `Outcome::Ok` asserts that the op succeeded and that the new bytes landed. It does
 not assert what happened to content that was already there. So the CSV saying
 `Blind × etc-u → Ok` is true under "the displaced edit was destroyed", "it was

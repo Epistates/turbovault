@@ -980,3 +980,824 @@ async fn test_concurrent_metadata_reads() {
         assert!(result.is_ok());
     }
 }
+
+/// `update_frontmatter` and `manage_tags` act on an existing note, so under
+/// any guard, `Blind` included, a note that isn't there is not found.
+#[tokio::test]
+async fn test_frontmatter_and_tag_edits_of_a_missing_note_are_not_found_under_any_guard() {
+    let (_temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let tools = MetadataTools::new(manager);
+
+    for guard in [
+        Precondition::Blind,
+        Precondition::ExpectExists,
+        Precondition::ExpectBlob("0".repeat(40)),
+    ] {
+        let err = tools
+            .update_frontmatter(
+                "ghost.md",
+                serde_json::Map::new(),
+                true,
+                guard.clone(),
+                "test",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, turbovault_core::Error::FileNotFound { .. }),
+            "update_frontmatter under {guard:?}: {err:?}"
+        );
+
+        let tags = ["t".to_string()];
+        let err = tools
+            .manage_tags("ghost.md", "add", Some(&tags), guard.clone(), "test")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, turbovault_core::Error::FileNotFound { .. }),
+            "manage_tags under {guard:?}: {err:?}"
+        );
+    }
+}
+
+// ==================== Front matter the reader and the writers agree on ====================
+
+/// A byte order mark comes before the frontmatter. The reader sees the
+/// block behind it, so a write has to edit that block rather than add a
+/// second one above the mark.
+#[tokio::test]
+async fn test_update_frontmatter_edits_the_block_behind_a_byte_order_mark() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    tokio::fs::write(
+        temp_dir.path().join("bom.md"),
+        "\u{feff}---\ntitle: Old\n---\n# Body\n",
+    )
+    .await
+    .unwrap();
+    let tools = MetadataTools::new(manager.clone());
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("status".to_string(), serde_json::json!("done"));
+    tools
+        .update_frontmatter("bom.md", patch, true, Precondition::Blind, "test")
+        .await
+        .unwrap();
+
+    let written = tokio::fs::read_to_string(temp_dir.path().join("bom.md"))
+        .await
+        .unwrap();
+    // One block, edited where it stands, with the mark still first.
+    assert_eq!(
+        written,
+        "\u{feff}---\ntitle: Old\nstatus: done\n---\n# Body\n"
+    );
+    let frontmatter = manager
+        .parse_file(std::path::Path::new("bom.md"))
+        .await
+        .unwrap()
+        .frontmatter
+        .unwrap();
+    assert_eq!(frontmatter.data["title"], "Old");
+    assert_eq!(frontmatter.data["status"], "done");
+}
+
+/// TOML front matter is read, not rewritten: adding YAML above it would
+/// turn the TOML block into body text.
+#[tokio::test]
+async fn test_frontmatter_writes_refuse_toml_front_matter() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let original = "+++\ntitle = \"Post\"\ntags = [\"hugo\"]\n+++\n# Body\n";
+    tokio::fs::write(temp_dir.path().join("post.md"), original)
+        .await
+        .unwrap();
+    let tools = MetadataTools::new(manager.clone());
+
+    let parsed = manager
+        .parse_file(std::path::Path::new("post.md"))
+        .await
+        .unwrap();
+    assert_eq!(parsed.frontmatter.unwrap().data["title"], "Post");
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("status".to_string(), serde_json::json!("done"));
+    let err = tools
+        .update_frontmatter("post.md", patch, true, Precondition::Blind, "test")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, turbovault_core::Error::ValidationError { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("TOML"), "{err}");
+
+    let tags = ["t".to_string()];
+    for operation in ["add", "remove"] {
+        let err = tools
+            .manage_tags(
+                "post.md",
+                operation,
+                Some(&tags),
+                Precondition::Blind,
+                "test",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("TOML"), "{operation}: {err}");
+    }
+
+    let after = tokio::fs::read_to_string(temp_dir.path().join("post.md"))
+        .await
+        .unwrap();
+    assert_eq!(after, original);
+}
+
+// ==================== Parallel changes to one note ====================
+
+/// Each call sets its own key. Every call used to merge into the same text
+/// and write the whole block, so the last write kept one key of six.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_parallel_frontmatter_updates_of_one_note_all_land() {
+    const CALLS: usize = 12;
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    std::fs::write(temp_dir.path().join("n.md"), "---\ntitle: N\n---\nBody\n").unwrap();
+    let tools = Arc::new(MetadataTools::new(manager.clone()));
+
+    let handles: Vec<_> = (0..CALLS)
+        .map(|i| {
+            let tools = Arc::clone(&tools);
+            tokio::spawn(async move {
+                let mut keys = serde_json::Map::new();
+                keys.insert(format!("key{i}"), serde_json::json!(i));
+                tools
+                    .update_frontmatter(
+                        "n.md",
+                        keys,
+                        true,
+                        Precondition::ExpectExists,
+                        "update_frontmatter n.md",
+                    )
+                    .await
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.await.unwrap().expect("every update lands");
+    }
+
+    let frontmatter = manager
+        .parse_file(std::path::Path::new("n.md"))
+        .await
+        .unwrap()
+        .frontmatter
+        .unwrap();
+    assert_eq!(frontmatter.data["title"], "N");
+    for i in 0..CALLS {
+        assert_eq!(frontmatter.data[&format!("key{i}")], i, "key{i}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_parallel_tag_adds_to_one_note_all_land() {
+    const CALLS: usize = 12;
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    std::fs::write(
+        temp_dir.path().join("n.md"),
+        "---\ntags: [seed]\n---\nBody\n",
+    )
+    .unwrap();
+    let tools = Arc::new(MetadataTools::new(manager));
+
+    let handles: Vec<_> = (0..CALLS)
+        .map(|i| {
+            let tools = Arc::clone(&tools);
+            tokio::spawn(async move {
+                tools
+                    .manage_tags(
+                        "n.md",
+                        "add",
+                        Some(&[format!("tag{i}")]),
+                        Precondition::ExpectExists,
+                        "manage_tags add n.md",
+                    )
+                    .await
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.await.unwrap().expect("every tag add lands");
+    }
+
+    let (_, listed) = tools
+        .compute_manage_tags("n.md", "list", None)
+        .await
+        .unwrap();
+    let tags: Vec<&str> = listed["frontmatter_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tag| tag.as_str())
+        .collect();
+    assert_eq!(tags.len(), CALLS + 1, "{tags:?}");
+    assert!(tags.contains(&"seed"));
+    for i in 0..CALLS {
+        assert!(
+            tags.contains(&format!("tag{i}").as_str()),
+            "tag{i}: {tags:?}"
+        );
+    }
+}
+
+/// A caller that passes the hash from its read is told when the note has
+/// changed since, and the note is left as the other writer made it.
+#[tokio::test]
+async fn test_frontmatter_and_tag_edits_with_a_stale_hash_are_refused() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("n.md");
+    std::fs::write(&path, "---\nstatus: draft\n---\nBody\n").unwrap();
+    let read_hash = manager
+        .hash_bytes(b"---\nstatus: draft\n---\nBody\n")
+        .unwrap();
+    let since = "---\nstatus: draft\n---\nBody\n\nA paragraph typed in Obsidian.\n";
+    std::fs::write(&path, since).unwrap();
+    let tools = MetadataTools::new(manager);
+
+    let mut keys = serde_json::Map::new();
+    keys.insert("status".into(), serde_json::json!("done"));
+    let error = tools
+        .update_frontmatter(
+            "n.md",
+            keys,
+            true,
+            Precondition::ExpectBlob(read_hash.clone()),
+            "update_frontmatter n.md",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, turbovault_core::Error::ConcurrencyError { .. }),
+        "got {error:?}"
+    );
+
+    let error = tools
+        .manage_tags(
+            "n.md",
+            "add",
+            Some(&["work".to_string()]),
+            Precondition::ExpectBlob(read_hash),
+            "manage_tags add n.md",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, turbovault_core::Error::ConcurrencyError { .. }),
+        "got {error:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), since);
+}
+
+// ==================== Frontmatter is edited in place ====================
+
+/// A note whose frontmatter holds what a trip through a YAML serializer
+/// changes: comments, numbers written a particular way, an empty value, a
+/// folded string, lists in two styles.
+const WRITTEN_BY_HAND: &str = "\
+---
+# reviewed quarterly
+title: \"Release plan\"   # shown in dashboards
+version: 1.10
+build: 0042
+weight: 007
+zip: \"02134\"
+phone: +15551234567
+color: 0x1F
+created: 2026-01-05
+big: 12345678901234567890
+ratio: 1e3
+empty:
+summary: >
+  line one
+  line two
+aliases: [Plan, \"Q-Plan\"]
+tags:
+  - work
+status: draft
+---
+# Body
+";
+
+fn patch(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    value.as_object().unwrap().clone()
+}
+
+/// Setting `status` used to write every key back through the serializer:
+/// the comments went, `1.10` became `1.1`, `1e3` became `1000.0`, `empty:`
+/// became `empty: null`, `007` became `'007'`, the phone number lost its
+/// `+`, the flow list became a block list and `>` became `|`.
+#[tokio::test]
+async fn test_update_frontmatter_changes_only_the_keys_it_was_given() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("plan.md");
+    std::fs::write(&path, WRITTEN_BY_HAND).unwrap();
+    let tools = MetadataTools::new(manager);
+
+    let info = tools
+        .update_frontmatter(
+            "plan.md",
+            patch(serde_json::json!({"status": "done", "owner": "Dana"})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        WRITTEN_BY_HAND.replace("status: draft\n", "status: done\nowner: Dana\n")
+    );
+    assert_eq!(info["status"], "updated");
+    assert_eq!(info["keys_set"], serde_json::json!(["status", "owner"]));
+    assert_eq!(info["keys_removed"], serde_json::json!([]));
+}
+
+/// In merge mode a `null` removes its key, as in a JSON Merge Patch. Only
+/// that entry goes; a `null` for a key the note lacks changes nothing.
+#[tokio::test]
+async fn test_update_frontmatter_null_removes_a_key_in_merge_mode() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("plan.md");
+    std::fs::write(&path, WRITTEN_BY_HAND).unwrap();
+    let tools = MetadataTools::new(manager);
+
+    let info = tools
+        .update_frontmatter(
+            "plan.md",
+            patch(serde_json::json!({"summary": null, "never_there": null})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        WRITTEN_BY_HAND.replace("summary: >\n  line one\n  line two\n", "")
+    );
+    assert_eq!(info["keys_set"], serde_json::json!([]));
+    assert_eq!(info["keys_removed"], serde_json::json!(["summary"]));
+}
+
+/// A `null` inside a nested object removes the nested key and leaves its
+/// siblings.
+#[tokio::test]
+async fn test_update_frontmatter_null_removes_a_nested_key() {
+    let (_temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let tools = MetadataTools::new(manager);
+
+    // note3.md has `nested: {field: "value", count: 42}`.
+    tools
+        .update_frontmatter(
+            "note3.md",
+            patch(serde_json::json!({"nested": {"field": null, "added": true}})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+
+    let nested = tools
+        .get_metadata_value("note3.md", "nested")
+        .await
+        .unwrap();
+    assert_eq!(
+        nested["value"],
+        serde_json::json!({"count": 42, "added": true})
+    );
+}
+
+/// With `merge: false` the frontmatter becomes exactly the keys given. A
+/// `null` there is a value, not a removal, and a key that keeps its value
+/// keeps its text.
+#[tokio::test]
+async fn test_update_frontmatter_replace_keeps_the_text_of_unchanged_keys() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("n.md");
+    std::fs::write(
+        &path,
+        "---\ntitle: \"Plan\"  # the working title\nversion: 1.10\nstatus: draft\n---\nBody\n",
+    )
+    .unwrap();
+    let tools = MetadataTools::new(manager);
+
+    let info = tools
+        .update_frontmatter(
+            "n.md",
+            patch(serde_json::json!({"title": "Plan", "status": "done", "reviewed": null})),
+            false,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "---\ntitle: \"Plan\"  # the working title\nstatus: done\nreviewed: null\n---\nBody\n"
+    );
+    assert_eq!(info["keys_set"], serde_json::json!(["status", "reviewed"]));
+    assert_eq!(info["keys_removed"], serde_json::json!(["version"]));
+}
+
+/// An update that asks for what the note already holds is not a write: the
+/// file is not touched and the call says nothing changed.
+#[tokio::test]
+async fn test_update_frontmatter_that_changes_nothing_does_not_write() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("plan.md");
+    std::fs::write(&path, WRITTEN_BY_HAND).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let tools = MetadataTools::new(manager);
+
+    for unchanged in [
+        serde_json::json!({}),
+        serde_json::json!({"status": "draft"}),
+        // `1.10` is the number 1.1.
+        serde_json::json!({"version": 1.1, "tags": ["work"]}),
+    ] {
+        let info = tools
+            .update_frontmatter(
+                "plan.md",
+                patch(unchanged.clone()),
+                true,
+                Precondition::ExpectExists,
+                "update",
+            )
+            .await
+            .unwrap();
+        assert_eq!(info["status"], "unchanged", "{unchanged}");
+        assert_eq!(info["keys_set"], serde_json::json!([]), "{unchanged}");
+    }
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), WRITTEN_BY_HAND);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+}
+
+/// A note with Windows line endings keeps them in the lines that change.
+#[tokio::test]
+async fn test_update_frontmatter_keeps_crlf_line_endings() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("crlf.md");
+    std::fs::write(
+        &path,
+        "---\r\ntitle: Plan\r\nstatus: draft\r\n---\r\nBody\r\n",
+    )
+    .unwrap();
+
+    MetadataTools::new(manager)
+        .update_frontmatter(
+            "crlf.md",
+            patch(serde_json::json!({"status": "done", "tags": ["a", "b"]})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "---\r\ntitle: Plan\r\nstatus: done\r\ntags:\r\n- a\r\n- b\r\n---\r\nBody\r\n"
+    );
+}
+
+/// The reader takes `--- ` (a fence with a trailing space) as a fence. The
+/// writer used not to, and put a second block above the first.
+#[tokio::test]
+async fn test_update_frontmatter_edits_a_block_whose_fences_have_trailing_spaces() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("fence.md");
+    std::fs::write(&path, "--- \ntitle: Trailing\ntags: [a]\n--- \nbody\n").unwrap();
+
+    let info = MetadataTools::new(manager)
+        .update_frontmatter(
+            "fence.md",
+            patch(serde_json::json!({"status": "done"})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "--- \ntitle: Trailing\ntags: [a]\nstatus: done\n--- \nbody\n"
+    );
+    assert_eq!(info["keys_set"], serde_json::json!(["status"]));
+}
+
+/// Removing a tag the note doesn't have used to rewrite the whole block and
+/// report `updated`; on a note with no `tags` it also added `tags: []`.
+#[tokio::test]
+async fn test_manage_tags_that_changes_nothing_does_not_write() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let tools = MetadataTools::new(manager);
+    let untagged = "---\ntitle: Note # the working title\nrating: 4.50\n---\nBody\n";
+    let tagged = "---\nrating: 4.50\ntags: [work, home]  # sorted by hand\n---\nBody\n";
+    std::fs::write(temp_dir.path().join("untagged.md"), untagged).unwrap();
+    std::fs::write(temp_dir.path().join("tagged.md"), tagged).unwrap();
+
+    for (note, text, operation, tag, tags_after) in [
+        ("untagged.md", untagged, "remove", "nonexistent", vec![]),
+        (
+            "tagged.md",
+            tagged,
+            "remove",
+            "nonexistent",
+            vec!["work", "home"],
+        ),
+        ("tagged.md", tagged, "add", "work", vec!["work", "home"]),
+        ("tagged.md", tagged, "add", "#home", vec!["work", "home"]),
+    ] {
+        let path = temp_dir.path().join(note);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let (write, info) = tools
+            .compute_manage_tags(note, operation, Some(&[tag.to_string()]))
+            .await
+            .unwrap();
+        assert!(write.is_none(), "{operation} {tag} on {note}: {write:?}");
+        assert_eq!(info["status"], "unchanged", "{operation} {tag} on {note}");
+        assert_eq!(info["tags"], serde_json::json!(tags_after));
+
+        let info = tools
+            .manage_tags(
+                note,
+                operation,
+                Some(&[tag.to_string()]),
+                Precondition::ExpectExists,
+                "tags",
+            )
+            .await
+            .unwrap();
+        assert_eq!(info["status"], "unchanged");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+}
+
+/// A tag change rewrites the `tags` entry and nothing else, and keeps the
+/// way the list is written: on one line, or one indented item per line.
+#[tokio::test]
+async fn test_manage_tags_changes_only_the_tags_entry() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let tools = MetadataTools::new(manager);
+
+    for (name, before, operation, tag, after) in [
+        (
+            "flow.md",
+            "---\n# keep\nrating: 4.50\ntags: [work, home]\nstatus: draft\n---\nBody\n",
+            "add",
+            "#urgent",
+            "---\n# keep\nrating: 4.50\ntags: [work, home, urgent]\nstatus: draft\n---\nBody\n",
+        ),
+        (
+            "block.md",
+            "---\nrating: 4.50\ntags:\n  - work\n  - home\nstatus: draft\n---\nBody\n",
+            "add",
+            "project/alpha",
+            "---\nrating: 4.50\ntags:\n  - work\n  - home\n  - project/alpha\nstatus: draft\n---\nBody\n",
+        ),
+        (
+            "remove.md",
+            "---\nrating: 4.50\ntags:\n  - work\n  - home\nstatus: draft\n---\nBody\n",
+            "remove",
+            "work",
+            "---\nrating: 4.50\ntags:\n  - home\nstatus: draft\n---\nBody\n",
+        ),
+        (
+            "new.md",
+            "---\nrating: 4.50\n---\nBody\n",
+            "add",
+            "work",
+            "---\nrating: 4.50\ntags:\n- work\n---\nBody\n",
+        ),
+        // The format Obsidian 1.9 stopped reading becomes the list it reads.
+        (
+            "legacy.md",
+            "---\nrating: 4.50\ntags: work, home\n---\nBody\n",
+            "add",
+            "urgent",
+            "---\nrating: 4.50\ntags:\n- work\n- home\n- urgent\n---\nBody\n",
+        ),
+    ] {
+        let path = temp_dir.path().join(name);
+        std::fs::write(&path, before).unwrap();
+        let info = tools
+            .manage_tags(
+                name,
+                operation,
+                Some(&[tag.to_string()]),
+                Precondition::ExpectExists,
+                "tags",
+            )
+            .await
+            .unwrap();
+        assert_eq!(info["status"], "updated", "{name}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{name}");
+    }
+}
+
+/// Obsidian reads a tag up to the first space and never reads digits alone
+/// as a tag. Adding either is refused, and names the tag at fault.
+#[tokio::test]
+async fn test_manage_tags_refuses_to_add_text_that_cannot_be_a_tag() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let tools = MetadataTools::new(manager);
+    let before = std::fs::read_to_string(temp_dir.path().join("note1.md")).unwrap();
+
+    for bad in ["two words", "tab\tbed", "1984", "#2024", "", "#"] {
+        let error = tools
+            .manage_tags(
+                "note1.md",
+                "add",
+                Some(&["fine".to_string(), bad.to_string()]),
+                Precondition::ExpectExists,
+                "tags",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, turbovault_core::Error::ValidationError { .. }),
+            "{bad:?}: {error:?}"
+        );
+        assert!(error.to_string().contains("can't be a tag"), "{error}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("note1.md")).unwrap(),
+        before
+    );
+
+    // A tag that only looks odd is fine, and a tag that can't be one can
+    // still be taken out of a list it got into.
+    for good in ["y1984", "project/alpha", "in-progress", "日記"] {
+        tools
+            .manage_tags(
+                "note1.md",
+                "add",
+                Some(&[good.to_string()]),
+                Precondition::ExpectExists,
+                "tags",
+            )
+            .await
+            .unwrap();
+    }
+    std::fs::write(
+        temp_dir.path().join("odd.md"),
+        "---\ntags: [work, \"1984\"]\n---\n",
+    )
+    .unwrap();
+    let info = tools
+        .manage_tags(
+            "odd.md",
+            "remove",
+            Some(&["1984".to_string()]),
+            Precondition::ExpectExists,
+            "tags",
+        )
+        .await
+        .unwrap();
+    assert_eq!(info["tags"], serde_json::json!(["work"]));
+}
+
+/// In a batch, a tag op that changes nothing is still an op that succeeds:
+/// the note goes into the plan as it is, so the batch lands and the note's
+/// text is what it was.
+#[tokio::test]
+async fn test_a_batch_tag_op_that_changes_nothing_succeeds_and_leaves_the_note() {
+    use turbovault_tools::{BatchOperation, BatchTools};
+
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let text = "---\nrating: 4.50\ntags: [work, home]  # sorted by hand\n---\nBody\n";
+    for name in ["added.md", "removed.md"] {
+        std::fs::write(temp_dir.path().join(name), text).unwrap();
+    }
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![
+                BatchOperation::ManageTags {
+                    path: "added.md".to_string(),
+                    operation: "add".to_string(),
+                    tags: vec!["work".to_string()],
+                    expected_hash: None,
+                },
+                BatchOperation::ManageTags {
+                    path: "removed.md".to_string(),
+                    operation: "remove".to_string(),
+                    tags: vec!["nonexistent".to_string()],
+                    expected_hash: None,
+                },
+            ],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{result:?}");
+    for name in ["added.md", "removed.md"] {
+        assert_eq!(
+            std::fs::read_to_string(temp_dir.path().join(name)).unwrap(),
+            text,
+            "{name}"
+        );
+    }
+}
+
+/// Frontmatter and tag changes report the note's hash afterwards, whether
+/// or not they wrote, so the next change can be held to it without a read.
+#[tokio::test]
+async fn test_frontmatter_and_tag_changes_return_the_hash_a_read_would_report() {
+    let (temp_dir, manager) = setup_test_vault_with_metadata().await;
+    let path = temp_dir.path().join("n.md");
+    std::fs::write(&path, "---\nstatus: draft\ntags: [work]\n---\nBody\n").unwrap();
+    let tools = MetadataTools::new(manager.clone());
+    let hash_on_disk = || manager.hash_bytes(&std::fs::read(&path).unwrap()).unwrap();
+
+    let updated = tools
+        .update_frontmatter(
+            "n.md",
+            patch(serde_json::json!({"status": "done"})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["status"], "updated");
+    assert_eq!(updated["hash"], hash_on_disk());
+
+    // Held to the hash the last change returned.
+    let tagged = tools
+        .manage_tags(
+            "n.md",
+            "add",
+            Some(&["urgent".to_string()]),
+            Precondition::ExpectBlob(updated["hash"].as_str().unwrap().to_string()),
+            "tags",
+        )
+        .await
+        .unwrap();
+    assert_eq!(tagged["status"], "updated");
+    assert_eq!(tagged["hash"], hash_on_disk());
+    assert_ne!(tagged["hash"], updated["hash"]);
+
+    // A call that changes nothing reports the hash the note has.
+    let unchanged = tools
+        .update_frontmatter(
+            "n.md",
+            patch(serde_json::json!({"status": "done"})),
+            true,
+            Precondition::ExpectExists,
+            "update",
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged["status"], "unchanged");
+    assert_eq!(unchanged["hash"], tagged["hash"]);
+    let unchanged = tools
+        .manage_tags(
+            "n.md",
+            "remove",
+            Some(&["nonexistent".to_string()]),
+            Precondition::ExpectExists,
+            "tags",
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged["status"], "unchanged");
+    assert_eq!(unchanged["hash"], tagged["hash"]);
+
+    // The compute variants report the hash the note will have once their
+    // content is written.
+    let (content, info) = tools
+        .compute_update_frontmatter(
+            "n.md",
+            patch(serde_json::json!({"status": "archived"})),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        info["hash"],
+        manager.hash_bytes(content.as_bytes()).unwrap()
+    );
+}

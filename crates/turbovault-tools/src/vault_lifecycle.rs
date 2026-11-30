@@ -89,49 +89,18 @@ impl VaultLifecycleTools {
         write_backend: WriteBackend,
         backend_opts: Option<VaultGitConfig>,
     ) -> Result<VaultInfo> {
-        // Validation: name format
-        if name.is_empty() {
-            return Err(Error::validation_error(
-                "Vault name cannot be empty".to_string(),
-            ));
-        }
-
-        if name.contains(' ') {
-            return Err(Error::validation_error(
-                "Vault name cannot contain spaces".to_string(),
-            ));
-        }
-
-        if name.len() > 64 {
-            return Err(Error::validation_error(
-                "Vault name too long (max 64 chars)".to_string(),
-            ));
-        }
-
-        // Check if already registered
-        if self.multi_manager.vault_exists(name).await {
-            return Err(Error::validation_error(format!(
-                "Vault '{}' already registered",
-                name
-            )));
-        }
-
-        if let Some(template) = template
-            && !matches!(template, "default" | "research" | "team")
-        {
-            return Err(Error::validation_error(format!(
-                "Unknown template: {} (supported: default, research, team)",
-                template
-            )));
-        }
-
-        // Expand tilde and convert to absolute path, then check it against
-        // the root policy before anything is created there.
-        let expanded_path = self.root_policy.check(&Self::expand_path(path)?)?;
-
-        // Build the config before touching the filesystem: a rejected backend
-        // selection must not leave a half-created vault directory behind.
-        let mut config = Self::build_config(name, &expanded_path, write_backend, backend_opts)?;
+        // Everything that can refuse the request is checked before anything
+        // is created, so a refused one leaves no half-made vault directory.
+        let expanded_path = self
+            .check_registration(
+                name,
+                path,
+                true,
+                template,
+                write_backend,
+                backend_opts.as_ref(),
+            )
+            .await?;
 
         // If path doesn't exist, create it
         if !expanded_path.exists() {
@@ -146,12 +115,13 @@ impl VaultLifecycleTools {
                 expanded_path.display()
             )));
         }
+
         // Register the directory as it now resolves, the way an existing
         // vault's path is registered.
         let expanded_path = expanded_path
             .canonicalize()
             .map_err(|e| Error::invalid_path(format!("Failed to resolve path: {}", e)))?;
-        config.path = expanded_path.clone();
+        let config = Self::build_config(name, &expanded_path, write_backend, backend_opts)?;
 
         // Create .obsidian directory (marks directory as Obsidian vault)
         let obsidian_dir = expanded_path.join(".obsidian");
@@ -194,57 +164,16 @@ impl VaultLifecycleTools {
         write_backend: WriteBackend,
         backend_opts: Option<VaultGitConfig>,
     ) -> Result<VaultInfo> {
-        // Validation: name format
-        if name.is_empty() || name.contains(' ') {
-            return Err(Error::validation_error(
-                "Invalid vault name (cannot be empty or contain spaces)".to_string(),
-            ));
-        }
-
-        // Check if already registered
-        if self.multi_manager.vault_exists(name).await {
-            return Err(Error::validation_error(format!(
-                "Vault '{}' already registered",
-                name
-            )));
-        }
-
-        // Expand tilde and convert to absolute path, then check it against
-        // the root policy first, so a refused path's existence isn't revealed
-        // either.
-        let expanded_path = self.root_policy.check(&Self::expand_path(path)?)?;
-
-        // Registration is intentionally distinct from creation: a typoed path
-        // must not silently become a new empty vault.
-        if !expanded_path.exists() {
-            return Err(Error::invalid_path(format!(
-                "Vault path does not exist: {}. Use create_vault to create a new vault.",
-                expanded_path.display()
-            )));
-        }
-
-        if !expanded_path.is_dir() {
-            return Err(Error::invalid_path(format!(
-                "Path is not a directory: {}",
-                expanded_path.display()
-            )));
-        }
-
-        // The mirror of `direct_over_git_repo_warning`: asking for the git
-        // backend over a directory that is not a repository. Registration would
-        // succeed and then every write would fail, far enough from this call
-        // that the two are hard to connect. Checked here rather than in
-        // `build_config` because `create_vault` legitimately runs that before
-        // the directory exists.
-        if write_backend == WriteBackend::Git
-            && let Err(error) = VaultRepo::open(&expanded_path)
-        {
-            return Err(Error::config_error(format!(
-                "Vault '{name}' requested write_backend=git, but {} is not a git repository: {error}. \
-                 Run `git init` there, or register it with write_backend=direct.",
-                expanded_path.display()
-            )));
-        }
+        let expanded_path = self
+            .check_registration(
+                name,
+                path,
+                false,
+                None,
+                write_backend,
+                backend_opts.as_ref(),
+            )
+            .await?;
 
         // Create vault config
         let config = Self::build_config(name, &expanded_path, write_backend, backend_opts)?;
@@ -254,6 +183,122 @@ impl VaultLifecycleTools {
 
         // Return vault info
         self.get_vault_info(name).await
+    }
+
+    /// Check everything [`Self::create_vault`] (`create`) or
+    /// [`Self::add_vault_from_path`] would refuse, without registering or
+    /// creating anything, and return the folder the vault would be at. A
+    /// caller that asks the user before registering checks first, so a
+    /// request that would be refused is never put to the user.
+    ///
+    /// Refused: a name that is empty, has spaces or is longer than 64
+    /// characters, or is already registered; an unknown `template`; a path
+    /// the root policy refuses (checked before the folder is looked at, so a
+    /// refused path's existence isn't revealed); a folder that isn't a
+    /// directory, or, without `create`, doesn't exist or isn't a Git
+    /// repository when `write_backend` is Git; and `backend_opts` for a
+    /// backend that has none.
+    pub async fn check_registration(
+        &self,
+        name: &str,
+        path: &Path,
+        create: bool,
+        template: Option<&str>,
+        write_backend: WriteBackend,
+        backend_opts: Option<&VaultGitConfig>,
+    ) -> Result<PathBuf> {
+        if name.is_empty() {
+            return Err(Error::validation_error(
+                "Vault name cannot be empty".to_string(),
+            ));
+        }
+        if name.contains(' ') {
+            return Err(Error::validation_error(
+                "Vault name cannot contain spaces".to_string(),
+            ));
+        }
+        if name.len() > 64 {
+            return Err(Error::validation_error(
+                "Vault name too long (max 64 chars)".to_string(),
+            ));
+        }
+        if self.multi_manager.vault_exists(name).await {
+            return Err(Error::validation_error(format!(
+                "Vault '{}' already registered",
+                name
+            )));
+        }
+        if let Some(template) = template
+            && !matches!(template, "default" | "research" | "team")
+        {
+            return Err(Error::validation_error(format!(
+                "Unknown template: {} (supported: default, research, team)",
+                template
+            )));
+        }
+
+        // Expand tilde and convert to absolute path, then check it against
+        // the root policy first, so a refused path's existence isn't revealed
+        // either.
+        let expanded_path = self.root_policy.check(&Self::expand_path(path)?)?;
+
+        if expanded_path.exists() && !expanded_path.is_dir() {
+            return Err(Error::invalid_path(format!(
+                "Path is not a directory: {}",
+                expanded_path.display()
+            )));
+        }
+        // Registration is intentionally distinct from creation: a typoed path
+        // must not silently become a new empty vault.
+        if !create && !expanded_path.exists() {
+            return Err(Error::invalid_path(format!(
+                "Vault path does not exist: {}. To make a new vault there, call add_vault \
+                 again with create: true",
+                expanded_path.display()
+            )));
+        }
+
+        Self::ensure_not_inside_a_ruled_vault(&expanded_path)?;
+
+        // The mirror of `direct_over_git_repo_warning`: asking for the git
+        // backend over a directory that is not a repository. Registration would
+        // succeed and then every write would fail, far enough from this call
+        // that the two are hard to connect. Not checked when creating, as the
+        // directory may not exist yet.
+        if !create
+            && write_backend == WriteBackend::Git
+            && let Err(error) = VaultRepo::open(&expanded_path)
+        {
+            return Err(Error::config_error(format!(
+                "Vault '{name}' requested write_backend=git, but {} is not a git repository: {error}. \
+                 Run `git init` there, or register it with write_backend=direct.",
+                expanded_path.display()
+            )));
+        }
+
+        Self::check_backend_selection(write_backend, backend_opts)?;
+        Ok(expanded_path)
+    }
+
+    /// Refuse a folder inside a vault that has rules of its own
+    /// (`.turbovault.yaml`). Its files would otherwise be notes of a vault
+    /// with no rules, a way round them.
+    fn ensure_not_inside_a_ruled_vault(path: &Path) -> Result<()> {
+        let Some(outer) = path.ancestors().skip(1).find(|ancestor| {
+            ancestor
+                .join(turbovault_vault::VAULT_POLICY_FILE)
+                .symlink_metadata()
+                .is_ok()
+        }) else {
+            return Ok(());
+        };
+        Err(Error::validation_error(format!(
+            "{} is inside {}, a vault with rules of its own ({}), so it can't be registered as a vault by itself. Register {} instead",
+            path.display(),
+            outer.display(),
+            turbovault_vault::VAULT_POLICY_FILE,
+            outer.display()
+        )))
     }
 
     /// turbovault-kdq: the single place a runtime-registered vault's config is
@@ -272,17 +317,7 @@ impl VaultLifecycleTools {
         write_backend: WriteBackend,
         backend_opts: Option<VaultGitConfig>,
     ) -> Result<VaultConfig> {
-        // The direct backend has no options. Accepting the pair and dropping
-        // them would hand back a vault without the settings the caller asked
-        // for, with no signal at all — so refuse, and name both values so the
-        // caller can see which of the two to change.
-        if write_backend == WriteBackend::Direct && backend_opts.is_some() {
-            return Err(Error::validation_error(
-                "backend_opts was supplied with write_backend=direct, which has no backend \
-                 options: pass write_backend=git to use them, or omit backend_opts"
-                    .to_string(),
-            ));
-        }
+        Self::check_backend_selection(write_backend, backend_opts.as_ref())?;
         let mut builder = VaultConfig::builder(name, path).write_backend(write_backend);
         if let Some(backend_opts) = backend_opts {
             builder = builder.git(backend_opts);
@@ -294,6 +329,25 @@ impl VaultLifecycleTools {
             tracing::warn!("{warning}");
         }
         Ok(config)
+    }
+
+    /// Refuse backend options for a backend that has none. The direct
+    /// backend has no options. Accepting the pair and dropping them would
+    /// hand back a vault without the settings the caller asked for, with no
+    /// signal at all, so refuse, and name both values so the caller can see
+    /// which of the two to change.
+    fn check_backend_selection(
+        write_backend: WriteBackend,
+        backend_opts: Option<&VaultGitConfig>,
+    ) -> Result<()> {
+        if write_backend == WriteBackend::Direct && backend_opts.is_some() {
+            return Err(Error::validation_error(
+                "backend_opts was supplied with write_backend=direct, which has no backend \
+                 options: pass write_backend=git to use them, or omit backend_opts"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// List all registered vaults

@@ -49,43 +49,57 @@ impl ScanSpec {
     /// through a symlinked folder) would be reported deleted by every sweep
     /// and never settle.
     pub(super) fn admits(&self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.root) else {
-            return false;
-        };
+        let admitted = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| self.admits_extension(ext));
+        admitted
+            && self
+                .reaches(path)
+                .is_some_and(|metadata| metadata.is_file() && metadata.len() <= self.max_file_size)
+    }
+
+    /// Whether `path` is a file [`Self::walk`] would list among the vault's
+    /// attachments ([`Walked::into_notes_and_attachments`]): the same test, for
+    /// one path.
+    pub(super) fn holds_attachment(&self, path: &Path) -> bool {
+        !is_note(path)
+            && self.reaches(path).is_some_and(|metadata| {
+                metadata.is_file() || (metadata.is_symlink() && links_to_file(path))
+            })
+    }
+
+    /// What is at `path`, itself and not what it links to, when the walk
+    /// would get there: inside the root, under no excluded or protected
+    /// name, and through real folders only.
+    fn reaches(&self, path: &Path) -> Option<std::fs::Metadata> {
+        let relative = path.strip_prefix(&self.root).ok()?;
         let mut current = self.root.clone();
         let mut components = relative.components().peekable();
         while let Some(component) = components.next() {
             let std::path::Component::Normal(part) = component else {
-                return false;
+                return None;
             };
-            let Some(name) = part.to_str() else {
-                return false;
-            };
+            let name = part.to_str()?;
             if PROTECTED_COMPONENTS.contains(&name) || self.excluded.contains(name) {
-                return false;
+                return None;
             }
             current.push(part);
             // Not followed, as in the walk.
-            let Ok(metadata) = std::fs::symlink_metadata(&current) else {
-                return false;
-            };
-            if components.peek().is_some() {
-                if !metadata.is_dir() {
-                    return false;
-                }
-                continue;
+            let metadata = std::fs::symlink_metadata(&current).ok()?;
+            if components.peek().is_none() {
+                return Some(metadata);
             }
-            let admitted = current
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| self.admits_extension(ext));
-            return metadata.is_file() && admitted && metadata.len() <= self.max_file_size;
+            if !metadata.is_dir() {
+                return None;
+            }
         }
-        false
+        None
     }
 
     /// Walk the vault and return every note the configuration admits, carrying
-    /// the `(size, mtime)` the walk had to read anyway.
+    /// the `(size, mtime)` the walk had to read anyway, and beside them the
+    /// path of every other file it passed.
     ///
     /// Symlinks are never followed, as directories or as notes. A vault is a
     /// directory of files the operator owns, and a link inside it can point
@@ -93,13 +107,16 @@ impl ScanSpec {
     /// memory, or outside the vault root, which would pull content into the
     /// index that `resolve_path` refuses to hand out. Skipping them keeps the
     /// walk terminating and keeps discovery inside the boundary the read and
-    /// write paths already enforce.
+    /// write paths already enforce. A link to a file is still listed among
+    /// the other files, unless it is named like a note: the listing says
+    /// only that a note can embed it, and nothing reads through it.
     ///
     /// [`PROTECTED_COMPONENTS`] is skipped alongside the configured exclusions:
     /// `.turbovault/` is TurboVault's own audit trail and snapshot store, not
     /// vault content, and walking it is pure cost on every pass.
-    pub(super) fn walk(&self) -> Result<Vec<ScannedNote>> {
+    pub(super) fn walk(&self) -> Result<Walked> {
         let mut notes = Vec::new();
+        let mut others = Vec::new();
         let mut stack = vec![self.root.clone()];
 
         while let Some(dir) = stack.pop() {
@@ -132,7 +149,11 @@ impl ScanSpec {
                     continue;
                 }
                 if !file_type.is_file() {
-                    continue; // symlinks, fifos, sockets, devices
+                    // Fifos, sockets and devices are nothing a note links to.
+                    if file_type.is_symlink() && !is_note(&path) && links_to_file(&path) {
+                        others.push(path);
+                    }
+                    continue;
                 }
 
                 let admitted = path
@@ -140,6 +161,7 @@ impl ScanSpec {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| self.admits_extension(ext));
                 if !admitted {
+                    others.push(path);
                     continue;
                 }
 
@@ -147,6 +169,7 @@ impl ScanSpec {
                     continue;
                 };
                 if metadata.len() > self.max_file_size {
+                    others.push(path);
                     continue;
                 }
                 notes.push(ScannedNote {
@@ -157,7 +180,42 @@ impl ScanSpec {
             }
         }
 
-        Ok(notes)
+        Ok(Walked { notes, others })
+    }
+}
+
+/// Whether the symlink at `path` leads to a file.
+fn links_to_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|target| target.is_file())
+}
+
+/// What [`ScanSpec::walk`] found.
+pub(super) struct Walked {
+    /// The files the configuration admits (by extension, up to
+    /// `max_file_size`), with the metadata the walk read.
+    pub(super) notes: Vec<ScannedNote>,
+    /// Every other file in the vault: an image, a PDF, a note too large to
+    /// index. Paths only, since nothing reads them.
+    pub(super) others: Vec<PathBuf>,
+}
+
+impl Walked {
+    /// The admitted files, and the vault's files that are not notes,
+    /// admitted or not: what the link graph resolves a link against once no
+    /// note answers to it ([`LinkGraph::set_attachments`]).
+    pub(super) fn into_notes_and_attachments(self) -> (Vec<ScannedNote>, HashSet<PathBuf>) {
+        let mut attachments: HashSet<PathBuf> = self
+            .others
+            .into_iter()
+            .filter(|path| !is_note(path))
+            .collect();
+        attachments.extend(
+            self.notes
+                .iter()
+                .filter(|note| !is_note(&note.path))
+                .map(|note| note.path.clone()),
+        );
+        (self.notes, attachments)
     }
 }
 
@@ -358,13 +416,18 @@ pub(super) fn parse_reads(
     (parsed, skipped)
 }
 
-/// The note cache and link graph for a vault, from its parsed notes.
+/// The note cache and link graph for the vault at `root`, from its parsed
+/// notes and the listing of its other files.
 ///
 /// Two passes: every note is added to the graph before any link is resolved,
-/// so a link finds its target regardless of scan order.
-pub(super) fn build_index(parsed: Vec<ParsedNote>) -> (HashMap<PathBuf, CacheEntry>, LinkGraph) {
+/// so each link is resolved once, against the whole vault.
+pub(super) fn build_index(
+    root: PathBuf,
+    parsed: Vec<ParsedNote>,
+    attachments: HashSet<PathBuf>,
+) -> (HashMap<PathBuf, CacheEntry>, LinkGraph) {
     let mut cache = HashMap::with_capacity(parsed.len());
-    let mut graph = LinkGraph::new();
+    let mut graph = LinkGraph::with_root(root);
     let mut in_order = Vec::with_capacity(parsed.len());
 
     for (file_path, vault_file, observed) in parsed {
@@ -380,6 +443,7 @@ pub(super) fn build_index(parsed: Vec<ParsedNote>) -> (HashMap<PathBuf, CacheEnt
         in_order.push(Arc::clone(&file));
         cache.insert(file_path, CacheEntry { file, observed });
     }
+    graph.set_attachments(attachments);
 
     for vault_file in &in_order {
         if let Err(e) = graph.update_links(vault_file) {
@@ -413,6 +477,7 @@ impl VaultManager {
         let scanned = tokio::task::spawn_blocking(move || spec.walk())
             .await
             .map_err(|e| Error::other(format!("vault scan task failed: {e}")))??;
+        let (scanned, attachments) = scanned.into_notes_and_attachments();
         tracing::info!("Found {} markdown files", scanned.len());
 
         // Notes only, matching `sync_index`. Caching an admitted-but-not-a-
@@ -456,9 +521,11 @@ impl VaultManager {
 
         // Linking builds the cache and graph off to the side, on the blocking
         // pool too. Neither lock is held until they are swapped in.
-        let (cache, graph) = tokio::task::spawn_blocking(move || build_index(parsed))
-            .await
-            .map_err(|e| Error::other(format!("vault index task failed: {e}")))?;
+        let root = self.vault_path.clone();
+        let (cache, graph) =
+            tokio::task::spawn_blocking(move || build_index(root, parsed, attachments))
+                .await
+                .map_err(|e| Error::other(format!("vault index task failed: {e}")))?;
 
         tracing::info!(
             "Vault initialization complete. Graph now has {} files, {} links",
@@ -530,7 +597,7 @@ impl VaultManager {
     }
 
     pub(super) fn scan_files_with_metadata(&self) -> Result<Vec<ScannedNote>> {
-        self.scan_spec.walk()
+        Ok(self.scan_spec.walk()?.notes)
     }
 
     /// Insert a parsed `VaultFile` into the note cache alongside the
@@ -567,12 +634,21 @@ impl VaultManager {
     /// was cached regardless of extension; this unifies on the stricter,
     /// already-established `write_file` behavior. No existing caller relies
     /// on a non-markdown file appearing in the cache after a move.)
+    ///
+    /// A changed file that is not a note has no node, but a note may link
+    /// or embed it, so the graph's listing of such files follows it too.
     pub(super) async fn sync_index(&self, changed: &[(String, bool)]) {
-        let notes: Vec<(PathBuf, bool)> = changed
-            .iter()
-            .map(|(rel_path, present)| (self.vault_path.join(rel_path), *present))
-            .filter(|(full_path, _)| is_note(full_path))
-            .collect();
+        let mut notes: Vec<(PathBuf, bool)> = Vec::new();
+        let mut others: Vec<PathBuf> = Vec::new();
+        for (rel_path, present) in changed {
+            let full_path = self.vault_path.join(rel_path);
+            if is_note(&full_path) {
+                notes.push((full_path, *present));
+            } else {
+                others.push(full_path);
+            }
+        }
+        self.sync_attachments_at(others).await;
         if notes.is_empty() {
             return;
         }
@@ -581,14 +657,24 @@ impl VaultManager {
         // or a sync that changes thousands of notes would otherwise wait on
         // each read in turn. `buffered` keeps them in the order reported.
         let spec = Arc::clone(&self.scan_spec);
+        let folds_names = self.folds_names();
         let observed: Vec<(PathBuf, bool, Option<NoteReadResult>)> = futures::stream::iter(notes)
             .map(|(full_path, present)| {
                 let spec = Arc::clone(&spec);
                 async move {
                     let path = full_path.clone();
-                    let in_scope = tokio::task::spawn_blocking(move || spec.admits(&path))
-                        .await
-                        .unwrap_or(false);
+                    let in_scope = tokio::task::spawn_blocking(move || {
+                        // A note reported gone that still opens may be the
+                        // same file under a new spelling: on a filesystem
+                        // that folds names, `plan.md` opens `Plan.md`. Then
+                        // this name is gone, and nothing a walk would find.
+                        spec.admits(&path)
+                            && (present
+                                || !folds_names
+                                || paths::stored_spelling(&spec.root, path.clone()) == path)
+                    })
+                    .await
+                    .unwrap_or(false);
                     let read = if present && in_scope {
                         Some(read_note_with_fingerprint(&full_path, None).await)
                     } else {
@@ -634,7 +720,8 @@ impl VaultManager {
                         // observable in practice.
                         //
                         // A note that is there but out of the scan's reach
-                        // (too large, or behind a symlinked folder) is evicted
+                        // (too large, behind a symlinked folder, or stored
+                        // under another spelling of its name) is evicted
                         // however it was reported, so the cache never holds
                         // what a sweep can't find.
                         None if in_scope => IndexUpdate::Skip,
@@ -717,6 +804,51 @@ impl VaultManager {
         }
     }
 
+    /// Bring the link graph's listing of files that are not notes into line
+    /// with what a walk just found.
+    ///
+    /// The first listing is taken as found. After that, each path the walk
+    /// and the graph disagree on is looked at again on disk: a write
+    /// through this process may have landed after the walk passed it, and
+    /// its own sync has already told the graph.
+    pub(super) async fn sync_attachments(&self, attachments: HashSet<PathBuf>) {
+        let differing = self
+            .link_graph
+            .read()
+            .await
+            .attachments_differing(&attachments);
+        match differing {
+            Some(paths) => self.sync_attachments_at(paths).await,
+            None => self.link_graph.write().await.set_attachments(attachments),
+        }
+    }
+
+    /// Bring the link graph's listing into line for each of `paths`, files
+    /// that are not notes and were just written, moved or removed: listed
+    /// when the file is there now, taken out when it is not. Disk decides,
+    /// as it does for a note reported gone.
+    pub(super) async fn sync_attachments_at(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let spec = Arc::clone(&self.scan_spec);
+        let found = tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let present = spec.holds_attachment(&path);
+                    (path, present)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let mut graph = self.link_graph.write().await;
+        for (path, present) in found {
+            graph.attachment_changed(&path, present);
+        }
+    }
+
     /// The graph handle, NOT self-flushing. The reindex/drain machinery
     /// (`flush_reindex`/`apply_commit_diff`) needs it raw: `flush_reindex`
     /// already holds the queue's flush lock while draining, so routing it
@@ -753,7 +885,9 @@ impl VaultManager {
     pub async fn refresh_file_state(&self, path: &Path) -> Result<()> {
         let full_path = self.resolve_path(path)?;
         if !is_note(&full_path) {
-            return Ok(()); // Not something the cache or the graph models.
+            // No node or cache entry, but notes may link to it.
+            self.sync_attachments_at(vec![full_path]).await;
+            return Ok(());
         }
         match read_note_with_fingerprint(&full_path, None).await {
             Ok(read) => {

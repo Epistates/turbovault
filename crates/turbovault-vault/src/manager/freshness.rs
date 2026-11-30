@@ -207,6 +207,13 @@ impl VaultManager {
             }
         };
 
+        // The files that are not notes have no cache entry to compare, only
+        // a listing the link graph resolves attachment links against. An
+        // image added or removed outside this process changes no note, so
+        // this is the one place the graph hears of it.
+        let (scanned, attachments) = scanned.into_notes_and_attachments();
+        self.sync_attachments(attachments).await;
+
         // Notes only, on both sides of the diff. The scan admits more than the
         // cache models, and comparing across that gap would report every
         // non-note as newly created on every pass.

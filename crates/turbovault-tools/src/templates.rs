@@ -68,6 +68,7 @@ pub struct TemplateDefinition {
     /// Category (e.g., "documentation", "tasks", "research")
     pub category: String,
     /// Front matter template (YAML)
+    #[serde(serialize_with = "sorted_map")]
     pub frontmatter_template: HashMap<String, String>,
     /// Fields LLM must fill in
     pub fields: Vec<TemplateField>,
@@ -114,9 +115,10 @@ impl TemplateDefinition {
                 Ok(())
             }
             TemplateFieldType::Date => {
-                // Basic ISO 8601 validation
-                if value.len() != 10 || !value.contains('-') {
-                    return Err(format!("Invalid date format: {}", value));
+                if chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
+                    return Err(format!(
+                        "Invalid date: {value}. Expected a calendar date, YYYY-MM-DD"
+                    ));
                 }
                 Ok(())
             }
@@ -369,9 +371,11 @@ impl TemplateEngine {
         templates
     }
 
-    /// List all available templates
+    /// List all available templates, ordered by id.
     pub fn list_templates(&self) -> Vec<TemplateDefinition> {
-        self.templates.values().cloned().collect()
+        let mut templates: Vec<TemplateDefinition> = self.templates.values().cloned().collect();
+        templates.sort_by(|a, b| a.id.cmp(&b.id));
+        templates
     }
 
     /// Get template by ID
@@ -423,27 +427,68 @@ impl TemplateEngine {
             turbovault_core::Error::not_found(format!("Template {} not found", template_id))
         })?;
 
-        for field in template.required_fields() {
-            let value = field_values.get(&field.name).ok_or_else(|| {
-                turbovault_core::Error::validation_error(format!(
-                    "Missing required field: {}",
-                    field.name
-                ))
-            })?;
-            template
-                .validate_field(&field.name, value)
-                .map_err(turbovault_core::Error::validation_error)?;
+        // A field left out takes its default, and every value given is
+        // checked against its field, required or not.
+        let mut field_values = field_values;
+        for field in &template.fields {
+            if !field_values.contains_key(&field.name)
+                && let Some(default) = &field.default_value
+            {
+                field_values.insert(field.name.clone(), default.clone());
+            }
+            match field_values.get(&field.name) {
+                Some(value) => template
+                    .validate_field(&field.name, value)
+                    .map_err(turbovault_core::Error::validation_error)?,
+                None if field.required => {
+                    return Err(turbovault_core::Error::validation_error(format!(
+                        "Missing required field: {}",
+                        field.name
+                    )));
+                }
+                None => {}
+            }
         }
 
         // Sorted, so the same fields always write the same note.
-        let mut frontmatter: std::collections::BTreeMap<String, String> = template
+        let mut frontmatter: std::collections::BTreeMap<String, serde_json::Value> = template
             .frontmatter_template
             .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
             .collect();
-        frontmatter.insert("template".to_string(), template_id.to_string());
+        frontmatter.insert("template".to_string(), template_id.into());
         if let Some(title) = field_values.get("title") {
-            frontmatter.insert("title".to_string(), title.clone());
+            frontmatter.insert("title".to_string(), title.clone().into());
+        }
+        // A field the body has no place for is kept as a property, so a
+        // value given is never dropped: `due_date` on a task, `tags` on a
+        // doc. A multi-select (and `tags`) is a list.
+        for field in &template.fields {
+            let Some(value) = field_values.get(&field.name) else {
+                continue;
+            };
+            if field.name == "title"
+                || template
+                    .content_template
+                    .contains(&format!("{{{}}}", field.name))
+            {
+                continue;
+            }
+            let property = if matches!(field.field_type, TemplateFieldType::MultiSelect(_))
+                || field.name == "tags"
+            {
+                serde_json::Value::Array(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .map(|item| item.trim_start_matches('#').to_string().into())
+                        .collect(),
+                )
+            } else {
+                value.clone().into()
+            };
+            frontmatter.insert(field.name.clone(), property);
         }
 
         let content = fill_placeholders(&template.content_template, &field_values);
@@ -464,32 +509,38 @@ impl TemplateEngine {
         Ok((full_content, info))
     }
 
-    /// Find notes created from specific template
+    /// The notes created from `template_id` (their `template` property),
+    /// as sorted vault-relative paths.
     pub async fn find_notes_from_template(
         &self,
         template_id: &str,
     ) -> turbovault_core::Result<Vec<String>> {
-        let files = self.manager.scan_vault().await?;
-        let mut results = Vec::new();
-
-        for file in files {
-            if let Ok(vault_file) = self.manager.parse_file(&file).await {
-                let matches = vault_file
-                    .frontmatter
+        let mut results: Vec<String> = self
+            .manager
+            .notes_validated()
+            .await
+            .into_iter()
+            .filter(|note| {
+                note.frontmatter
                     .as_ref()
                     .and_then(|fm| fm.data.get("template"))
                     .and_then(|v| v.as_str())
-                    .map(|t| t == template_id)
-                    .unwrap_or(false);
-
-                if matches {
-                    results.push(turbovault_core::path_to_slash(&file));
-                }
-            }
-        }
-
+                    .is_some_and(|t| t == template_id)
+            })
+            .map(|note| self.manager.relative_path(&note.path))
+            .collect();
+        results.sort();
         Ok(results)
     }
+}
+
+/// A string map serialized in key order, so the same template always
+/// serializes the same way.
+fn sorted_map<S: serde::Serializer>(
+    map: &HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(map.iter().collect::<std::collections::BTreeMap<_, _>>())
 }
 
 /// `template` with each `{name}` that `values` has a value for replaced by

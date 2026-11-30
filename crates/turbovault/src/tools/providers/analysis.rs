@@ -5,9 +5,8 @@ use std::ops::Deref;
 use turbovault_core::Precondition;
 use turbovault_tools::okf_tools::LogEntryResult;
 use turbovault_tools::{
-    CompareResult, DiffResult, DuplicateGroup, GenerateIndexReport, GroundingAnalysis,
-    OkfValidateReport, QualityScore, SimilarityResult, UngroundedReport, VaultQualityReport,
-    VisualizationResult,
+    CompareResult, DiffResult, DuplicateGroup, GroundingAnalysis, IndexReport, QualityScore,
+    SimilarityResult, StaleNoteRecord, UngroundedReport, VaultQualityReport, VisualizationResult,
 };
 
 use super::super::*;
@@ -116,6 +115,8 @@ struct ValidationPayload {
     warning_count: usize,
     error_count: usize,
     critical_count: usize,
+    /// How many issues each check found, by the check's name.
+    by_check: std::collections::BTreeMap<String, usize>,
     issues: Vec<ValidationIssue>,
 }
 
@@ -123,16 +124,70 @@ struct ValidationPayload {
 struct ValidationIssue {
     /// `info`, `warning`, `error` or `critical`.
     severity: String,
-    /// What the check is about, such as `frontmatter` or `links`.
+    /// The check that found it: `frontmatter`, `content`, `links`, `stale`,
+    /// `sources`, `lifecycle`, `catalog`, `orphans`, `mentions`, or `index`
+    /// for a note that couldn't be indexed.
     category: String,
     message: String,
-    /// Vault-relative path of the note.
+    /// Vault-relative path of the note to look at. Absent when the issue is
+    /// about a note that doesn't exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     line: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     suggestion: Option<String>,
+    /// Vault-relative paths of the other notes involved, such as the notes
+    /// that link to a missing page. At most 20; the message has the count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    related: Vec<String>,
+}
+
+/// What `okf_validate` returns: the bundle's counts, and one page of its
+/// documents.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct OkfValidatePayload {
+    /// The OKF version the vault was checked against.
+    okf_version: &'static str,
+    /// Markdown documents examined.
+    total: usize,
+    conformant: usize,
+    /// Documents whose frontmatter block doesn't parse as a mapping. A gate
+    /// fails when this is above zero.
+    non_conformant: usize,
+    /// Documents with a `type`.
+    concepts: usize,
+    /// `index.md` and `log.md` files.
+    reserved_files: usize,
+    /// How many concepts carry each `type`.
+    type_distribution: std::collections::BTreeMap<String, usize>,
+    /// Vault-relative paths of the non-conformant documents.
+    non_conformant_paths: Vec<String>,
+    /// Per-document detail, by path: every document, or the page asked for.
+    files: Vec<turbovault_tools::OkfConceptInfo>,
+}
+
+/// The checks `validate_vault` runs, in the order their issues are listed
+/// within one severity: what stops a note from working first, then upkeep.
+const VALIDATION_CHECKS: [&str; 9] = [
+    "frontmatter",
+    "content",
+    "links",
+    "stale",
+    "sources",
+    "lifecycle",
+    "catalog",
+    "orphans",
+    "mentions",
+];
+
+/// Where `category` comes in [`VALIDATION_CHECKS`]. A note that couldn't be
+/// indexed (`index`) comes before everything.
+fn check_rank(category: &str) -> usize {
+    VALIDATION_CHECKS
+        .iter()
+        .position(|check| *check == category)
+        .map_or(0, |position| position + 1)
 }
 
 #[turbomcp::server(name = "obsidian-vault", version = env!("CARGO_PKG_VERSION"))]
@@ -140,7 +195,7 @@ impl AnalysisProvider {
     // ─── DIFF ────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. Versions aren't available on Git-backed vaults, whose history is in Git. compare_notes gives a similarity verdict without the diff.",
+        description = "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. On a Git-backed vault the operation is a commit id from audit_log. compare_notes gives a similarity verdict without the diff.",
         title = "Diff Notes",
         tags = ["read"],
         read_only = true,
@@ -160,7 +215,7 @@ impl AnalysisProvider {
         )]
         right: Option<String>,
         #[description(
-            "The `id` of an audit_log entry that changed `left`: diff its current content against how it was before that operation. Give this or right."
+            "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. An entry about another note is refused. Give this or right."
         )]
         operation_id: Option<String>,
     ) -> McpResult<serde_json::Value> {
@@ -171,9 +226,30 @@ impl AnalysisProvider {
                 .diff_notes(&left, &right)
                 .await
                 .map_err(to_mcp_error)?,
+            (None, Some(operation_id)) if manager.is_git_backed() => {
+                // On a Git vault the operation is a commit: diff the note as
+                // it was before it against the note now.
+                let before = GitHistoryTools::new(Arc::clone(&manager))
+                    .content_before(&operation_id, &left)
+                    .await
+                    .map_err(to_mcp_error)?
+                    .unwrap_or_default();
+                let current_content = manager
+                    .read_file(&std::path::PathBuf::from(&left))
+                    .await
+                    .map_err(to_mcp_error)?;
+                DiffTools::diff_content(
+                    &before,
+                    &current_content,
+                    &format!(
+                        "{} (before {})",
+                        left,
+                        &operation_id[..8.min(operation_id.len())]
+                    ),
+                    &format!("{} (current)", left),
+                )
+            }
             (None, Some(operation_id)) => {
-                self.refuse_audit_on_git_backend("diff_notes with operation_id")
-                    .await?;
                 let audit_tools = self.get_audit_tools().await?;
                 let entry = audit_tools
                     .audit_log()
@@ -188,6 +264,18 @@ impl AnalysisProvider {
                             ),
                         )
                     })?;
+                // The entry must be about `left`, or the diff would set one
+                // note's old version against another note.
+                let wanted = left.trim_start_matches("./").replace('\\', "/");
+                let names_left = std::iter::once(&entry.path)
+                    .chain(entry.new_path.as_ref())
+                    .any(|path| path.trim_start_matches("./") == wanted);
+                if !names_left {
+                    return Err(McpError::invalid_params(format!(
+                        "audit entry {operation_id} is about {}, not {left}; pass left: {:?}, or find {left}'s entries with audit_log",
+                        entry.path, entry.path
+                    )));
+                }
                 let snapshot_id = entry
                     .before_snapshot_id
                     .as_ref()
@@ -303,7 +391,7 @@ impl AnalysisProvider {
         #[description("Without `path`: most notes to return. Default 50, maximum 500.")]
         limit: Option<usize>,
         #[description(
-            "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call."
+            "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
@@ -324,7 +412,7 @@ impl AnalysisProvider {
             }
             None => {
                 let request =
-                    PageRequest::ranked(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
+                    PageRequest::ranked(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS)?;
                 let mut report = tools
                     .find_ungrounded_notes(request.fetch())
                     .await
@@ -352,14 +440,14 @@ impl AnalysisProvider {
     // ==================== Open Knowledge Format (OKF) ====================
 
     #[tool(
-        description = "Validate the vault as an Open Knowledge Format (OKF) bundle: checks every note for OKF v0.1 conformance (parseable frontmatter with a non-empty `type`) and surfaces each concept's OKF metadata (type, title, description, resource, timestamp, citation count) plus the bundle's type vocabulary. Reports non-conformant files for use as a CI gate",
+        description = "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and per-document detail: type, title, description, resource, when it last changed and how many sources it cites. `success` is false when any document doesn't conform, so it works as a gate in CI. Every document is detailed unless `limit` or `offset` asks for a page; on a large vault, ask for one. validate_vault is the tool for what needs fixing.",
         title = "Validate OKF Bundle",
         tags = ["read", "okf", "frontmatter"],
         read_only = true,
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = StandardResponse<OkfValidateReport>,
+        output_schema = StandardResponse<OkfValidatePayload>,
     )]
     async fn okf_validate(
         &self,
@@ -367,6 +455,14 @@ impl AnalysisProvider {
             "Vault-relative folder to check, such as `concepts/`. Omit to check the whole vault."
         )]
         subtree: Option<String>,
+        #[description(
+            "Detail only this many documents in `files`, as one page (at most 500). Default: every document."
+        )]
+        limit: Option<usize>,
+        #[description(
+            "With paging, how many documents to skip; use `meta.pagination.next_offset` from the previous call. Giving it alone pages at 50."
+        )]
+        offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
@@ -378,23 +474,51 @@ impl AnalysisProvider {
 
         let total = result.total;
         let conformant = result.non_conformant == 0;
-        StandardResponse::new(&vault_name, "okf_validate", &result)
-            .with_count(total)
-            .with_success(conformant)
-            .with_duration(start.elapsed().as_millis() as u64)
-            .with_next_steps(&["generate_index", "read_note"])
-            .to_json()
+        // Paging is asked for. Without it the result is whole, as it always
+        // was.
+        let paged = limit.is_some() || offset.is_some();
+        let (files, page) = if paged {
+            let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
+            let (files, page) = request.slice(result.files);
+            (files, Some(page))
+        } else {
+            (result.files, None)
+        };
+        let non_conformant_paths = result.non_conformant_paths;
+        let response = StandardResponse::new(
+            &vault_name,
+            "okf_validate",
+            OkfValidatePayload {
+                okf_version: turbovault_core::okf::OKF_VERSION,
+                total,
+                conformant: result.conformant,
+                non_conformant: result.non_conformant,
+                concepts: result.concepts,
+                reserved_files: result.reserved_files,
+                type_distribution: result.type_distribution,
+                non_conformant_paths,
+                files,
+            },
+        )
+        .with_count(total)
+        .with_success(conformant)
+        .with_duration(start.elapsed().as_millis() as u64)
+        .with_next_steps(&["validate_vault", "read_note"]);
+        match page {
+            Some(page) => response.with_page(page).to_json(),
+            None => response.to_json(),
+        }
     }
 
     #[tool(
-        description = "Write or refresh OKF index.md files: each indexed folder gets an index.md listing its notes (with their frontmatter descriptions) and subfolders, so a reader can navigate one level at a time. Replaces an existing index.md; an index that would not change is left alone.",
+        description = "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
         title = "Generate OKF Index",
         tags = ["write", "okf"],
         read_only = false,
         destructive = true,
         idempotent = true,
         open_world = false,
-        output_schema = StandardResponse<GenerateIndexReport>,
+        output_schema = StandardResponse<IndexReport>,
     )]
     async fn generate_index(
         &self,
@@ -404,45 +528,44 @@ impl AnalysisProvider {
         directory: Option<String>,
         #[description("Also index every folder below it. Default false.")] recursive: Option<bool>,
         #[description(
-            "Report the indexes that would be written without writing them. Default false."
+            "Report what would become of each index (`would_write`, `unchanged` or `hand_written`) without writing any. Default false."
         )]
         dry_run: Option<bool>,
         #[description(
-            "Commit message for every index written, on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise each index gets a derived message."
+            "Also replace an index.md that someone wrote by hand. Default false: such an index is left as it is."
+        )]
+        replace: Option<bool>,
+        #[description(
+            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the indexes written."
         )]
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let dry_run = dry_run.unwrap_or(false);
         let (vault_name, manager) = self.get_vault_pair().await?;
-        // turbovault-qae.5.2: `generate_index` can write several index.md
-        // files in one call (recursive), each with its own auto-derived
-        // subject — so unlike a single-write tool this doesn't compute one
-        // fallback subject via `resolve_commit_message` (that would flatten
-        // every file's message to the same string). It still reuses
-        // `require_commit_message` for the trim/filter/gate itself. A dry
-        // run writes nothing (the tool layer below never reads
-        // `commit_message` when `dry_run`), so the gate does not apply.
+        // A dry run writes nothing, so the commit-message rule doesn't
+        // apply to it.
         let commit_message = if dry_run {
             commit_message
         } else {
             self.require_commit_message(commit_message).await?
         };
         let tools = OkfTools::new(manager);
+        let mut request = turbovault_tools::IndexRequest::default();
+        request.directory = directory.as_deref();
+        request.recursive = recursive.unwrap_or(false);
+        request.dry_run = dry_run;
+        request.replace_hand_written = replace.unwrap_or(false);
+        request.commit_message = commit_message.as_deref();
         let result = tools
-            .generate_index(
-                directory.as_deref(),
-                recursive.unwrap_or(false),
-                dry_run,
-                commit_message.as_deref(),
-            )
+            .refresh_indexes(&request)
             .await
             .map_err(to_mcp_error)?;
 
         let written = result
             .indexes
             .iter()
-            .filter(|index| index.written)
+            .filter(|index| index.status == turbovault_tools::IndexStatus::Written)
             .map(|index| VaultChange::Modified {
                 path: index.path.clone(),
             })
@@ -584,14 +707,14 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "List notes not modified for a number of days, least recently modified first, with their age. Use it to find notes due for review.",
+        description = "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note. Each note also carries its quality score fields (overall_score, readability, structure, completeness, staleness, recommendations), which are deprecated and go in 5.0; pass compact: true to leave them out.",
         title = "Find Stale Notes",
         tags = ["read", "health"],
         read_only = true,
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = Paged<Vec<QualityScore>>,
+        output_schema = Paged<Vec<StaleNoteRecord>>,
     )]
     async fn find_stale_notes(
         &self,
@@ -601,16 +724,24 @@ impl AnalysisProvider {
         threshold_days: Option<u64>,
         #[description("Most notes to return. Default 20, maximum 500.")] limit: Option<usize>,
         #[description(
-            "How many of the stalest notes to skip, for the next page. Default 0, at most 1000."
+            "How many of the stalest notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset."
         )]
         offset: Option<usize>,
+        #[description(
+            "Return only each note's path, last modified time and ages, without the deprecated quality score fields. Default false."
+        )]
+        compact: Option<bool>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = QualityTools::new(manager);
-        let request = PageRequest::ranked(offset, limit, 20, MAX_REPORT_ITEMS);
+        let request = PageRequest::ranked(offset, limit, 20, MAX_REPORT_ITEMS)?;
         let result = tools
-            .find_stale_notes(threshold_days.unwrap_or(90), request.fetch())
+            .stale_note_records(
+                threshold_days.unwrap_or(90),
+                request.fetch(),
+                compact.unwrap_or(false),
+            )
             .await
             .map_err(to_mcp_error)?;
         let (result, page) = request.slice_ranked(result);
@@ -624,7 +755,7 @@ impl AnalysisProvider {
     // ─── SIMILARITY ──────────────────────────────────────────────────
 
     #[tool(
-        description = "Find notes by meaning rather than exact words, ranked by TF-IDF cosine similarity: notes about a topic (`query`), or notes most like a given note (`path`). Give exactly one. Use search for exact keywords and phrases, and find_duplicates to scan the vault for near copies.",
+        description = "Find the notes that share the most distinctive words with a topic (`query`) or with a given note (`path`), ranked by TF-IDF cosine similarity, each with the words it shares. It compares words as written, so it finds the same vocabulary, not the same meaning: a synonym or another form of a word doesn't count. Give exactly one of `query` and `path`. Use search to find notes by keyword, phrase, tag or property, and find_duplicates to scan the vault for near copies.",
         title = "Find Similar",
         tags = ["read", "search", "semantic"],
         read_only = true,
@@ -636,7 +767,7 @@ impl AnalysisProvider {
     async fn find_similar(
         &self,
         #[description(
-            "What to look for, in plain words, such as `quarterly revenue forecast`. Give this or path."
+            "The words to look for, such as `quarterly revenue forecast`: notes are ranked by how much of their wording these words make up. Give this or path."
         )]
         query: Option<String>,
         #[description(
@@ -644,16 +775,20 @@ impl AnalysisProvider {
         )]
         path: Option<String>,
         #[description("Most notes to return. Default 10, maximum 100.")] limit: Option<usize>,
-        #[description("How many top results to skip, for the next page. Default 0, at most 1000.")]
+        #[description(
+            "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
+        )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
-        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS);
+        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS)?;
         let vault_name = self.get_active_vault_name().await?;
         let engine = self.get_similarity_engine().await?;
         let results = match (query, path) {
             (Some(query), None) => engine.semantic_search(&query, request.fetch()),
-            (None, Some(path)) => engine.find_similar_notes(&path, request.fetch()),
+            (None, Some(path)) => engine
+                .similar_to(&path, request.fetch())
+                .map_err(to_mcp_error)?,
             _ => {
                 return Err(McpError::invalid_params(
                     "give exactly one of `query` (a topic) or `path` (a note)".to_string(),
@@ -669,7 +804,7 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "Scan the whole vault for pairs of notes with nearly the same content, each with its similarity score, most similar first. Slow on a large vault; compare_notes checks one pair.",
+        description = "Scan the whole vault for pairs of notes with nearly the same text: every pair whose TF-IDF cosine similarity is at least `threshold`, each with that score, most alike first. A note with no text of its own, such as one holding only properties, is in no pair. Slow on a large vault; compare_notes checks one pair.",
         title = "Find Duplicates",
         tags = ["read", "search", "semantic"],
         read_only = true,
@@ -685,7 +820,7 @@ impl AnalysisProvider {
         )]
         threshold: Option<f64>,
         #[description(
-            "Stop after finding this many pairs. Default 20, maximum 500. The scan ends early, so it can't be paged; raise the limit to see more."
+            "Most pairs to return, the most alike first. Default 20, maximum 500. The list isn't paged; raise the limit, or the threshold, to see what a shorter list left out."
         )]
         limit: Option<usize>,
         ctx: &RequestContext,
@@ -711,7 +846,7 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "Compare two notes: how alike their content is (a similarity score, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
+        description = "Compare two notes: how alike their content is (a TF-IDF similarity score from 0.0, no word in common, to 1.0, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
         title = "Compare Notes",
         tags = ["read", "semantic"],
         read_only = true,
@@ -758,7 +893,7 @@ impl AnalysisProvider {
     // ─── VALIDATION ──────────────────────────────────────────────────
 
     #[tool(
-        description = "Check notes for problems Obsidian would trip on: frontmatter that doesn't parse, `tags`, `aliases` and `cssclasses` written the pre-1.9 way (a string, or the singular keys, which Obsidian 1.9 and later ignore), broken links and malformed content. Each issue has its severity, note, line and a suggested fix. With `path`, one note; without it, the whole vault, including any note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on), which search and the graph leave out. Run it after upgrading from an older Obsidian.",
+        description = "Find what in the vault is broken or needs upkeep, most serious first, in one call. It checks frontmatter (a block that can't be read, or `tags`, `aliases` and `cssclasses` written the way Obsidian 1.9 dropped), links (to notes, headings or blocks that don't exist; each missing page is listed once with the notes that want it), pages past their `stale_after` or older than a source they cite, sources that are missing or that no page cites yet, links to deprecated pages and pages changed since they were verified, notes missing from their folder's index.md, notes nothing links to, and notes named in plain text without a link. Each issue has its severity, note, line where there is one, a suggested fix and the other notes involved. With `path`, one note. A note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on) is always listed.",
         title = "Validate Vault",
         tags = ["read", "health"],
         read_only = true,
@@ -774,6 +909,10 @@ impl AnalysisProvider {
         )]
         path: Option<String>,
         #[description(
+            "Which checks to run: any of `frontmatter`, `content`, `links`, `stale`, `sources`, `lifecycle`, `catalog`, `orphans` and `mentions`. Default: all of them."
+        )]
+        checks: Option<Vec<String>>,
+        #[description(
             "Only list issues at least this serious: `info` (default, everything), `warning`, `error` or `critical`. The counts always cover every issue."
         )]
         min_severity: Option<IssueSeverity>,
@@ -783,56 +922,146 @@ impl AnalysisProvider {
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
+        use turbovault_core::Severity;
+        use turbovault_tools::{LintCheck, LintTools};
+
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
-        let tools = turbovault_tools::ValidationTools::new(manager);
-        let report = match &path {
-            Some(path) => tools.validate_note(path).await,
-            None => tools.validate_vault().await,
-        }
-        .map_err(to_mcp_error)?;
 
-        let min_severity = min_severity.unwrap_or(IssueSeverity::Info);
-        let mut issues: Vec<ValidationIssue> = report
-            .issues
-            .into_iter()
-            .filter(|issue| IssueSeverity::parse(&issue.severity) >= min_severity)
-            .map(|issue| ValidationIssue {
-                severity: issue.severity,
-                category: issue.category,
+        let checks: Vec<&str> = match &checks {
+            None => VALIDATION_CHECKS.to_vec(),
+            Some(named) => named
+                .iter()
+                .map(|name| {
+                    let name = name.trim();
+                    VALIDATION_CHECKS
+                        .iter()
+                        .copied()
+                        .find(|check| check.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| {
+                            McpError::invalid_params(format!(
+                                "unknown check `{name}`; use any of {}",
+                                VALIDATION_CHECKS.join(", ")
+                            ))
+                        })
+                })
+                .collect::<McpResult<_>>()?,
+        };
+        let wanted = |category: &str| checks.contains(&category);
+
+        // What stops a note from working: one pass of the note validators.
+        // The rules run together, so a check that wasn't asked for is
+        // dropped from what they found.
+        let mut issues: Vec<ValidationIssue> = Vec::new();
+        if wanted("frontmatter") || wanted("content") || wanted("links") {
+            let tools = turbovault_tools::ValidationTools::new(manager.clone());
+            let report = match &path {
+                Some(path) => tools.validate_note(path).await,
+                None => tools.validate_vault().await,
+            }
+            .map_err(to_mcp_error)?;
+            issues.extend(report.issues.into_iter().filter_map(|issue| {
+                // The note validators call their link rules `link`; the vault
+                // has one name for everything about links.
+                let category = match issue.category.as_str() {
+                    "link" => "links".to_string(),
+                    _ => issue.category,
+                };
+                (category == "index" || wanted(&category)).then_some(ValidationIssue {
+                    severity: issue.severity,
+                    category,
+                    message: issue.message,
+                    path: issue.path,
+                    line: issue.line,
+                    suggestion: issue.suggestion,
+                    related: Vec::new(),
+                })
+            }));
+            issues.sort_by(|a, b| {
+                a.path
+                    .cmp(&b.path)
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| a.message.cmp(&b.message))
+            });
+        }
+
+        // What needs upkeep: the lint, which lists each check's issues in
+        // the order they are worth reading in.
+        let lint: Vec<LintCheck> = checks
+            .iter()
+            .filter_map(|check| LintCheck::parse(check))
+            .collect();
+        let found = LintTools::new(manager)
+            .lint(&lint, path.as_deref())
+            .await
+            .map_err(to_mcp_error)?;
+        issues.extend(found.into_iter().map(|issue| {
+            ValidationIssue {
+                severity: match issue.severity {
+                    Severity::Critical => "critical",
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    _ => "info",
+                }
+                .to_string(),
+                category: issue.check.name().to_string(),
                 message: issue.message,
                 path: issue.path,
                 line: issue.line,
                 suggestion: issue.suggestion,
-            })
-            .collect();
-        // Most serious first, then by note and line, so pages are stable.
+                related: issue.related,
+            }
+        }));
+
+        let count = |severity: IssueSeverity| {
+            issues
+                .iter()
+                .filter(|issue| IssueSeverity::parse(&issue.severity) == severity)
+                .count()
+        };
+        let (info_count, warning_count, error_count, critical_count) = (
+            count(IssueSeverity::Info),
+            count(IssueSeverity::Warning),
+            count(IssueSeverity::Error),
+            count(IssueSeverity::Critical),
+        );
+        let total_issues = issues.len();
+        let mut by_check = std::collections::BTreeMap::new();
+        for issue in &issues {
+            *by_check.entry(issue.category.clone()).or_insert(0) += 1;
+        }
+
+        // Most serious first, then check by check. The sort is stable, so
+        // each check's own order holds and every page is the same on every
+        // call.
+        let min_severity = min_severity.unwrap_or(IssueSeverity::Info);
+        issues.retain(|issue| IssueSeverity::parse(&issue.severity) >= min_severity);
         issues.sort_by(|a, b| {
             IssueSeverity::parse(&b.severity)
                 .cmp(&IssueSeverity::parse(&a.severity))
-                .then_with(|| a.path.cmp(&b.path))
-                .then_with(|| a.line.cmp(&b.line))
-                .then_with(|| a.message.cmp(&b.message))
+                .then_with(|| check_rank(&a.category).cmp(&check_rank(&b.category)))
         });
         let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
         let (issues, page) = request.slice(issues);
 
+        let passed = error_count == 0 && critical_count == 0;
         let mut response = StandardResponse::new(
             &vault_name,
             "validate_vault",
             ValidationPayload {
-                passed: report.passed,
-                total_issues: report.total_issues,
-                info_count: report.info_count,
-                warning_count: report.warning_count,
-                error_count: report.error_count,
-                critical_count: report.critical_count,
+                passed,
+                total_issues,
+                info_count,
+                warning_count,
+                error_count,
+                critical_count,
+                by_check,
                 issues,
             },
         )
         .with_page(page)
         .with_duration(start.elapsed().as_millis() as u64);
-        if !report.passed {
+        if total_issues > 0 {
             response = response.with_next_steps(&["read_note", "edit_note", "update_frontmatter"]);
         }
         response.to_json()

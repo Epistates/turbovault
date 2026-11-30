@@ -309,7 +309,7 @@ async fn the_substrate_entry_refuses_paths_that_are_not_plain() {
 
     for path in ["../x.md", "./x.md", "a/../x.md", "/abs.md", ""] {
         let plan = ChangePlan::new("raw").upsert(path, "x");
-        let refused = manager.apply_through_substrate(&plan).await;
+        let refused = manager.apply_through_substrate(&plan, &[]).await;
         assert!(
             matches!(refused, Err(Error::InvalidPath { .. })),
             "{path:?}: {refused:?}"
@@ -320,7 +320,7 @@ async fn the_substrate_entry_refuses_paths_that_are_not_plain() {
         .expect_absent("../x.md");
     assert!(
         manager
-            .apply_through_substrate(&precondition)
+            .apply_through_substrate(&precondition, &[])
             .await
             .is_err()
     );
@@ -706,6 +706,59 @@ async fn allowed_operations_is_checked_per_kind_of_change() {
         .remove("other.md");
     assert!(manager.apply_changes(&move_and_delete).await.is_err());
     assert!(temp_dir.path().join("other.md").exists());
+}
+
+/// A move that changes the note on the way (its own links are rewritten)
+/// writes other bytes than it removes, so the bytes can't show it is a move.
+/// The caller names it, and it then needs `move`, not `write` and `delete`.
+/// A name without both halves in the plan allows nothing.
+#[tokio::test]
+async fn a_named_move_needs_the_move_operation() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("a.md"), "See [[a]].\n").unwrap();
+    std::fs::write(temp_dir.path().join("other.md"), "# Other\n").unwrap();
+    let manager = manager_with_vault(temp_dir.path(), |vault| {
+        vault.allowed_operations = Some(["read".to_string(), "move".to_string()].into());
+    });
+    manager.initialize().await.unwrap();
+    let token = manager.hash_bytes(b"See [[a]].\n").unwrap();
+    let moved = ChangePlan::new("move")
+        .upsert("b.md", b"See [[b]].\n".to_vec())
+        .expect_blob("a.md", token)
+        .remove("a.md");
+    let pair = [("a.md".to_string(), "b.md".to_string())];
+
+    // Unnamed, it reads as a write and a delete.
+    assert!(manager.apply_changes(&moved).await.is_err());
+    assert!(temp_dir.path().join("a.md").exists());
+
+    // Naming a move doesn't cover a delete or a write that isn't its half.
+    let delete = ChangePlan::new("rm").remove("other.md");
+    assert!(
+        manager
+            .apply_changes_with_moves(&delete, &[("other.md".to_string(), "gone.md".to_string())])
+            .await
+            .is_err()
+    );
+    let write = ChangePlan::new("add").upsert("b.md", b"# B\n".to_vec());
+    assert!(
+        manager
+            .apply_changes_with_moves(&write, &pair)
+            .await
+            .is_err()
+    );
+
+    manager
+        .apply_changes_with_moves(&moved, &pair)
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+    assert!(!temp_dir.path().join("a.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("b.md")).unwrap(),
+        "See [[b]].\n"
+    );
 }
 
 /// A vault's own `max_file_size` and `excluded_paths` apply to it, and
@@ -1412,6 +1465,93 @@ async fn test_scan_vault_skips_the_protected_directory() {
     let files = manager.scan_vault().await.unwrap();
     assert_eq!(files.len(), 1, "expected only the one real note: {files:?}");
     assert!(files[0].ends_with("real.md"));
+}
+
+/// Beside the notes, the walk lists every other file a note could link or
+/// embed, whatever its extension or size, and one path can be asked about
+/// on its own with the same answer. A file under an excluded or protected
+/// folder, or behind a symlinked folder, is not listed; a symlink to a file
+/// is, unless it is named like a note.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_walk_lists_the_files_that_are_not_notes() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let mut config = create_test_config(root);
+    config.max_file_size = 64;
+    let manager = VaultManager::new(config).unwrap();
+
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("photo.jpg"), "jpg").unwrap();
+    std::fs::write(outside.path().join("note.md"), "# Outside").unwrap();
+    for folder in ["assets", ".obsidian", ".turbovault"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for (path, content) in [
+        ("note.md", "# Note".to_string()),
+        ("huge.md", "x".repeat(100)),
+        ("Board.canvas", "{}".to_string()),
+        ("assets/chart.png", "png".to_string()),
+        ("assets/film.mov", "m".repeat(100)),
+        ("assets/data.xyz", "?".to_string()),
+        (".obsidian/app.json", "{}".to_string()),
+        (".turbovault/audit.log", "log".to_string()),
+    ] {
+        std::fs::write(root.join(path), content).unwrap();
+    }
+    std::os::unix::fs::symlink(outside.path().join("photo.jpg"), root.join("linked.jpg")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("note.md"), root.join("linked.md")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("elsewhere")).unwrap();
+
+    let (notes, attachments) = manager
+        .scan_spec
+        .walk()
+        .unwrap()
+        .into_notes_and_attachments();
+    let mut admitted: Vec<String> = notes
+        .iter()
+        .map(|note| manager.relative_path(&note.path))
+        .collect();
+    admitted.sort();
+    assert_eq!(admitted, ["Board.canvas", "note.md"]);
+    let mut listed: Vec<String> = attachments
+        .iter()
+        .map(|path| manager.relative_path(path))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "Board.canvas",
+            "assets/chart.png",
+            "assets/data.xyz",
+            "assets/film.mov",
+            "linked.jpg",
+        ]
+    );
+
+    for path in [
+        "note.md",
+        "huge.md",
+        "Board.canvas",
+        "assets/chart.png",
+        "assets/film.mov",
+        "assets/data.xyz",
+        "assets/missing.png",
+        ".obsidian/app.json",
+        ".turbovault/audit.log",
+        "linked.jpg",
+        "linked.md",
+        "elsewhere/photo.jpg",
+        "assets",
+    ] {
+        let full = root.join(path);
+        assert_eq!(
+            manager.scan_spec.holds_attachment(&full),
+            attachments.contains(&full),
+            "{path}"
+        );
+    }
 }
 
 // ── external-change reconciliation ───────────────────────────────────────
@@ -2678,6 +2818,141 @@ async fn a_note_addressed_in_another_unicode_form_is_one_note() {
     assert_eq!(manager.relative_path(&addressed), stored);
 }
 
+/// `move_file` to the same name in another case renames the file. On a
+/// filesystem that folds names the destination used to resolve to the source,
+/// so the move reported success and changed nothing.
+#[tokio::test]
+async fn move_file_by_case_alone_renames_the_file() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("plan.md"), "# Plan\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        return;
+    }
+
+    // The default destination guard: nothing is replaced, so it has
+    // nothing to refuse.
+    manager
+        .move_file(
+            Path::new("plan.md"),
+            Path::new("Plan.md"),
+            Precondition::ExpectExists,
+            Precondition::ExpectAbsent,
+            "rename",
+        )
+        .await
+        .unwrap();
+
+    let stored: Vec<String> = std::fs::read_dir(temp_dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".md"))
+        .collect();
+    assert_eq!(stored, ["Plan.md"]);
+    assert_eq!(cached_paths(&manager).await, ["Plan.md"]);
+    manager.reconcile_now().await;
+    assert_eq!(cached_paths(&manager).await, ["Plan.md"]);
+}
+
+/// A move onto itself is refused, and a missing source is still not found
+/// first.
+#[tokio::test]
+async fn move_file_onto_itself_is_refused() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("a.md"), "# A\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+
+    let onto_itself = |path: &'static str| {
+        manager.move_file(
+            Path::new(path),
+            Path::new(path),
+            Precondition::ExpectExists,
+            Precondition::Blind,
+            "move",
+        )
+    };
+    assert!(matches!(
+        onto_itself("a.md").await,
+        Err(Error::ValidationError { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("a.md")).unwrap(),
+        "# A\n"
+    );
+    assert!(matches!(
+        onto_itself("ghost.md").await,
+        Err(Error::FileNotFound { .. })
+    ));
+}
+
+/// A note renamed by case alone outside the server (in Finder, in Obsidian)
+/// is one note under its new name. On a filesystem that folds names the old
+/// name still opens the file, which used to keep the old entry in the cache
+/// and the graph beside the new one for good.
+#[tokio::test]
+async fn a_case_only_rename_outside_the_server_leaves_one_note() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("plan.md"), "# Plan\n\nold text\n").unwrap();
+    std::fs::write(temp_dir.path().join("index.md"), "See [[plan]].\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        // Here the rename is an ordinary delete and create.
+        return;
+    }
+
+    std::fs::rename(
+        temp_dir.path().join("plan.md"),
+        temp_dir.path().join("Plan.md"),
+    )
+    .unwrap();
+    std::fs::write(temp_dir.path().join("Plan.md"), "# Plan\n\nnew text\n").unwrap();
+
+    // The first pass settles it, and later ones have nothing left to report.
+    for _ in 0..3 {
+        manager.reconcile_now().await;
+        assert_eq!(cached_paths(&manager).await, ["Plan.md", "index.md"]);
+    }
+    assert_eq!(manager.get_stats().await.unwrap().total_files, 2);
+    assert_eq!(backlinks_of(&manager, "Plan.md").await, ["index.md"]);
+    let renamed = manager
+        .cached_note(&temp_dir.path().join("Plan.md"))
+        .await
+        .unwrap();
+    assert!(renamed.content.contains("new text"));
+}
+
+/// The same for a folder renamed by case: each note under it is one note.
+#[tokio::test]
+async fn a_folder_renamed_by_case_outside_the_server_does_not_double_its_notes() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::create_dir(temp_dir.path().join("projects")).unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        std::fs::write(temp_dir.path().join("projects").join(name), "text\n").unwrap();
+    }
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        return;
+    }
+
+    std::fs::rename(
+        temp_dir.path().join("projects"),
+        temp_dir.path().join("Projects"),
+    )
+    .unwrap();
+    manager.reconcile_now().await;
+    manager.reconcile_now().await;
+
+    assert_eq!(
+        cached_paths(&manager).await,
+        ["Projects/a.md", "Projects/b.md", "Projects/c.md"]
+    );
+}
+
 /// Three linked notes, one of which the parser panics on.
 fn vault_with_a_note_the_parser_panics_on(dir: &Path) {
     std::fs::write(dir.join("a.md"), "# A\n\nsee [[b]] and [[bad]]\n").unwrap();
@@ -2992,4 +3267,90 @@ async fn initialize_again_forgets_a_note_that_was_repaired() {
 
     assert_eq!(cached_paths(&manager).await, ["bad.md"]);
     assert!(skipped_notes(&manager).await.is_empty());
+}
+
+// -------------------------------------------------------------------------
+// The missing-target rule: an op that acts on an existing note answers
+// not-found when the note is absent, whatever guard the caller attached.
+// -------------------------------------------------------------------------
+
+/// A delete of a note that isn't there is a not-found, whichever guard the
+/// caller attached, `Blind` included. It is not a changed-underneath refusal,
+/// and it does not succeed: a delete sent again after a lost reply is told the
+/// note is already gone.
+#[tokio::test]
+async fn test_delete_file_on_a_missing_note_is_not_found_under_any_guard() {
+    for guard in [
+        Precondition::ExpectExists,
+        Precondition::ExpectBlob("0".repeat(40)),
+        Precondition::Blind,
+    ] {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+
+        let err = manager
+            .delete_file(Path::new("ghost.md"), guard.clone(), "test")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, Error::FileNotFound { .. }),
+            "delete of a missing note under {guard:?} must be FileNotFound, got {err:?}"
+        );
+    }
+}
+
+/// A move needs its source, so a missing one is a not-found whichever guard
+/// the caller attached, and nothing is created at the destination.
+#[tokio::test]
+async fn test_move_file_with_a_missing_source_is_not_found_under_any_guard() {
+    for guard in [
+        Precondition::ExpectExists,
+        Precondition::ExpectBlob("0".repeat(40)),
+        Precondition::Blind,
+    ] {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+
+        let err = manager
+            .move_file(
+                Path::new("ghost.md"),
+                Path::new("moved.md"),
+                guard.clone(),
+                Precondition::ExpectAbsent,
+                "test",
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, Error::FileNotFound { .. }),
+            "move of a missing source under {guard:?} must be FileNotFound, got {err:?}"
+        );
+        assert!(
+            !temp_dir.path().join("moved.md").exists(),
+            "a refused move must not create the destination"
+        );
+    }
+}
+
+/// Every in-place mutator the manager has answers a missing note the same way
+/// under `Blind`, which asks nothing of the note: it is not found.
+#[tokio::test]
+async fn test_blind_edit_of_a_missing_note_is_not_found() {
+    let temp_dir = TempDir::new().unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+
+    let err = manager
+        .edit_file(
+            Path::new("ghost.md"),
+            "<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE",
+            Precondition::Blind,
+            false,
+            "test",
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::FileNotFound { .. }), "got {err:?}");
 }

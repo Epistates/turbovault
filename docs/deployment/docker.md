@@ -3,7 +3,7 @@
 Each release publishes a multi-arch image (linux/amd64 and linux/arm64) to GitHub Container Registry, built with the same features as the prebuilt binaries: every transport, SQL, and the compiled-in plugins (off until `--plugins` names them).
 
 ```bash
-docker pull ghcr.io/epistates/turbovault:4      # or 4.0, or 4.0.0
+docker pull ghcr.io/epistates/turbovault:4      # or 4.1, or 4.1.0
 ```
 
 The image runs as a non-root user (UID 1000) and starts `turbovault --profile production --init`, serving the vault mounted at `/var/obsidian-vault`. Arguments after the image name are added to the server's own.

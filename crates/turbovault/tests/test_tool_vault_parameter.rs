@@ -76,6 +76,21 @@ async fn a_call_runs_against_the_vault_it_names() {
     assert!(read.to_string().contains("In alpha"), "{read}");
 }
 
+/// `get_vault_context` naming a vault describes that vault, and still
+/// reports the server's active vault as active.
+#[tokio::test]
+async fn vault_context_for_a_named_vault_keeps_the_active_vault() {
+    let (_alpha, _beta, server) = two_vaults().await;
+    let context = call(&server, "get_vault_context", json!({"vault": "beta"})).await;
+    assert_eq!(context["vault"], "beta");
+    assert_eq!(context["data"]["vault"], "beta");
+    assert_eq!(context["data"]["active_vault"], "alpha");
+
+    let context = call(&server, "get_vault_context", json!({})).await;
+    assert_eq!(context["data"]["vault"], "alpha");
+    assert_eq!(context["data"]["active_vault"], "alpha");
+}
+
 #[tokio::test]
 async fn an_unknown_vault_is_refused_with_the_names_there_are() {
     let (_alpha, _beta, server) = two_vaults().await;

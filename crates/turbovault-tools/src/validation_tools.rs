@@ -63,8 +63,12 @@ impl ValidationTools {
         let file_path = PathBuf::from(path);
         let vault_file = self.manager.parse_file(&file_path).await?;
 
-        let validator = CompositeValidator::default_rules();
-        let report = validator.validate(&vault_file);
+        // The validators aren't `Send`, so they are done with before the
+        // one check that reads the disk.
+        let mut report = CompositeValidator::default_rules().validate(&vault_file);
+        if let Some(issue) = self.unreadable_frontmatter(&vault_file).await {
+            report.add_issue(issue);
+        }
 
         Ok(self.convert_report(report))
     }
@@ -117,14 +121,46 @@ impl ValidationTools {
         let files = self.manager.notes_validated().await;
         let mut combined_report = self.skipped_notes_report().await;
 
-        let validator = CompositeValidator::default_rules();
-
+        // The validators aren't `Send`, so they are done with before the
+        // one check that reads the disk.
+        {
+            let validator = CompositeValidator::default_rules();
+            for vault_file in &files {
+                combined_report.merge(validator.validate(vault_file));
+            }
+        }
         for vault_file in &files {
-            let report = validator.validate(vault_file);
-            combined_report.merge(report);
+            if let Some(issue) = self.unreadable_frontmatter(vault_file).await {
+                combined_report.add_issue(issue);
+            }
         }
 
         Ok(self.convert_report(combined_report))
+    }
+
+    /// The issue for a note whose front matter block is there and can't be
+    /// read as properties, if `vault_file` is one.
+    ///
+    /// The parser leaves such a note with no frontmatter at all, so the
+    /// frontmatter rules have nothing to look at and the note used to pass.
+    /// Obsidian shows the block as invalid properties, and every tool that
+    /// reads a property (search filters, queries, tags) skips the note.
+    async fn unreadable_frontmatter(
+        &self,
+        vault_file: &turbovault_core::VaultFile,
+    ) -> Option<ValidationIssue> {
+        let (reason, line) = unreadable_frontmatter_at(&self.manager, vault_file).await?;
+        let mut issue = ValidationIssue::new(
+            Severity::Error,
+            "frontmatter",
+            format!(
+                "The frontmatter can't be read, so the note has no properties or tags: {reason}"
+            ),
+        )
+        .with_line(line)
+        .with_suggestion("Fix the YAML between the `---` lines; edit_note can change it in place");
+        issue.path = Some(vault_file.path.clone());
+        Some(issue)
     }
 
     /// Validate vault with issue limit (for large vaults)
@@ -213,4 +249,63 @@ impl ValidationTools {
             other => format!("{other:?}").to_lowercase(),
         }
     }
+}
+
+/// Why a note's front matter block can't be read as properties, when the
+/// note has a block and it can't. `None` for a note with readable
+/// frontmatter, an empty block or none.
+pub(crate) async fn unreadable_frontmatter_reason(
+    manager: &VaultManager,
+    vault_file: &turbovault_core::VaultFile,
+) -> Option<String> {
+    unreadable_frontmatter_at(manager, vault_file)
+        .await
+        .map(|(reason, _)| reason)
+}
+
+/// [`unreadable_frontmatter_reason`], with the line of the note the parser
+/// stopped at: where in the file its error points, or the block's first
+/// line when it points nowhere.
+async fn unreadable_frontmatter_at(
+    manager: &VaultManager,
+    vault_file: &turbovault_core::VaultFile,
+) -> Option<(String, usize)> {
+    use turbovault_parser::FrontmatterFormat;
+
+    // The note's content is its body. Unless more than a byte order mark
+    // came before it, the note opens with no block, and there is nothing
+    // to read from disk for.
+    let before_body = (vault_file.metadata.size as usize).saturating_sub(vault_file.content.len());
+    if vault_file.frontmatter.is_some() || before_body <= 3 {
+        return None;
+    }
+    let relative = manager.relative_path(&vault_file.path);
+    let text = manager
+        .read_file(std::path::Path::new(&relative))
+        .await
+        .ok()?;
+    let block = turbovault_parser::frontmatter_block(&text)?;
+    let written = &text[block.content.clone()];
+    if written.trim().is_empty() {
+        return None;
+    }
+    // The line of the file the block's text starts on, counting the fence.
+    let first = text[..block.content.start].matches('\n').count() + 1;
+    let reason = match block.format {
+        FrontmatterFormat::Toml => turbovault_parser::parse_frontmatter_toml(written).err(),
+        _ => match turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(written) {
+            Ok(serde_json::Value::Object(_)) => None,
+            Ok(_) => Some("it is not a list of `key: value` properties".to_string()),
+            Err(reason) => Some(reason),
+        },
+    }?;
+    // Where the YAML parser stopped, as a line of the note.
+    let line = match block.format {
+        FrontmatterFormat::Toml => None,
+        _ => yaml_serde::from_str::<serde_json::Value>(written)
+            .err()
+            .and_then(|error| error.location())
+            .map(|location| first + location.line().saturating_sub(1)),
+    };
+    Some((reason, line.unwrap_or(first)))
 }

@@ -82,3 +82,44 @@ async fn health_and_analysis_reports_count_what_the_vault_has() {
     assert_eq!(stats["vault_name"], "research");
     assert!(stats["total_words"].as_u64().unwrap() > 0);
 }
+
+#[tokio::test]
+async fn broken_links_export_is_ordered_by_note_line_and_target() {
+    let (_temp, manager) = vault(&[
+        ("z.md", "# Z\n[[gone z]]\n"),
+        ("a.md", "# A\n[[gone b]] [[gone a]]\n\n[[gone c]]\n"),
+        ("m/n.md", "# N\n[[gone n]]\n"),
+    ])
+    .await;
+    let tools = ExportTools::new(manager);
+    let first = tools.export_broken_links("json").await.unwrap();
+    let links: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let order: Vec<(String, String)> = links
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| {
+            (
+                link["source_file"].as_str().unwrap().to_string(),
+                link["target"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let pairs: Vec<(&str, &str)> = order
+        .iter()
+        .map(|(s, t)| (s.as_str(), t.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("a.md", "gone a"),
+            ("a.md", "gone b"),
+            ("a.md", "gone c"),
+            ("m/n.md", "gone n"),
+            ("z.md", "gone z"),
+        ]
+    );
+    for _ in 0..3 {
+        assert_eq!(tools.export_broken_links("json").await.unwrap(), first);
+    }
+}

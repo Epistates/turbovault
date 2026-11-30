@@ -27,7 +27,7 @@ pub struct BrokenLink {
 pub struct HealthReport {
     /// Total number of notes
     pub total_notes: usize,
-    /// Total number of links
+    /// Links that resolve to a note. Broken links are not among them.
     pub total_links: usize,
     /// Broken links found
     pub broken_links: Vec<BrokenLink>,
@@ -72,13 +72,22 @@ impl HealthReport {
 
     /// The health score for a vault with these counts, the same score
     /// [`Self::calculate_score`] gives a report holding them.
+    ///
+    /// It starts at 100 and loses up to 30 for the share of links that are
+    /// broken (broken links over broken and resolved links together), 20 for
+    /// the share of notes that are orphans, 15 for isolated clusters per
+    /// note and 10 for the share of notes that are dead ends. A vault with
+    /// no notes scores 0.
     pub fn score(counts: &HealthCounts) -> u8 {
         if counts.total_notes == 0 {
             return 0;
         }
 
-        // Compute all penalties independently to avoid sequential saturation
-        let broken_ratio = counts.broken_links as f64 / counts.total_links.max(1) as f64;
+        // Compute all penalties independently to avoid sequential saturation.
+        // `total_links` counts the links that resolve, so the broken share
+        // is of the two together: every link broken is 1, never more.
+        let all_links = counts.broken_links + counts.total_links;
+        let broken_ratio = (counts.broken_links as f64 / all_links.max(1) as f64).min(1.0);
         let orphaned_ratio = counts.orphaned_notes as f64 / counts.total_notes as f64;
         let isolated_ratio = counts.isolated_clusters as f64 / counts.total_notes as f64;
         let dead_end_ratio = counts.dead_end_notes as f64 / counts.total_notes as f64;
@@ -109,7 +118,7 @@ impl Default for HealthReport {
 pub struct HealthCounts {
     /// Total number of notes
     pub total_notes: usize,
-    /// Total number of links
+    /// Links that resolve to a note. Broken links are not among them.
     pub total_links: usize,
     /// Broken links
     pub broken_links: usize,
@@ -701,12 +710,12 @@ mod tests {
 
     #[test]
     fn test_score_independent_penalties_all_broken_all_orphaned() {
-        // broken_ratio = 1.0 (10 broken / 10 total links) — penalty 30
+        // broken_ratio = 1.0 (10 broken, none resolved) — penalty 30
         // orphaned_ratio = 1.0 (10 orphaned / 10 total notes) — penalty 20
         // total penalty = 50 → health_score = 50
         let mut report = HealthReport::new();
         report.total_notes = 10;
-        report.total_links = 10;
+        report.total_links = 0;
         for i in 0..10 {
             report.broken_links.push(BrokenLink {
                 source_file: PathBuf::from(format!("file{}.md", i)),
@@ -728,13 +737,13 @@ mod tests {
 
     #[test]
     fn test_score_independent_penalties_small_broken_ratio() {
-        // 1 broken link out of 100 total links → broken_ratio = 0.01 → penalty = 0.3
+        // 1 broken link beside 99 that resolve → broken_ratio = 0.01 → penalty = 0.3
         // No orphans, no isolated clusters, no dead ends.
         // total_penalty = 0.3 → cast to u8 = 0 → score = 100.
         // The score should NOT round to 0; it stays at 100 due to truncating cast.
         let mut report = HealthReport::new();
         report.total_notes = 100;
-        report.total_links = 100;
+        report.total_links = 99;
         report.broken_links.push(BrokenLink {
             source_file: PathBuf::from("file1.md"),
             target: "missing".to_string(),
@@ -751,12 +760,12 @@ mod tests {
 
     #[test]
     fn test_score_independent_penalties_moderate_broken() {
-        // 5 broken out of 10 → broken_ratio = 0.5 → penalty = 15
+        // 5 broken beside 5 that resolve → broken_ratio = 0.5 → penalty = 15
         // 3 orphans out of 10 → orphaned_ratio = 0.3 → penalty = 6
         // total_penalty = 21.0 → health_score = 79
         let mut report = HealthReport::new();
         report.total_notes = 10;
-        report.total_links = 10;
+        report.total_links = 5;
         for i in 0..5 {
             report.broken_links.push(BrokenLink {
                 source_file: PathBuf::from(format!("f{}.md", i)),
@@ -773,6 +782,106 @@ mod tests {
         report.calculate_score();
         // 0.5*30 + 0.3*20 = 15 + 6 = 21 → 100 - 21 = 79
         assert_eq!(report.health_score, 79);
+    }
+
+    /// Broken links are not among the resolved ones the score divides by,
+    /// so their penalty was once unbounded: one note with a long list of
+    /// links to notes not written yet took the whole score, not the 30
+    /// points the weight allows.
+    #[test]
+    fn test_broken_link_penalty_stays_within_its_weight() {
+        // 100 notes in a ring, so no orphans, no dead ends and one cluster.
+        // The first also links 250 notes that don't exist.
+        let mut graph = LinkGraph::new();
+        let files: Vec<VaultFile> = (0..100)
+            .map(|i| {
+                let path = format!("n{i}.md");
+                let mut targets = vec![format!("n{}", (i + 1) % 100)];
+                if i == 0 {
+                    targets.extend((0..250).map(|k| format!("todo {k}")));
+                }
+                let links = targets
+                    .iter()
+                    .map(|target| create_test_link(&path, target, false))
+                    .collect();
+                create_test_file_with_links(&path, links)
+            })
+            .collect();
+        for file in &files {
+            graph.add_file(file).unwrap();
+        }
+        for file in &files {
+            graph.update_links(file).unwrap();
+        }
+
+        let analyzer = HealthAnalyzer::with_files(&graph, graph.all_unresolved_links());
+        let counts = analyzer.counts().unwrap();
+        assert_eq!(
+            counts,
+            HealthCounts {
+                total_notes: 100,
+                total_links: 100,
+                broken_links: 250,
+                orphaned_notes: 0,
+                isolated_clusters: 0,
+                dead_end_notes: 0,
+            }
+        );
+        // 250 of the vault's 350 links are broken: 71% of 30 points.
+        assert_eq!(HealthReport::score(&counts), 79);
+
+        // With nothing but broken links, the penalty is its whole weight
+        // and no more.
+        let all_broken = HealthCounts {
+            total_links: 0,
+            broken_links: 5000,
+            ..counts
+        };
+        assert_eq!(HealthReport::score(&all_broken), 70);
+    }
+
+    /// What the counts are made of: a repeated link counts each time, and a
+    /// link to the note itself, to an attachment or to a heading of the same
+    /// note is neither a link nor a broken link.
+    #[test]
+    fn test_what_counts_as_a_link_a_broken_link_and_an_orphan() {
+        // An empty vault scores 0; a new report says 100 until it is scored.
+        assert_eq!(HealthReport::score(&HealthCounts::default()), 0);
+        assert_eq!(HealthReport::new().health_score, 100);
+
+        let mut graph = LinkGraph::new();
+        let files = [
+            ("hub.md", vec!["leaf", "leaf#A", "leaf#B"]),
+            ("leaf.md", vec![]),
+            ("lonely.md", vec!["nowhere", "lonely", "pic.png", "#top"]),
+        ];
+        for (path, _) in &files {
+            graph.add_file(&create_test_file(path)).unwrap();
+        }
+        for (path, targets) in &files {
+            let links = targets
+                .iter()
+                .map(|t| create_test_link(path, t, false))
+                .collect();
+            graph
+                .update_links(&create_test_file_with_links(path, links))
+                .unwrap();
+        }
+        assert_eq!(graph.edge_count(), 3);
+        assert_eq!(graph.orphaned_notes(), [PathBuf::from("lonely.md")]);
+
+        let analyzer = HealthAnalyzer::with_files(&graph, graph.all_unresolved_links());
+        assert_eq!(analyzer.broken_link_count(), 1);
+        assert_eq!(analyzer.dead_end_notes(), [PathBuf::from("leaf.md")]);
+        assert_eq!(
+            analyzer.hub_notes(10),
+            [(PathBuf::from("hub.md"), 3), (PathBuf::from("leaf.md"), 3)]
+        );
+
+        // The quick check leaves dead ends and clusters out of the score.
+        let quick = analyzer.quick_check().unwrap().health_score;
+        let full = analyzer.analyze().unwrap().health_score;
+        assert!(quick > full, "quick {quick}, full {full}");
     }
 
     // --- isolated_clusters tests ---

@@ -91,7 +91,7 @@ pub mod utils;
 pub mod validation;
 pub mod vault_roots;
 
-pub use atomic_write::{is_temp_file_name, write_atomic};
+pub use atomic_write::{create_dir_all_under, is_temp_file_name, write_atomic, write_atomic_under};
 pub use change_plan::{Change, ChangePlan};
 pub use config::*;
 pub use error::{Error, ErrorCategory, Result};
@@ -102,8 +102,9 @@ pub use okf::{Citation, ConceptConformance, ReservedFile, check_concept, concept
 pub use precondition::Precondition;
 pub use profiles::ConfigProfile;
 pub use utils::{
-    PathValidator, ResolvedPath, bytes_to_lower_hex, compute_hash, compute_hash_bytes, is_note,
-    panic_message, path_to_slash, to_json_string,
+    PathValidator, ResolvedPath, bytes_to_lower_hex, compute_hash, compute_hash_bytes,
+    ensure_linkable_name, fold_link_name, is_external_target, is_note, panic_message,
+    path_to_slash, to_json_string, unlinkable_in_name,
 };
 pub use validation::{
     CompositeValidator, ContentValidator, FrontmatterValidator, LinkValidator, Severity,

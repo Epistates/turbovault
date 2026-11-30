@@ -1,11 +1,14 @@
 //! Tasks across the vault, filtered the way the Tasks plugin's queries are.
 //!
 //! A task is any Markdown checkbox item. Its status is the character in the
-//! checkbox (` ` to do, `x` done, `/` in progress, `-` cancelled); its dates
-//! and priority come from the Tasks plugin's emoji (📅 due, ⏳ scheduled,
-//! 🛫 start, ✅ done, ❌ cancelled, ➕ created; 🔺 ⏫ 🔼 🔽 ⏬ priority) or
-//! from Dataview inline fields (`[due:: 2026-10-20]`), as the parser reads
-//! them.
+//! checkbox (` ` to do, `x` done, `/` in progress, `-` cancelled, anything
+//! else a custom status reported as `other`); its dates and priority come
+//! from the Tasks plugin's emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled,
+//! 🛫 start, ✅ done, ❌ cancelled, ➕ created; 🔺 ⏫ 🔼 🔽 ⏬ priority, each
+//! optionally followed by U+FE0F) or from Dataview inline fields
+//! (`[due:: 2026-10-20]`), as the parser reads them. Its tags are every
+//! `#tag` on its line, as the Tasks plugin reads them, not only those in the
+//! trailing metadata.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -13,7 +16,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use turbovault_core::prelude::*;
-use turbovault_core::{TaskItem, TaskPriority};
+use turbovault_core::{TaskItem, TaskPriority, VaultFile};
 use turbovault_vault::VaultManager;
 
 /// A task's status, from its checkbox.
@@ -172,6 +175,7 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
             continue;
         }
         for task in &file.tasks {
+            let tags = task_tags(&file, task);
             let state = TaskState::of(task);
             let priority = Priority::from(task.priority);
             if !statuses.is_empty() && !statuses.contains(&state) {
@@ -190,7 +194,7 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
                 continue;
             }
             if let Some(tag) = &tag
-                && !task.tags.iter().any(|t| {
+                && !tags.iter().any(|t| {
                     let t = t.trim_start_matches('#').to_lowercase();
                     t == *tag || t.starts_with(&format!("{tag}/"))
                 })
@@ -215,7 +219,7 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
                 done: task.done_date.map(iso),
                 cancelled: task.cancelled_date.map(iso),
                 created: task.created_date.map(iso),
-                tags: task.tags.clone(),
+                tags,
                 recurrence: task.recurrence.clone(),
                 block_ref: task.block_ref.clone(),
             });
@@ -238,6 +242,26 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
             ))
     });
     Ok(matches)
+}
+
+/// Every tag on `task`'s line, in the order written: the note's inline
+/// tags that sit on the line (the parser has already left out code, links
+/// and anything else that isn't a tag), then any trailing-metadata tag of a
+/// wrapped task that continues onto later lines.
+fn task_tags(file: &VaultFile, task: &TaskItem) -> Vec<String> {
+    let line = task.position.offset..task.position.offset + task.position.length;
+    let mut tags: Vec<String> = file
+        .tags
+        .iter()
+        .filter(|tag| line.contains(&tag.position.offset))
+        .map(|tag| tag.name.clone())
+        .collect();
+    for tag in &task.tags {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
+    }
+    tags
 }
 
 /// Whether `date` falls on or after `after` and on or before `before`. A
