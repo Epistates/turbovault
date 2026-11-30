@@ -300,7 +300,8 @@ impl VaultConfig {
 
         if !self.path.exists() {
             return Err(Error::config_error(format!(
-                "the folder of vault '{}' does not exist: {}. Create it, or correct the path",
+                "the folder of vault '{}' does not exist: {}. Create the folder or correct the \
+                 path; to make a new vault, call add_vault with create: true",
                 self.name,
                 self.path.display()
             )));

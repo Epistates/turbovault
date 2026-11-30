@@ -598,8 +598,9 @@ async fn configured_vaults(
             vault.path = expand_vault_path(&vault.path)?;
             if !vault.path.is_dir() {
                 return Err(format!(
-                    "the config file {} gives vault '{}' a folder that {}: {}. Create it, or \
-                     correct the path",
+                    "the config file {} gives vault '{}' a folder that {}: {}. Create the \
+                     folder or correct the path; to make a new vault, leave it out of the config \
+                     and call add_vault with create: true",
                     path.display(),
                     vault.name,
                     if vault.path.exists() {
@@ -624,7 +625,8 @@ async fn configured_vaults(
         let vault_path = expand_vault_path(vault_path)?;
         if !vault_path.is_dir() {
             return Err(format!(
-                "--vault names a folder that {}: {}. Create it, or correct the path",
+                "--vault names a folder that {}: {}. Create the folder or correct the path; to \
+                 make a new vault, start without --vault and call add_vault with create: true",
                 if vault_path.exists() {
                     "isn't a directory"
                 } else {
@@ -661,7 +663,8 @@ async fn configured_vaults(
         .collect();
     if marked.len() > 1 {
         return Err(format!(
-            "only one vault may set is_default, but {} all do",
+            "only one vault may set is_default, but {} all do. Remove is_default from all but \
+             the vault that should be active at startup",
             marked
                 .iter()
                 .map(|name| format!("'{name}'"))
@@ -762,12 +765,22 @@ async fn register_vaults(
         .iter()
         .find(|vault| vault.is_default)
         .map(|vault| vault.name.as_str());
-    if let Some(active) = remembered
-        .or(marked)
-        .or(registered.first().map(String::as_str))
-    {
+    // Said with its reason, so a person whose startup vault changed (an
+    // is_default that was ignored before 4.2 now counts) can see why.
+    let chosen = remembered
+        .map(|name| (name, "it was active when the server last ran"))
+        .or(marked.map(|name| (name, "the config file marks it is_default")))
+        .or(registered.first().map(|name| {
+            let why = if registered.len() == 1 {
+                "it is the only vault registered"
+            } else {
+                "it was registered first, and no vault is marked is_default"
+            };
+            (name.as_str(), why)
+        }));
+    if let Some((active, why)) = chosen {
         vaults.set_active_vault(active).await?;
-        tracing::info!("Active vault: '{active}'");
+        tracing::info!("Active vault: '{active}', because {why}");
     }
     server.set_configured_vaults(configured.into_iter().map(|vault| vault.name));
     Ok(())

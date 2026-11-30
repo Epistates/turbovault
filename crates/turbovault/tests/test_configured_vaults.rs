@@ -222,6 +222,7 @@ fn two_vaults_marked_is_default_stop_startup() {
         error.contains("'first'") && error.contains("'second'") && error.contains("is_default"),
         "{error}"
     );
+    assert!(error.contains("Remove is_default from all but"), "{error}");
 }
 
 /// A `--vault` folder that doesn't exist stops startup, naming it, and isn't
@@ -234,6 +235,7 @@ fn a_missing_vault_folder_stops_startup() {
     let args = vec!["--vault".to_string(), missing.display().to_string()];
     let error = startup_error(&args, cache.path()).expect("startup is refused");
     assert!(error.contains("Obsidain"), "{error}");
+    assert!(error.contains("create: true"), "{error}");
     assert!(!missing.exists(), "the folder must not be created");
 }
 
@@ -252,6 +254,7 @@ fn a_missing_config_file_vault_folder_stops_startup() {
         error.contains("'notes'") && error.contains("Notse"),
         "{error}"
     );
+    assert!(error.contains("create: true"), "{error}");
     assert!(!missing.exists(), "the folder must not be created");
 }
 
@@ -270,4 +273,70 @@ fn an_unknown_allowed_operation_stops_startup() {
         error.contains("'notes'") && error.contains("wirte"),
         "{error}"
     );
+    assert!(
+        error.contains("Use any of") && error.contains("read") && error.contains("write"),
+        "{error}"
+    );
+}
+
+/// What the server logged while starting with `args` and stdin closed.
+fn startup_log(args: &[String], cache_home: &Path) -> String {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_turbovault"))
+        .args(args)
+        .env("XDG_CACHE_HOME", cache_home)
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the binary");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The server says which vault is active at startup and why, so a person
+/// whose startup vault changed (is_default counts since 4.2) can see the
+/// reason.
+#[test]
+fn startup_says_which_vault_is_active_and_why() {
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let (_config, args) = config_file(&format!(
+        "vaults:\n  - name: first\n    path: {}\n  - name: second\n    path: {}\n    is_default: true\n",
+        first.path().display(),
+        second.path().display()
+    ));
+    let log = startup_log(&args, cache.path());
+    assert!(
+        log.contains("Active vault: 'second', because the config file marks it is_default"),
+        "{log}"
+    );
+
+    let only = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let args = vec!["--vault".to_string(), only.path().display().to_string()];
+    let log = startup_log(&args, cache.path());
+    assert!(
+        log.contains("because it is the only vault registered"),
+        "{log}"
+    );
+}
+
+/// An empty folder is a vault the server starts on, as the container image
+/// does with a fresh mount at its vault folder.
+#[test]
+fn an_empty_vault_folder_starts_the_server() {
+    let empty = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let args = vec![
+        "--vault".to_string(),
+        empty.path().display().to_string(),
+        "--profile".to_string(),
+        "production".to_string(),
+        "--init".to_string(),
+    ];
+    startup_log(&args, cache.path());
 }
