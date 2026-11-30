@@ -17,7 +17,7 @@
 //! Keeping both entry points in one module ensures every caller shares the same
 //! metadata parser instead of reimplementing task metadata extraction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use winnow::{
     ModalResult, Parser,
@@ -197,7 +197,18 @@ fn parse_checkbox(input: &mut &str) -> ModalResult<char> {
     Ok(status)
 }
 
+/// Where the task's trailing metadata starts: the first word from which
+/// everything to the end is metadata, or the end when nothing is.
+///
+/// Each word that looks like metadata asks whether the rest is too, and
+/// answering that parses to the end of the task. A task of many tags and
+/// one plain word at the end parsed the rest once per tag. Where a parse
+/// failed is remembered, so a later word whose parse reaches the same item
+/// stops there, and each item is parsed at most twice.
 fn find_metadata_start(content: &str) -> usize {
+    // Items from which the rest is known not to be metadata, with whether a
+    // priority had been seen on the way there.
+    let mut fails: HashSet<(usize, bool)> = HashSet::new();
     let mut in_word = false;
     for (i, c) in content.char_indices() {
         if c.is_whitespace() {
@@ -207,7 +218,7 @@ fn find_metadata_start(content: &str) -> usize {
             let rest = &content[i..];
             if starts_metadata_token(rest)
                 && !previous_token_is_priority(&content[..i])
-                && is_pure_metadata(rest)
+                && is_pure_metadata(content, i, &mut fails)
             {
                 return i;
             }
@@ -223,32 +234,48 @@ fn previous_token_is_priority(prefix: &str) -> bool {
         .is_some_and(is_priority_emoji)
 }
 
-fn is_pure_metadata(s: &str) -> bool {
-    let mut input = s;
+/// Whether `content[start..]` is nothing but metadata items. `fails` holds
+/// the items from which it is known not to be, and gains the ones this call
+/// finds.
+fn is_pure_metadata(content: &str, start: usize, fails: &mut HashSet<(usize, bool)>) -> bool {
+    let mut input = &content[start..];
     let mut seen_priority = false;
     let mut seen_item = false;
-    loop {
+    let mut visited = Vec::new();
+    let pure = loop {
         if input.is_empty() {
-            return seen_item;
+            break seen_item;
         }
 
         if consume_metadata_separator(&mut input).is_err() {
-            return false;
+            break false;
         }
+
+        // What follows depends only on where the next item starts and on
+        // whether a priority came before it.
+        let item = (content.len() - input.len(), seen_priority);
+        if fails.contains(&item) {
+            break false;
+        }
+        visited.push(item);
 
         match parse_one_metadata_item(&mut input) {
             Ok(item) => {
                 seen_item = true;
                 if item.priority.is_some() {
                     if seen_priority {
-                        return false;
+                        break false;
                     }
                     seen_priority = true;
                 }
             }
-            Err(_) => return false,
+            Err(_) => break false,
         }
+    };
+    if !pure {
+        fails.extend(visited);
     }
+    pure
 }
 
 fn parse_metadata_section(meta_str: &str) -> ParsedTaskMetadata {
@@ -421,6 +448,11 @@ fn is_dataview_key_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '-'
 }
 
+/// The value of an inline field, up to the `closing` bracket that ends it.
+///
+/// A value doesn't hold another field: the scan stops at the next `[key::`
+/// or `(key::`. Without that stop, a task of fields that never close was
+/// scanned to its end from every one of them.
 fn parse_balanced_inline_value<'i>(input: &mut &'i str, closing: char) -> ModalResult<&'i str> {
     let start = *input;
     let mut square_depth = 0usize;
@@ -428,7 +460,10 @@ fn parse_balanced_inline_value<'i>(input: &mut &'i str, closing: char) -> ModalR
     let mut consumed = 0usize;
     let mut found_close = false;
 
-    for c in start.chars() {
+    for (at, c) in start.char_indices() {
+        if matches!(c, '[' | '(') && opens_inline_field(&start[at..]) {
+            break;
+        }
         match c {
             '[' => {
                 square_depth += 1;
@@ -514,7 +549,19 @@ fn starts_metadata_token(s: &str) -> bool {
         || is_priority_metadata_start(s)
         || s.starts_with('#')
         || s.starts_with('^')
-        || ((s.starts_with('[') || s.starts_with('(')) && s.contains("::"))
+        || opens_inline_field(s)
+}
+
+/// Whether `s` opens a Dataview inline field: `[key::` or `(key::`. Looks no
+/// further than the key, so asking costs the length of the key.
+fn opens_inline_field(s: &str) -> bool {
+    let Some(after) = s.strip_prefix(['[', '(']) else {
+        return false;
+    };
+    let key = after
+        .find(|c: char| !is_dataview_key_char(c))
+        .unwrap_or(after.len());
+    key > 0 && after[key..].starts_with("::")
 }
 
 fn is_priority_metadata_start(s: &str) -> bool {
