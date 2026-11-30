@@ -140,21 +140,40 @@ const LINK_PATH_ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::CONTRO
 /// as written, since they are the browser's to interpret. A destination
 /// whose escapes do not decode to UTF-8 is also kept as written.
 ///
+/// The path and the fragment are decoded apart, at the `#` as written, and a
+/// `#` the path's own escapes decode to stays escaped
+/// ([`turbovault_core::okf::escape_link_path`]). The first `#` of the
+/// result is then still where the fragment starts, so `C%23%20Notes.md` is
+/// the note `C# Notes.md` and not the note `C` at a heading.
+///
 /// # Examples
 ///
 /// ```
 /// use turbovault_parser::parsers::link_utils::markdown_link_target;
 ///
 /// assert_eq!(markdown_link_target("My%20Note.md#Part%20Two"), "My Note.md#Part Two");
+/// assert_eq!(markdown_link_target("C%23%20Notes.md#Part"), "C%23 Notes.md#Part");
 /// assert_eq!(markdown_link_target("https://example.com/a%20b"), "https://example.com/a%20b");
 /// ```
 pub fn markdown_link_target(destination: &str) -> String {
     if classify_url(destination) == LinkType::ExternalLink {
         return destination.to_string();
     }
-    percent_encoding::percent_decode_str(destination)
-        .decode_utf8()
-        .map_or_else(|_| destination.to_string(), |decoded| decoded.into_owned())
+    let decode = |text: &str| {
+        percent_encoding::percent_decode_str(text)
+            .decode_utf8()
+            .map(|decoded| decoded.into_owned())
+    };
+    let (path, fragment) = destination.split_at(destination.find('#').unwrap_or(destination.len()));
+    match (decode(path), decode(fragment)) {
+        (Ok(path), Ok(fragment)) => {
+            format!(
+                "{}{fragment}",
+                turbovault_core::okf::escape_link_path(&path)
+            )
+        }
+        _ => destination.to_string(),
+    }
 }
 
 /// A vault path written as a Markdown link destination, escaped the way
@@ -244,6 +263,34 @@ mod tests {
         assert_eq!(classify_url("#a:b"), LinkType::Anchor);
         // Kept as written, not percent-decoded: the browser reads it.
         assert_eq!(markdown_link_target("FTP://host/a%20b"), "FTP://host/a%20b");
+    }
+
+    /// A `#` in a note's name, written `%23`, is part of the path. Decoded
+    /// with the rest, it was read as the start of a fragment, and the link
+    /// pointed at whatever note the text before it named.
+    #[test]
+    fn an_escaped_hash_stays_part_of_the_path() {
+        use turbovault_core::okf::normalize_link_target;
+
+        let target = markdown_link_target("C%23%20Notes.md#Part%20Two");
+        assert_eq!(target, "C%23 Notes.md#Part Two");
+        assert_eq!(classify_url(&target), LinkType::HeadingRef);
+        assert_eq!(
+            normalize_link_target(&target),
+            Some(vec!["c# notes".to_string()])
+        );
+
+        // What `markdown_link_path` writes for any name reads back as that
+        // name, a literal `%23` included.
+        for name in ["C# Notes.md", "50%23 off.md", "100% #1.md", "a%25b.md"] {
+            let read_back = markdown_link_target(&markdown_link_path(name));
+            assert_eq!(
+                normalize_link_target(&read_back),
+                normalize_link_target(&turbovault_core::okf::escape_link_path(name)),
+                "{name}"
+            );
+            assert_eq!(turbovault_core::okf::unescape_link_path(&read_back), name);
+        }
     }
 
     #[test]

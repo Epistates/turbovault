@@ -172,7 +172,7 @@ transaction suite's job.
 
 Corollary: `BatchWorld`'s isolation invokers use `plan` + `apply_changes`, not
 the `batch_execute` wire tool, on purpose. `batch_execute` returns
-`Ok(BatchResult { success: false, errors: [e.to_string()] })` on failure — it
+`Ok(BatchReport { success: false, errors: [..], .. })` on failure, which
 **stringifies the typed error kind** the `Outcome` assertions need. That
 envelope (and its atomicity semantics) is the transaction suite's concern, not
 WSS's.
@@ -193,8 +193,10 @@ contract nobody ratified, which is worse than a documented hole:
   and the `write_note` wire param take a `WriteMode`, but `VaultManager::write_file`
   and `BatchOperation` have none.
 - **`BatchOperation::UpdateLinks`** (`turbovault-0g4.8`). The only batch variant
-  with no arm, pending a decision on whether it survives at all (it is a naive,
-  non-OFM-aware `str::replace`). If it is removed, the gap closes by deletion.
+  with no arm. It has no standalone tool to share a `Case` table with, and
+  whether it survives is still undecided. It rewrites parsed links only and
+  holds its note to the content it read, like the other in-place batch
+  operations, so an arm for it would run `edit_note`'s cells.
 
 Neither is a *coverage* oversight: `just wss-audit` proves the tables match the CSV
 spec exactly for everything the spec does cover.

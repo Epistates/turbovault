@@ -99,7 +99,7 @@ There's no HTTP health endpoint. Check liveness with an MCP `ping`, or a TCP con
 
 ## Confirming destructive calls
 
-`delete_note`, a `move_note` that replaces the note at its destination (`dest_expected_hash` other than `absent`), `rollback_note` with `force`, a `batch_execute` that deletes or replaces notes (one question for the whole batch), and `add_vault`, which gives the agent a new folder, ask the user to confirm when the client supports form elicitation. Declining, cancelling or leaving the box unchecked stops the call with nothing changed. A client without elicitation is never asked. `--no-confirm-destructive` turns confirmation off.
+`delete_note` (the question says how many notes and canvases link to the note), a `move_note` or `move_file` that replaces what is at its destination (`dest_expected_hash` other than `absent`), `rollback_note` with `force`, a `batch_execute` that deletes or replaces notes (one question for the whole batch), and `add_vault`, which gives the agent a new folder, ask the user to confirm when the client supports form elicitation. Declining, cancelling or leaving the box unchecked stops the call with nothing changed. A client without elicitation is never asked. `--no-confirm-destructive` turns confirmation off.
 
 ## Search index
 

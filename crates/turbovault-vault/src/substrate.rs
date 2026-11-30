@@ -125,6 +125,25 @@ fn changes_to_outcome(changes: &[Change]) -> Vec<(String, bool)> {
     out
 }
 
+/// Refuse a plan that changes one path twice, as the Git substrate does.
+///
+/// Two changes to one path have no single meaning, and applied in order
+/// they are destructive: a move planned as "write the destination, then
+/// remove the source" deleted the note when both were the same file. Both
+/// ends of a rename count, so a rename onto itself is refused too.
+fn ensure_one_change_per_path(plan: &ChangePlan) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for path in plan.touched_paths() {
+        if seen.contains(&path) {
+            return Err(Error::validation_error(format!(
+                "duplicate change for path {path} in one plan"
+            )));
+        }
+        seen.insert(path);
+    }
+    Ok(())
+}
+
 /// A file's bytes, or `None` when it does not exist.
 ///
 /// Any other failure is an error, not an absence. Reading "could not read" as
@@ -238,8 +257,10 @@ impl DirectSubstrate {
 
     /// Apply `plan`: its preconditions are all checked before anything is
     /// written, then its changes land in order. A failure partway leaves the
-    /// earlier changes in place and says which change failed.
+    /// earlier changes in place and says which change failed. A plan that
+    /// changes one path twice is refused before anything is checked.
     pub async fn apply(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
+        ensure_one_change_per_path(plan)?;
         let _guard = self.write_lock.lock().await;
         // The in-process lock orders this process's writes; the file lock
         // orders them against other processes writing the same vault (one
@@ -336,12 +357,12 @@ impl DirectSubstrate {
                         Ok(())
                     } else {
                         Err(Error::concurrency_error(format!(
-                            "File modified since last read. Expected hash: {expected}, actual: {actual}. Re-read the file and retry."
+                            "File modified since last read: '{path}'. Expected hash: {expected}, actual: {actual}. Re-read the file and retry."
                         )))
                     }
                 }
                 None => Err(Error::concurrency_error(format!(
-                    "File does not exist but expected_hash '{expected}' was provided. The file may have been deleted."
+                    "File does not exist at '{path}', but expected_hash '{expected}' was provided. The file may have been deleted."
                 ))),
             },
         }
@@ -732,6 +753,37 @@ mod tests {
         let outcome = sub.apply(&plan).await.unwrap();
 
         assert_eq!(outcome.changed, vec![("a.md".to_string(), true)]);
+        assert_eq!(
+            tokio::fs::read_to_string(tmp.path().join("a.md"))
+                .await
+                .unwrap(),
+            "alpha"
+        );
+    }
+
+    /// A plan that writes a path and then removes it deleted the note a
+    /// move had just written onto itself. It is refused with nothing applied,
+    /// and so is a rename onto itself.
+    #[tokio::test]
+    async fn a_plan_that_changes_one_path_twice_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let sub = direct(&tmp);
+        sub.apply(&ChangePlan::new("seed").create("a.md", "alpha"))
+            .await
+            .unwrap();
+
+        let write_then_remove = ChangePlan::new("move")
+            .upsert("a.md", "alpha")
+            .remove("a.md");
+        let onto_itself = ChangePlan::new("rename").with_change(Change::Rename {
+            from: "a.md".into(),
+            to: "a.md".into(),
+        });
+        for plan in [write_then_remove, onto_itself] {
+            let error = sub.apply(&plan).await.unwrap_err();
+            assert!(matches!(error, Error::ValidationError { .. }), "{error}");
+            assert!(error.to_string().contains("a.md"), "{error}");
+        }
         assert_eq!(
             tokio::fs::read_to_string(tmp.path().join("a.md"))
                 .await

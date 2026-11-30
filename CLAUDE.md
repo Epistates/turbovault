@@ -177,7 +177,7 @@ Search, the link graph, similarity, vault stats, note resources and the plugin c
 - Every note is a resource, `obsidian://note/{vault}/{+path}`, listed, read as markdown and subscribable. The change listener sends `notifications/resources/updated` to subscribers and `list_changed` when notes come or go; while anyone is subscribed, a 2 s sweep catches outside edits without a tool call.
 - Five workflow prompts live in `tools/core_prompts.rs`, with completion for their arguments and the note template.
 - Slow tools report progress when the client sends a progress token, and honor cancellation only before they write.
-- `delete_note`, a `move_note` that replaces a note, a forced `rollback_note`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it. `--no-confirm-destructive` turns this off.
+- `delete_note` (the question says how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, a forced `rollback_note`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it. `--no-confirm-destructive` turns this off.
 
 ### 7. Security
 - **Vault registration.** `add_vault` is checked against `VaultRootPolicy`: a filesystem root, the home directory, hidden and application-data directories under home, and system directories are always refused; `--allowed-vault-roots` limits it further. With no roots configured, runtime registration is open on stdio and closed on network transports. Tool-supplied paths expand `~` only, never `$VAR`.
@@ -225,10 +225,15 @@ Without `sql`, the two SQL tools return a message saying how to enable them.
 ### Link graph updates
 A write publishes a change through the change listener: the cache entry is replaced, the graph removes the note's old edges and adds the new ones, and search and similarity apply the same change. Deleting a note turns its inbound links into broken links at once, or re-points them at another note of the same name; creating one takes the links that now mean it, including links that resolved elsewhere until then.
 
+### Moves, deletes and the links to a note
+The defaults are the same on both backends and in a batch. `move_note` rewrites the links to the note (`update_backlinks` defaults to true) and refuses a file that isn't a note, pointing at `move_file`. `move_file` renames any file byte for byte and rewrites the links and embeds to it in notes and canvases; the link graph holds notes only, so those links are found by reading the notes that mention the file's name. Both refuse a taken destination unless `dest_expected_hash` allows it. `delete_note` refuses while notes or canvases link to the note unless `on_backlinks` (`refuse`, `rewrite-stale-callout`, `force`) says otherwise; `force: true` is `on_backlinks: force`.
+
 ### Batch operations
 `turbovault-batch` defines the operation types and checks conflicts within a batch; it executes nothing. `batch_execute` translates a batch into one `ChangePlan`:
 - On a Git vault, a batch is one commit: all operations land or none do.
-- On a Direct vault, operations apply in order and a failure partway is reported with what already landed.
+- On a Direct vault, operations apply in order and a failure partway is reported with what already landed (`partial`).
+
+The report (`BatchReport`) has a record for each operation that ran (those that landed and the one that stopped the batch), as in 4.1: `operation_index`, `type`, a one-line `operation`, path, status, `success`, the note's new hash, `links_updated` and `affected_files`, never the content. The top-level `changes` list is deprecated and goes in 5.0. `failed_at` and the error name the operation that stopped the batch and its path.
 
 ### Templates
 Templates are built in (`doc`, `task`, `research` in `turbovault-tools/src/templates.rs`) with `{name}` placeholders filled in one pass; frontmatter is written with a YAML serializer. `create_from_template` records the template id in the note's frontmatter.

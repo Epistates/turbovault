@@ -138,6 +138,7 @@ mod scan;
 mod state;
 mod write;
 
+pub use paths::MoveTarget;
 use scan::*;
 use state::*;
 

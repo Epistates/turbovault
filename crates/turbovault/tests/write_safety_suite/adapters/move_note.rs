@@ -101,10 +101,9 @@ async fn move_batch(
 }
 
 /// The wire move: drive the real `move_note` MCP handler in-process, encoding
-/// BOTH preconditions as sentinel strings. `dest_expected_hash` is the NEEDED
-/// wire param (the handler has only a source `expected_hash` today), so the dest
-/// sweep is aspirational until the wire-decode commit adds it. `update_backlinks:
-/// false` uses the plain move path (note.md has no linkers either way).
+/// BOTH preconditions as sentinel strings. `update_backlinks` is left out, so
+/// the cells cover the move a caller gets by default on both backends, the
+/// link-aware one (note.md has no linkers, so it rewrites nothing).
 async fn move_wire(
     w: &WireWorld,
     from: &str,
@@ -117,7 +116,6 @@ async fn move_wire(
         "to": to,
         "expected_hash": sentinel(&from_pc),
         "dest_expected_hash": sentinel(&to_pc),
-        "update_backlinks": false,
     });
     w.call_tool("move_note", params).await
 }

@@ -657,14 +657,24 @@ impl VaultManager {
         // or a sync that changes thousands of notes would otherwise wait on
         // each read in turn. `buffered` keeps them in the order reported.
         let spec = Arc::clone(&self.scan_spec);
+        let folds_names = self.folds_names();
         let observed: Vec<(PathBuf, bool, Option<NoteReadResult>)> = futures::stream::iter(notes)
             .map(|(full_path, present)| {
                 let spec = Arc::clone(&spec);
                 async move {
                     let path = full_path.clone();
-                    let in_scope = tokio::task::spawn_blocking(move || spec.admits(&path))
-                        .await
-                        .unwrap_or(false);
+                    let in_scope = tokio::task::spawn_blocking(move || {
+                        // A note reported gone that still opens may be the
+                        // same file under a new spelling: on a filesystem
+                        // that folds names, `plan.md` opens `Plan.md`. Then
+                        // this name is gone, and nothing a walk would find.
+                        spec.admits(&path)
+                            && (present
+                                || !folds_names
+                                || paths::stored_spelling(&spec.root, path.clone()) == path)
+                    })
+                    .await
+                    .unwrap_or(false);
                     let read = if present && in_scope {
                         Some(read_note_with_fingerprint(&full_path, None).await)
                     } else {
@@ -710,7 +720,8 @@ impl VaultManager {
                         // observable in practice.
                         //
                         // A note that is there but out of the scan's reach
-                        // (too large, or behind a symlinked folder) is evicted
+                        // (too large, behind a symlinked folder, or stored
+                        // under another spelling of its name) is evicted
                         // however it was reported, so the cache never holds
                         // what a sweep can't find.
                         None if in_scope => IndexUpdate::Skip,

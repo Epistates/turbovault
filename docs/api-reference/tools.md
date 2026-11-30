@@ -11,14 +11,14 @@ Coming from 3.x, [the 4.0 migration guide](../migration/4.0.md) maps every old t
 - `read_note`: Note content (whole, or by lines and sections) with the hash for conflict detection
 - `write_note`: Create, overwrite, append or prepend (auto-creates directories; refuses a path with no extension); returns the note's new hash
 - `edit_note`: Surgical edits via SEARCH/REPLACE blocks; the text to change has to be in the note as given (whitespace aside), and a miss shows the closest passage instead of editing it; returns a unified diff and the note's new hash
-- `delete_note`: Delete a note, refusing while other notes link to it (or striking their links through); a note that is not there answers not found, so a retried delete that answers not found means it is already gone
-- `move_note`: Rename or relocate a note; Git-backed vaults atomically rewrite incoming wikilinks, Markdown links and canvas references
+- `delete_note`: Delete a note, refusing while other notes or canvases link to it unless asked to strike their links through or leave them broken, on every kind of vault; a note that is not there answers not found, so a retried delete that answers not found means it is already gone
+- `move_note`: Rename or relocate a note, rewriting the wikilinks, embeds, Markdown links and canvas references that point at it on every kind of vault (one commit on a Git-backed vault); never replaces a note unless asked to
 - `get_notes_info`: Existence, size, modified time, chosen frontmatter values, tags and hash for several notes at once
-- `move_file` *(advanced)*: Move or rename any file, such as an image or PDF
+- `move_file` *(advanced)*: Move or rename any file, such as an image, a PDF or a canvas, rewriting the links and embeds that point at it; never replaces a file unless asked to
 - `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version
 
 ## Batch & Git Fanout (3)
-- `batch_execute`: One all-or-nothing commit with `write_backend: git`; direct stays sequential
+- `batch_execute`: One all-or-nothing commit with `write_backend: git`; direct stays sequential. Each operation reports its type, path, status and the note's new hash
 - `fanout` *(advanced)*: `begin`, `commit` or `abandon` an isolated Git worktree for long or parallel work
 - `list_orphan_fanouts` *(advanced)*: Worktrees left behind by interrupted sessions
 

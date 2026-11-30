@@ -669,9 +669,10 @@ Updated line.
         moved["next_steps"],
         json!(["get_links", "get_related_notes"])
     );
-    assert_eq!(
-        moved["warnings"].as_array().expect("move warnings").len(),
-        1
+    // Links follow a move by default on every backend, so nothing warns.
+    assert!(
+        moved["warnings"].as_array().is_none_or(|w| w.is_empty()),
+        "{moved}"
     );
     let archived = call(&server, "read_note", json!({"path": "archive/work.md"})).await;
     assert_eq!(archived["data"]["content"], edited_content);
@@ -1871,10 +1872,13 @@ async fn audit_create_delete_and_unsupported_rollbacks_keep_public_state_consist
     assert_eq!(health_after_restore["data"]["total_notes"], 2);
 
     write_note(&server, "move.md", "# Move\n").await;
+    // A rename that leaves the links alone is one MOVE entry. (A move that
+    // updates them writes the note at its new path and then removes it, so
+    // it is recorded as the create and the delete it is made of.)
     call(
         &server,
         "move_note",
-        json!({"from": "move.md", "to": "moved.md"}),
+        json!({"from": "move.md", "to": "moved.md", "update_backlinks": false}),
     )
     .await;
     let moves = call(

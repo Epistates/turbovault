@@ -440,7 +440,7 @@ impl MetadataProvider {
 
     /// Move any file within vault (binary-safe, confirmation-protected)
     #[tool(
-        description = "Move or rename any file in the vault, such as an image or PDF, byte for byte. Links to it are not updated; to move a note and update the links to it, use move_note. A file already at the destination is replaced.",
+        description = "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. To move a note, use move_note.",
         title = "Move File",
         tags = ["write"],
         read_only = false,
@@ -449,6 +449,9 @@ impl MetadataProvider {
         open_world = false,
         output_schema = StandardResponse<MovedPayload>,
     )]
+    // Each argument is one of the tool's MCP parameters; the macro reads the
+    // input schema from this signature, and passes the request as `ctx`.
+    #[allow(clippy::too_many_arguments)]
     async fn move_file(
         &self,
         #[description(
@@ -464,9 +467,18 @@ impl MetadataProvider {
         )]
         expected_hash: Option<String>,
         #[description(
+            "What must be at the destination. Default `absent`, so an existing file is never replaced; a file's hash allows replacing that exact version, and `blind` replaces anything."
+        )]
+        dest_expected_hash: Option<String>,
+        #[description(
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the paths."
         )]
         commit_message: Option<String>,
+        #[description(
+            "Rewrite the links and embeds that point at the file, in notes and canvases, so they follow it. Default true; false leaves them pointing at the old path."
+        )]
+        update_backlinks: Option<bool>,
+        ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
         // Safety: confirmations must match
         if from != confirm_from {
@@ -484,39 +496,78 @@ impl MetadataProvider {
 
         let vault_name = self.get_active_vault_name().await?;
         let manager = self.get_active_vault_manager().await?;
+        self.confirm_move_replacing(
+            ctx,
+            &manager,
+            &vault_name,
+            &from,
+            &to,
+            dest_expected_hash.as_deref(),
+        )
+        .await?;
         let message = self
             .resolve_commit_message(commit_message, || format!("move_file {from} -> {to}"))
             .await?;
-        FileTools::new(manager)
-            .move_file(
-                &from,
-                &to,
-                turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
-                turbovault_core::Precondition::Blind,
-                &message,
-            )
-            .await
-            .map_err(to_mcp_error)?;
+        let updated_sources = if update_backlinks.unwrap_or(true) {
+            let updated = BatchTools::new(manager)
+                .move_file_with_link_updates(
+                    &from,
+                    &to,
+                    expected_hash.as_deref(),
+                    dest_expected_hash.as_deref(),
+                    &message,
+                )
+                .await
+                .map_err(to_mcp_error)?;
+            Some(updated)
+        } else {
+            FileTools::new(manager)
+                .move_file(
+                    &from,
+                    &to,
+                    turbovault_core::Precondition::for_in_place(expected_hash.as_deref()),
+                    turbovault_core::Precondition::from_wire(
+                        dest_expected_hash.as_deref(),
+                        turbovault_core::Precondition::ExpectAbsent,
+                    ),
+                    &message,
+                )
+                .await
+                .map_err(to_mcp_error)?;
+            None
+        };
 
-        self.after_write_one(
-            &vault_name,
-            VaultChange::Renamed {
+        let changes =
+            std::iter::once(VaultChange::Renamed {
                 from: from.clone(),
                 to: to.clone(),
-            },
-            WriteAttribution::host("move_file"),
-        )
-        .await;
-        StandardResponse::new(
+            })
+            .chain(updated_sources.iter().flatten().map(|source| {
+                VaultChange::Modified {
+                    path: source.clone(),
+                }
+            }));
+        self.after_write(&vault_name, changes, WriteAttribution::host("move_file"))
+            .await;
+        let links_left = updated_sources.is_none();
+        let response = StandardResponse::new(
             vault_name,
             "move_file",
             MovedPayload {
                 from,
                 to,
                 status: "moved",
-                link_sources_updated: None,
+                link_sources_updated: updated_sources,
             },
-        )
-        .to_json()
+        );
+        if links_left {
+            response
+                .with_warning(
+                    "Links pointing to the old path were not updated and may now be broken.",
+                )
+                .to_json()
+        } else {
+            response.to_json()
+        }
     }
 }

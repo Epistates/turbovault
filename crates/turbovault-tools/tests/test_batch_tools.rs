@@ -300,7 +300,9 @@ async fn test_batch_execute_rollback_on_error() {
         BatchOperation::WriteNote {
             path: "blocker.md/child.md".to_string(), // This will fail
             content: "# Never lands".to_string(),
-            expected_hash: None,
+            // `blind`: no precondition, so the gate passes and the write
+            // itself is what fails.
+            expected_hash: Some("blind".to_string()),
         },
         BatchOperation::WriteNote {
             path: "success2.md".to_string(),
@@ -395,7 +397,9 @@ async fn test_batch_execute_atomic_guarantees() {
         BatchOperation::WriteNote {
             path: "blocker.md/child.md".to_string(),
             content: "# Never lands".to_string(),
-            expected_hash: None,
+            // `blind`: no precondition, so the gate passes and the write
+            // itself is what fails.
+            expected_hash: Some("blind".to_string()),
         },
     ];
 
@@ -461,6 +465,7 @@ async fn test_plan_mixed_ops_builds_expected_changes_and_preconditions() {
 
     let mut frontmatter = HashMap::new();
     frontmatter.insert("status".to_string(), serde_json::json!("done"));
+    let existing_hash = manager.hash_bytes(b"# Existing\nOriginal content").unwrap();
 
     let ops = vec![
         BatchOperation::CreateNote {
@@ -472,7 +477,7 @@ async fn test_plan_mixed_ops_builds_expected_changes_and_preconditions() {
             path: "existing.md".to_string(),
             frontmatter: frontmatter.clone(),
             merge: Some(true),
-            expected_hash: Some("cafebabe".to_string()),
+            expected_hash: Some(existing_hash.clone()),
         },
         BatchOperation::ManageTags {
             path: "tagged.md".to_string(),
@@ -520,10 +525,14 @@ async fn test_plan_mixed_ops_builds_expected_changes_and_preconditions() {
             ("new.md".to_string(), Precondition::ExpectAbsent),
             (
                 "existing.md".to_string(),
-                Precondition::ExpectBlob("cafebabe".to_string())
+                Precondition::ExpectBlob(existing_hash)
+            ),
+            (
+                "tagged.md".to_string(),
+                Precondition::ExpectBlob(manager.hash_bytes(b"# Tagged\n").unwrap())
             ),
         ],
-        "tagged.md carries no precondition — its op passed expected_hash: None"
+        "tagged.md passed no expected_hash, so it is held to the content its change was made from"
     );
 }
 
@@ -694,11 +703,11 @@ async fn test_batch_partial_failure_reports_the_op_that_landed() {
         },
         BatchOperation::WriteNote {
             // Fails in the apply loop: create_dir_all("blocker.md") hits the
-            // existing regular file. No expected_hash => no precondition, so
-            // the gate never touches this path.
+            // existing regular file. `blind` => no precondition, so the gate
+            // never touches this path.
             path: "blocker.md/child.md".to_string(),
             content: "# never lands".to_string(),
-            expected_hash: None,
+            expected_hash: Some("blind".to_string()),
         },
         BatchOperation::CreateNote {
             path: "vc.md".to_string(),
@@ -737,8 +746,9 @@ async fn test_batch_partial_failure_reports_the_op_that_landed() {
         .error
         .as_deref()
         .expect("the failing op carries its error");
+    // The error names the operation and its path, then says what failed.
     assert!(
-        failure.starts_with("I/O error:"),
+        failure.starts_with("operation 1 (WriteNote blocker.md/child.md): I/O error:"),
         "the apply loop must have stopped on a filesystem failure — a \
          precondition rejection would have aborted at the gate with nothing \
          written, and this test would be pinning nothing. Got: {failure}"
@@ -1191,4 +1201,520 @@ async fn batch_paths_through_a_symlinked_folder_stay_in_the_vault() {
     }
     assert!(temp_dir.path().join("escaped.md").is_file());
     assert!(temp_dir.path().join("climbed.md").is_file());
+}
+
+// ==================== A note named another way ====================
+
+/// Whether the filesystem under `dir` finds a name whatever its case, as the
+/// default macOS and Windows ones do.
+fn folds_case(dir: &std::path::Path) -> bool {
+    std::fs::write(dir.join("CaseProbe.tmp"), b"x").unwrap();
+    let folds = dir.join("caseprobe.tmp").exists();
+    std::fs::remove_file(dir.join("CaseProbe.tmp")).unwrap();
+    folds
+}
+
+fn edit_note(path: &str, search: &str, replace: &str) -> BatchOperation {
+    BatchOperation::EditNote {
+        path: path.into(),
+        edits: format!("<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE"),
+        expected_hash: None,
+    }
+}
+
+/// Each operation is planned from the note as it is before the batch, so two
+/// on one note must be refused. The check compared the paths as written, and
+/// `n.md` and `./n.md` both ran: the second replaced the first's edit and the
+/// batch reported both applied.
+#[tokio::test]
+async fn test_two_operations_on_one_note_under_two_spellings_collide() {
+    const TASKS: &str = "- [ ] first\n- [ ] second\n";
+    let (temp_dir, manager) = setup_vault_with_files(&[("sub/n.md", TASKS)]).await;
+    let mut second_spellings = vec!["./sub/n.md", "sub/../sub/n.md"];
+    if folds_case(temp_dir.path()) {
+        second_spellings.push("Sub/N.md");
+    }
+
+    for spelling in second_spellings {
+        let result = BatchTools::new(manager.clone())
+            .batch_execute(
+                vec![
+                    edit_note("sub/n.md", "- [ ] first", "- [x] first"),
+                    edit_note(spelling, "- [ ] second", "- [x] second"),
+                ],
+                "batch",
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success, "{spelling} was not seen as sub/n.md");
+        assert!(
+            result.errors[0].contains("intra-batch path collision"),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp_dir.path().join("sub/n.md")).unwrap(),
+            TASKS
+        );
+    }
+}
+
+/// Two notes that don't exist yet and differ only by case are one file on a
+/// filesystem that folds names: the second create would replace the first.
+#[tokio::test]
+async fn test_two_creates_that_would_be_one_file_collide() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    if !folds_case(temp_dir.path()) {
+        return;
+    }
+    let create = |path: &str, content: &str| BatchOperation::CreateNote {
+        path: path.into(),
+        content: content.into(),
+        force: None,
+    };
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![create("Topic.md", "first"), create("topic.md", "second")],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(!temp_dir.path().join("Topic.md").exists());
+}
+
+/// A batch delete refuses by default when other notes link to the note. Named
+/// in another case, the note's backlinks were not found and it was deleted.
+#[tokio::test]
+async fn test_batch_delete_by_another_case_is_refused_over_backlinks() {
+    let (temp_dir, manager) =
+        setup_vault_with_files(&[("notes/old.md", "# Old\n"), ("index.md", "See [[old]].\n")])
+            .await;
+    if !folds_case(temp_dir.path()) {
+        return;
+    }
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![BatchOperation::DeleteNote {
+                path: "Notes/Old.md".into(),
+                expected_hash: None,
+                on_backlinks: None,
+            }],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(result.errors[0].contains("index.md"), "{:?}", result.errors);
+    assert!(temp_dir.path().join("notes/old.md").exists());
+}
+
+/// A delete that strikes the links through, by a `..` path and by another
+/// case: the links are marked either way.
+#[tokio::test]
+async fn test_delete_with_stale_links_by_another_spelling_marks_the_links() {
+    let files = [("notes/old.md", "# Old\n"), ("index.md", "See [[old]].\n")];
+    let mut spellings = vec!["notes/../notes/old.md"];
+    if folds_case(TempDir::new().unwrap().path()) {
+        spellings.push("Notes/Old.md");
+    }
+
+    for spelling in spellings {
+        let (temp_dir, manager) = setup_vault_with_files(&files).await;
+        let updated = BatchTools::new(manager)
+            .delete_file_with_link_rewrite_to_stale(spelling, None, "delete")
+            .await
+            .unwrap();
+
+        assert_eq!(updated, ["index.md"], "{spelling}");
+        assert_eq!(
+            std::fs::read_to_string(temp_dir.path().join("index.md")).unwrap(),
+            "See ~~[[old]]~~.\n"
+        );
+        assert!(!temp_dir.path().join("notes/old.md").exists());
+    }
+}
+
+// ==================== A batch holds each note to what it read ====================
+
+/// One of each operation that changes a note in place, on `n.md`, with no
+/// `expected_hash`.
+fn in_place_operations() -> Vec<BatchOperation> {
+    let mut frontmatter = HashMap::new();
+    frontmatter.insert("status".to_string(), serde_json::json!("done"));
+    vec![
+        edit_note("n.md", "status: draft", "status: done"),
+        BatchOperation::UpdateFrontmatter {
+            path: "n.md".into(),
+            frontmatter,
+            merge: None,
+            expected_hash: None,
+        },
+        BatchOperation::ManageTags {
+            path: "n.md".into(),
+            operation: "add".into(),
+            tags: vec!["reviewed".into()],
+            expected_hash: None,
+        },
+        BatchOperation::UpdateLinks {
+            file: "n.md".into(),
+            old_target: "Plan".into(),
+            new_target: "Roadmap".into(),
+            expected_hash: None,
+        },
+    ]
+}
+
+const DRAFT: &str = "---\nstatus: draft\n---\n\nSee [[Plan]].\n";
+
+/// A batch plans every operation, then applies the plan. A change saved to a
+/// note in between (in Obsidian, by another tool call) used to be overwritten
+/// by content computed from the older text, because an operation without an
+/// `expected_hash` put no guard on its note. Each one now holds the note to
+/// the content it read, as `edit_note` does on its own.
+#[tokio::test]
+async fn test_batch_in_place_operations_do_not_overwrite_a_later_save() {
+    for operation in in_place_operations() {
+        let (temp_dir, manager) = setup_vault_with_files(&[("n.md", DRAFT)]).await;
+        let note = temp_dir.path().join("n.md");
+        let tools = BatchTools::new(manager.clone());
+
+        let plan = tools.plan(std::slice::from_ref(&operation)).await.unwrap();
+        assert_eq!(
+            plan.preconditions,
+            [(
+                "n.md".to_string(),
+                Precondition::ExpectBlob(manager.hash_bytes(DRAFT.as_bytes()).unwrap())
+            )],
+            "{operation:?}"
+        );
+
+        let saved = format!("{DRAFT}\nSaved from Obsidian.\n");
+        std::fs::write(&note, &saved).unwrap();
+        let refused = manager.apply_changes(&plan).await.unwrap_err();
+
+        assert!(
+            matches!(refused, turbovault_core::Error::ConcurrencyError { .. }),
+            "{operation:?}: {refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), saved);
+    }
+}
+
+/// An `expected_hash` that isn't the hash of the note as the batch finds it
+/// is refused while the batch is planned, naming the note.
+#[tokio::test]
+async fn test_batch_in_place_operation_with_a_stale_hash_is_refused() {
+    let (temp_dir, manager) = setup_vault_with_files(&[("n.md", DRAFT)]).await;
+    let stale = manager.hash_bytes(b"an older version").unwrap();
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![BatchOperation::EditNote {
+                path: "n.md".into(),
+                edits: "<<<<<<< SEARCH\nstatus: draft\n=======\nstatus: done\n>>>>>>> REPLACE"
+                    .into(),
+                expected_hash: Some(stale),
+            }],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(result.errors[0].contains("n.md"), "{:?}", result.errors);
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("n.md")).unwrap(),
+        DRAFT
+    );
+}
+
+fn rename_only(from: &str, to: &str) -> BatchOperation {
+    BatchOperation::MoveNote {
+        from: from.into(),
+        to: to.into(),
+        expected_hash: None,
+        dest_expected_hash: None,
+        update_backlinks: Some(false),
+    }
+}
+
+/// A batch move without link updates was planned as "remove the source, then
+/// write the destination", from content read while planning and with no
+/// guard on the source. It is one rename, held to the content read.
+#[tokio::test]
+async fn test_batch_rename_only_move_is_one_guarded_rename() {
+    let (temp_dir, manager) = setup_vault_with_files(&[("a.md", "v1\n")]).await;
+    let tools = BatchTools::new(manager.clone());
+
+    let plan = tools.plan(&[rename_only("a.md", "b.md")]).await.unwrap();
+    assert_eq!(
+        plan.changes,
+        [Change::Rename {
+            from: "a.md".into(),
+            to: "b.md".into()
+        }]
+    );
+    assert_eq!(
+        plan.preconditions,
+        [
+            (
+                "a.md".to_string(),
+                Precondition::ExpectBlob(manager.hash_bytes(b"v1\n").unwrap())
+            ),
+            ("b.md".to_string(), Precondition::ExpectAbsent),
+        ]
+    );
+
+    // Saved after the plan was built: the move is refused, not applied with
+    // the older text.
+    std::fs::write(temp_dir.path().join("a.md"), "v1\n\nSaved from Obsidian.\n").unwrap();
+    assert!(manager.apply_changes(&plan).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("a.md")).unwrap(),
+        "v1\n\nSaved from Obsidian.\n"
+    );
+    assert!(!temp_dir.path().join("b.md").exists());
+}
+
+/// A rename-only batch move into a folder that can't be written used to
+/// remove the source and then fail to write the destination, leaving the
+/// note at neither path.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_failed_batch_rename_only_move_keeps_the_note() {
+    let (temp_dir, manager) =
+        setup_vault_with_files(&[("a.md", "the only copy\n"), ("archive/keep.md", "")]).await;
+    let locked = temp_dir.path().join("archive");
+    if !lock_dir(&locked) {
+        return;
+    }
+
+    let result = BatchTools::new(manager)
+        .batch_execute(vec![rename_only("a.md", "archive/a.md")], "batch")
+        .await
+        .unwrap();
+    unlock_dir(&locked);
+
+    assert!(!result.success);
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("a.md")).unwrap(),
+        "the only copy\n"
+    );
+}
+
+/// `WriteNote` follows `write_note`: with no `expected_hash` it only creates,
+/// and replacing a note takes the note's hash, or `blind`.
+#[tokio::test]
+async fn test_batch_write_note_needs_a_hash_to_replace_a_note() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    let tools = BatchTools::new(manager.clone());
+    let existing = temp_dir.path().join("existing.md");
+    let original = std::fs::read_to_string(&existing).unwrap();
+    let write = |path: &str, content: &str, expected_hash: Option<String>| {
+        tools.batch_execute(
+            vec![BatchOperation::WriteNote {
+                path: path.into(),
+                content: content.into(),
+                expected_hash,
+            }],
+            "batch",
+        )
+    };
+
+    let refused = write("existing.md", "replaced", None).await.unwrap();
+    assert!(!refused.success);
+    assert!(
+        refused.errors[0].contains("expected_hash"),
+        "{:?}",
+        refused.errors
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
+
+    let created = write("fresh.md", "new", None).await.unwrap();
+    assert!(created.success, "{:?}", created.errors);
+
+    let hash = manager.hash_bytes(original.as_bytes()).unwrap();
+    let replaced = write("existing.md", "second", Some(hash)).await.unwrap();
+    assert!(replaced.success, "{:?}", replaced.errors);
+    let blind = write("existing.md", "third", Some("blind".into()))
+        .await
+        .unwrap();
+    assert!(blind.success, "{:?}", blind.errors);
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "third");
+}
+
+/// `CreateNote` creates. `force: true` used to make it a blind write over
+/// whatever was there; replacing a note is `WriteNote`'s, with a hash.
+#[tokio::test]
+async fn test_batch_create_note_never_replaces_a_note() {
+    let (temp_dir, manager) = setup_test_vault().await;
+    let existing = temp_dir.path().join("existing.md");
+    let original = std::fs::read_to_string(&existing).unwrap();
+
+    for force in [None, Some(true)] {
+        let result = BatchTools::new(manager.clone())
+            .batch_execute(
+                vec![BatchOperation::CreateNote {
+                    path: "existing.md".into(),
+                    content: "replaced".into(),
+                    force,
+                }],
+                "batch",
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success, "force: {force:?}");
+        assert!(
+            result.errors[0].contains("WriteNote"),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
+    }
+}
+
+// ==================== UpdateLinks ====================
+
+/// `UpdateLinks` re-points the links to one target at another. It was a text
+/// replace over the whole note, so re-pointing `Plan` at `Roadmap` also
+/// rewrote the title, a heading, the prose, a code block and the link to
+/// `Planning Poker`.
+#[tokio::test]
+async fn test_batch_update_links_changes_links_only() {
+    let note = "\
+---
+title: Planning notes
+---
+# Planning
+
+See [[Plan]], [[Plan|the plan]] and [the plan](Plan.md#Goals). The Plan is due Friday.
+A different note: [[Planning Poker]].
+
+```sh
+cp Plan.md backup/
+```
+";
+    let (temp_dir, manager) = setup_vault_with_files(&[
+        ("n.md", note),
+        ("Plan.md", "# Plan\n"),
+        ("Planning Poker.md", "# Poker\n"),
+    ])
+    .await;
+
+    let result = BatchTools::new(manager)
+        .batch_execute(
+            vec![BatchOperation::UpdateLinks {
+                file: "n.md".into(),
+                old_target: "Plan".into(),
+                new_target: "Roadmap".into(),
+                expected_hash: None,
+            }],
+            "batch",
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.errors);
+    let expected = note
+        .replace("[[Plan]]", "[[Roadmap]]")
+        .replace("[[Plan|the plan]]", "[[Roadmap|the plan]]")
+        .replace("(Plan.md#Goals)", "(Roadmap.md#Goals)");
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("n.md")).unwrap(),
+        expected
+    );
+}
+
+/// A vault holding `files` on the Git backend, with one commit of them.
+async fn setup_git_vault_with_files(files: &[(&str, &str)]) -> (TempDir, Arc<VaultManager>) {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = temp_dir.path();
+    for (path, content) in files {
+        std::fs::write(root.join(path), content).unwrap();
+    }
+    let mut options = git2::RepositoryInitOptions::new();
+    options.initial_head("main");
+    let repo = git2::Repository::init_opts(root, &options).unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let author = git2::Signature::now("Test", "test@example.com").unwrap();
+    repo.commit(Some("HEAD"), &author, &author, "seed", &tree, &[])
+        .unwrap();
+
+    let mut config = ConfigProfile::Development.create_config();
+    config.vaults.push(
+        VaultConfig::builder("test", root)
+            .write_backend(turbovault_core::config::WriteBackend::Git)
+            .build()
+            .unwrap(),
+    );
+    let manager = VaultManager::new(config).unwrap();
+    manager.initialize().await.unwrap();
+    (temp_dir, Arc::new(manager))
+}
+
+/// A batch whose plan is refused when it applies, with nothing written,
+/// says which operation stopped it and names the path. It used to report
+/// `failed_at: None` and an error with no path in it.
+#[tokio::test]
+async fn test_a_batch_refused_at_apply_names_the_operation_and_path() {
+    for git in [false, true] {
+        let files = [("keep.md", "# Keep\n")];
+        let (temp_dir, manager) = if git {
+            setup_git_vault_with_files(&files).await
+        } else {
+            setup_vault_with_files(&files).await
+        };
+        // A well-formed hash of other content: the delete's guard fails when
+        // the plan applies, not while it is built.
+        let stale = if git { "0".repeat(40) } else { "0".repeat(64) };
+        let report = BatchTools::new(manager)
+            .batch_execute_report(
+                &[
+                    BatchOperation::CreateNote {
+                        path: "new.md".into(),
+                        content: "# New\n".into(),
+                        force: None,
+                    },
+                    BatchOperation::DeleteNote {
+                        path: "keep.md".into(),
+                        expected_hash: Some(stale),
+                        on_backlinks: Some("force".into()),
+                    },
+                ],
+                "batch",
+            )
+            .await
+            .unwrap();
+
+        assert!(!report.success, "git={git}");
+        assert_eq!(report.executed, 0, "git={git}");
+        assert_eq!(report.failed_at, Some(1), "git={git}: {:?}", report.errors);
+        assert!(!report.partial, "git={git}");
+        assert!(
+            report.errors[0].contains("keep.md"),
+            "git={git}: {:?}",
+            report.errors
+        );
+        // Only the operation that ran is recorded: the create never landed.
+        assert_eq!(report.records.len(), 1, "git={git}");
+        assert_eq!(report.records[0].operation_index, 1, "git={git}");
+        assert_eq!(
+            report.records[0].status,
+            turbovault_tools::OperationStatus::Failed
+        );
+        assert!(!temp_dir.path().join("new.md").exists(), "git={git}");
+        assert!(temp_dir.path().join("keep.md").exists(), "git={git}");
+    }
 }

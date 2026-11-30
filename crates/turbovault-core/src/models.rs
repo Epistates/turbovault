@@ -183,7 +183,9 @@ pub struct Link {
     /// The note the link is in.
     pub source_file: PathBuf,
     /// The target as written, with Markdown escapes decoded: `Note`,
-    /// `folder/Note#Heading`, `My Note.md`.
+    /// `folder/Note#Heading`, `My Note.md`. The first `#` starts the
+    /// fragment; a `#` in the path of a Markdown link stays `%23` (see
+    /// [`crate::okf::escape_link_path`]).
     pub target: String,
     /// The alias or link text, if the link has one.
     pub display_text: Option<String>,

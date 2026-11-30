@@ -309,7 +309,7 @@ async fn the_substrate_entry_refuses_paths_that_are_not_plain() {
 
     for path in ["../x.md", "./x.md", "a/../x.md", "/abs.md", ""] {
         let plan = ChangePlan::new("raw").upsert(path, "x");
-        let refused = manager.apply_through_substrate(&plan).await;
+        let refused = manager.apply_through_substrate(&plan, &[]).await;
         assert!(
             matches!(refused, Err(Error::InvalidPath { .. })),
             "{path:?}: {refused:?}"
@@ -320,7 +320,7 @@ async fn the_substrate_entry_refuses_paths_that_are_not_plain() {
         .expect_absent("../x.md");
     assert!(
         manager
-            .apply_through_substrate(&precondition)
+            .apply_through_substrate(&precondition, &[])
             .await
             .is_err()
     );
@@ -706,6 +706,59 @@ async fn allowed_operations_is_checked_per_kind_of_change() {
         .remove("other.md");
     assert!(manager.apply_changes(&move_and_delete).await.is_err());
     assert!(temp_dir.path().join("other.md").exists());
+}
+
+/// A move that changes the note on the way (its own links are rewritten)
+/// writes other bytes than it removes, so the bytes can't show it is a move.
+/// The caller names it, and it then needs `move`, not `write` and `delete`.
+/// A name without both halves in the plan allows nothing.
+#[tokio::test]
+async fn a_named_move_needs_the_move_operation() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("a.md"), "See [[a]].\n").unwrap();
+    std::fs::write(temp_dir.path().join("other.md"), "# Other\n").unwrap();
+    let manager = manager_with_vault(temp_dir.path(), |vault| {
+        vault.allowed_operations = Some(["read".to_string(), "move".to_string()].into());
+    });
+    manager.initialize().await.unwrap();
+    let token = manager.hash_bytes(b"See [[a]].\n").unwrap();
+    let moved = ChangePlan::new("move")
+        .upsert("b.md", b"See [[b]].\n".to_vec())
+        .expect_blob("a.md", token)
+        .remove("a.md");
+    let pair = [("a.md".to_string(), "b.md".to_string())];
+
+    // Unnamed, it reads as a write and a delete.
+    assert!(manager.apply_changes(&moved).await.is_err());
+    assert!(temp_dir.path().join("a.md").exists());
+
+    // Naming a move doesn't cover a delete or a write that isn't its half.
+    let delete = ChangePlan::new("rm").remove("other.md");
+    assert!(
+        manager
+            .apply_changes_with_moves(&delete, &[("other.md".to_string(), "gone.md".to_string())])
+            .await
+            .is_err()
+    );
+    let write = ChangePlan::new("add").upsert("b.md", b"# B\n".to_vec());
+    assert!(
+        manager
+            .apply_changes_with_moves(&write, &pair)
+            .await
+            .is_err()
+    );
+
+    manager
+        .apply_changes_with_moves(&moved, &pair)
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+    assert!(!temp_dir.path().join("a.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("b.md")).unwrap(),
+        "See [[b]].\n"
+    );
 }
 
 /// A vault's own `max_file_size` and `excluded_paths` apply to it, and
@@ -2763,6 +2816,141 @@ async fn a_note_addressed_in_another_unicode_form_is_one_note() {
     let composed: String = "café.md".nfc().collect();
     let addressed = manager.resolve_path(Path::new(&composed)).unwrap();
     assert_eq!(manager.relative_path(&addressed), stored);
+}
+
+/// `move_file` to the same name in another case renames the file. On a
+/// filesystem that folds names the destination used to resolve to the source,
+/// so the move reported success and changed nothing.
+#[tokio::test]
+async fn move_file_by_case_alone_renames_the_file() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("plan.md"), "# Plan\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        return;
+    }
+
+    // The default destination guard: nothing is replaced, so it has
+    // nothing to refuse.
+    manager
+        .move_file(
+            Path::new("plan.md"),
+            Path::new("Plan.md"),
+            Precondition::ExpectExists,
+            Precondition::ExpectAbsent,
+            "rename",
+        )
+        .await
+        .unwrap();
+
+    let stored: Vec<String> = std::fs::read_dir(temp_dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".md"))
+        .collect();
+    assert_eq!(stored, ["Plan.md"]);
+    assert_eq!(cached_paths(&manager).await, ["Plan.md"]);
+    manager.reconcile_now().await;
+    assert_eq!(cached_paths(&manager).await, ["Plan.md"]);
+}
+
+/// A move onto itself is refused, and a missing source is still not found
+/// first.
+#[tokio::test]
+async fn move_file_onto_itself_is_refused() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("a.md"), "# A\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+
+    let onto_itself = |path: &'static str| {
+        manager.move_file(
+            Path::new(path),
+            Path::new(path),
+            Precondition::ExpectExists,
+            Precondition::Blind,
+            "move",
+        )
+    };
+    assert!(matches!(
+        onto_itself("a.md").await,
+        Err(Error::ValidationError { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.path().join("a.md")).unwrap(),
+        "# A\n"
+    );
+    assert!(matches!(
+        onto_itself("ghost.md").await,
+        Err(Error::FileNotFound { .. })
+    ));
+}
+
+/// A note renamed by case alone outside the server (in Finder, in Obsidian)
+/// is one note under its new name. On a filesystem that folds names the old
+/// name still opens the file, which used to keep the old entry in the cache
+/// and the graph beside the new one for good.
+#[tokio::test]
+async fn a_case_only_rename_outside_the_server_leaves_one_note() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("plan.md"), "# Plan\n\nold text\n").unwrap();
+    std::fs::write(temp_dir.path().join("index.md"), "See [[plan]].\n").unwrap();
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        // Here the rename is an ordinary delete and create.
+        return;
+    }
+
+    std::fs::rename(
+        temp_dir.path().join("plan.md"),
+        temp_dir.path().join("Plan.md"),
+    )
+    .unwrap();
+    std::fs::write(temp_dir.path().join("Plan.md"), "# Plan\n\nnew text\n").unwrap();
+
+    // The first pass settles it, and later ones have nothing left to report.
+    for _ in 0..3 {
+        manager.reconcile_now().await;
+        assert_eq!(cached_paths(&manager).await, ["Plan.md", "index.md"]);
+    }
+    assert_eq!(manager.get_stats().await.unwrap().total_files, 2);
+    assert_eq!(backlinks_of(&manager, "Plan.md").await, ["index.md"]);
+    let renamed = manager
+        .cached_note(&temp_dir.path().join("Plan.md"))
+        .await
+        .unwrap();
+    assert!(renamed.content.contains("new text"));
+}
+
+/// The same for a folder renamed by case: each note under it is one note.
+#[tokio::test]
+async fn a_folder_renamed_by_case_outside_the_server_does_not_double_its_notes() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::create_dir(temp_dir.path().join("projects")).unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        std::fs::write(temp_dir.path().join("projects").join(name), "text\n").unwrap();
+    }
+    let manager = VaultManager::new(create_test_config(temp_dir.path())).unwrap();
+    manager.initialize().await.unwrap();
+    if !paths::filesystem_folds_names(temp_dir.path()) {
+        return;
+    }
+
+    std::fs::rename(
+        temp_dir.path().join("projects"),
+        temp_dir.path().join("Projects"),
+    )
+    .unwrap();
+    manager.reconcile_now().await;
+    manager.reconcile_now().await;
+
+    assert_eq!(
+        cached_paths(&manager).await,
+        ["Projects/a.md", "Projects/b.md", "Projects/c.md"]
+    );
 }
 
 /// Three linked notes, one of which the parser panics on.

@@ -120,6 +120,8 @@ fn error_hint(error: &Error) -> Option<String> {
         Error::FileTooLarge { .. } => {
             "The server's max_file_size setting caps what the note tools read and write"
         }
+        // A refusal that already says what to pass instead needs no other.
+        Error::ConcurrencyError { reason } if reason.contains("dest_expected_hash") => return None,
         Error::ConcurrencyError { .. } => {
             "The note changed since you read it. Read it again for its current hash, then retry \
              with that hash as expected_hash"
@@ -923,6 +925,55 @@ impl CoreToolHandler {
         }
     }
 
+    /// Check a move's destination before anything is asked or written. A
+    /// taken destination is refused unless the caller allowed replacing
+    /// what is there (`dest_expected_hash` other than `absent`), and then the
+    /// user is asked to confirm. A rename by case, where the destination is
+    /// the source's own file under another spelling, is neither.
+    pub(super) async fn confirm_move_replacing(
+        &self,
+        ctx: &RequestContext,
+        manager: &VaultManager,
+        vault_name: &str,
+        from: &str,
+        to: &str,
+        dest_expected_hash: Option<&str>,
+    ) -> McpResult<()> {
+        let taken = manager
+            .resolve_path(std::path::Path::new(to))
+            .is_ok_and(|resolved| resolved.exists());
+        let same_file = || {
+            let stored = |path: &str| {
+                manager
+                    .resolve_path(std::path::Path::new(path))
+                    .map(|resolved| manager.file_key(&manager.relative_path(&resolved)))
+            };
+            matches!((stored(from), stored(to)), (Ok(a), Ok(b)) if a == b)
+        };
+        if !taken || same_file() {
+            return Ok(());
+        }
+        let what = if turbovault_core::is_note(std::path::Path::new(to)) {
+            "note"
+        } else {
+            "file"
+        };
+        if !dest_expected_hash.is_some_and(|token| token != "absent") {
+            return Err(to_mcp_error(Error::concurrency_error(format!(
+                "A {what} is already at '{to}', so nothing was moved. To replace it, pass \
+                 dest_expected_hash: its hash from read_note, or \"blind\" to replace it without \
+                 checking"
+            ))));
+        }
+        self.confirm_destructive(
+            ctx,
+            format!(
+                "Move `{from}` to `{to}` in the vault `{vault_name}`, replacing the {what} already at `{to}`?"
+            ),
+        )
+        .await
+    }
+
     /// Lifecycle tools that check paths against this server's root policy.
     pub(super) fn lifecycle_tools(&self) -> VaultLifecycleTools {
         VaultLifecycleTools::new(self.multi_vault_mgr.clone())
@@ -1690,20 +1741,6 @@ impl CoreToolHandler {
                         .unwrap_or(false)
             })
             .unwrap_or(false)
-    }
-
-    /// write-substrate-layering M4d: true when the active vault is on the git
-    /// backend. The manager already dispatches the substrate per write; this is
-    /// only for the handlers' backend-dependent DEFAULTS (delete_note's
-    /// force-by-default, move_note's update-backlinks-by-default) which differ
-    /// by backend and must be preserved (R10).
-    async fn active_vault_is_git(&self) -> McpResult<bool> {
-        Ok(self
-            .multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map(|c| matches!(c.write_backend, WriteBackend::Git))
-            .unwrap_or(false))
     }
 
     /// turbovault-qae.5.2: check-only half of the commit-message gate —

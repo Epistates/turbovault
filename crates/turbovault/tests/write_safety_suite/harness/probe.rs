@@ -186,22 +186,19 @@ impl Op<ManagerWorld> for Probe {
 impl Op<BatchWorld> for Probe {
     async fn invoke(&self, w: &BatchWorld, rel: &str, pc: Precondition) -> Observed {
         // Same precondition → batch-op mapping the write_note adapter uses: a
-        // strict create carries ExpectAbsent, an upsert carries the blob (or none).
+        // strict create carries ExpectAbsent; every other precondition rides
+        // WriteNote's expected_hash as the wire's sentinel, so Blind is
+        // spelled `"blind"` rather than left out (which only creates).
         let op = match pc {
             Precondition::ExpectAbsent => BatchOperation::CreateNote {
                 path: rel.to_string(),
                 content: PROBE_CONTENT.to_string(),
                 force: None,
             },
-            Precondition::ExpectBlob(oid) => BatchOperation::WriteNote {
+            pc => BatchOperation::WriteNote {
                 path: rel.to_string(),
                 content: PROBE_CONTENT.to_string(),
-                expected_hash: Some(oid),
-            },
-            _ => BatchOperation::WriteNote {
-                path: rel.to_string(),
-                content: PROBE_CONTENT.to_string(),
-                expected_hash: None,
+                expected_hash: sentinel(&pc),
             },
         };
         observe(w.apply_op(op).await, w.vault().read(rel))
