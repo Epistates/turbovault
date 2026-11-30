@@ -149,7 +149,7 @@ async fn upgrade_status(origins: &[&str], origin: Option<&str>) -> String {
         let _ = server
             .builder()
             .with_config(config)
-            .transport(turbomcp::Transport::websocket(&format!("127.0.0.1:{port}")))
+            .transport(turbomcp::Transport::websocket(format!("127.0.0.1:{port}")))
             .serve()
             .await;
     });

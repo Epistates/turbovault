@@ -65,10 +65,10 @@ fn ordinary_anchors_and_aliases_still_parse() {
 #[test]
 fn expansion_up_to_the_limit_parses() {
     // 91,000 numbers in all, and the lists that hold them: under the limit.
+    const { assert!(91_000 + 20 < MAX_FRONTMATTER_VALUES) };
     let yaml = multiplying_aliases(1000, 10, 8);
     assert!(parse_frontmatter_yaml::<serde_json::Value>(&yaml).is_ok());
     // A star that is no alias costs a count and changes nothing.
     let value: serde_json::Value = parse_frontmatter_yaml("title: \"**bold**\"\n").unwrap();
     assert_eq!(value["title"], "**bold**");
-    assert!(MAX_FRONTMATTER_VALUES >= 100_000);
 }

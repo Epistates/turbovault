@@ -845,13 +845,12 @@ impl<'a> Stages<'a> {
     }
 }
 
-/// Shared implementation handler used by the focused provider facade.
-
 /// The most notes a confirmation prompt names. A call that would replace or
 /// remove more is refused when the user would be asked
 /// ([`CoreToolHandler::confirm_paths`]).
 pub(crate) const MAX_CONFIRMED_PATHS: usize = 50;
 
+/// Shared implementation handler used by the focused provider facade.
 #[derive(Clone)]
 pub(super) struct CoreToolHandler {
     multi_vault_mgr: Arc<MultiVaultManager>,
