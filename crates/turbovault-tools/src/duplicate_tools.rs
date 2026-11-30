@@ -91,9 +91,8 @@ impl DuplicateTools {
     /// Pairs come most alike first, then by path, and at most `limit` of
     /// them. A pair is left out when both its notes are already in pairs
     /// listed above it, so three copies of one note are two pairs, not
-    /// three. `threshold` is held to 0.0 through 1.0, and at most
-    /// [`crate::similarity_engine::MAX_SIMILAR_PAIRS`] of the closest pairs
-    /// are considered.
+    /// three. `threshold` is held to 0.0 through 1.0, and at most the
+    /// closest 20,000 pairs are considered.
     pub fn find_duplicates_with(
         &self,
         engine: &SimilarityEngine,
