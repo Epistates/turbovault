@@ -647,13 +647,23 @@ async fn configured_vaults(
         // drift on the backend selection, including the warning about a
         // direct vault over a Git repository and the refusal of backend
         // options for a backend that has none.
-        let vault =
+        let mut vault =
             VaultLifecycleTools::build_config("default", &vault_path, write_backend, backend_opts)
                 .map_err(|error| format!("Failed to create vault config: {error}"))?;
         if let Some(index) = vaults.iter().position(|known| known.name == vault.name) {
             tracing::info!("--vault takes the place of the config file's vault 'default'");
             vaults.remove(index);
         }
+        // The vault named on the command line is the one to start on, as a
+        // flag overrides the config file: it is marked, and no other is.
+        for other in vaults.iter_mut().filter(|other| other.is_default) {
+            tracing::info!(
+                "--vault is active at startup, not '{}', which the config file marks is_default",
+                other.name
+            );
+            other.is_default = false;
+        }
+        vault.is_default = true;
         vaults.push(vault);
     }
     let marked: Vec<&str> = vaults
@@ -677,9 +687,10 @@ async fn configured_vaults(
 }
 
 /// Register the configured vaults, then the saved ones they don't name, and
-/// choose the active vault: the one the registry remembers, if it's still
-/// registered, else the configured vault marked `is_default`, else the first
-/// registered.
+/// choose the active vault: the configured vault marked `is_default` (the
+/// `--vault` one, when given), else the one the registry remembers, if it's
+/// still registered, else the first registered. What the operator configured
+/// always wins over what an earlier session left behind.
 ///
 /// A configured vault always takes the configured settings: a saved vault of
 /// the same name, left by an earlier session, is not registered, so a changed
@@ -767,9 +778,14 @@ async fn register_vaults(
         .map(|vault| vault.name.as_str());
     // Said with its reason, so a person whose startup vault changed (an
     // is_default that was ignored before 4.2 now counts) can see why.
-    let chosen = remembered
-        .map(|name| (name, "it was active when the server last ran"))
-        .or(marked.map(|name| (name, "the config file marks it is_default")))
+    let chosen = marked
+        .map(|name| {
+            (
+                name,
+                "it is the configured startup vault (--vault, or is_default in the config file)",
+            )
+        })
+        .or(remembered.map(|name| (name, "it was active when the server last ran")))
         .or(registered.first().map(|name| {
             let why = if registered.len() == 1 {
                 "it is the only vault registered"
@@ -1294,11 +1310,12 @@ mod tests {
         assert_eq!(expand_vault_path(temp.path()).unwrap(), temp.path());
     }
 
-    /// The active vault at startup: the one the registry remembers while it
-    /// is registered, else the configured vault marked `is_default`, else
-    /// the first registered.
+    /// The active vault at startup: the configured vault marked
+    /// `is_default`, else the one the registry remembers while it is
+    /// registered, else the first registered. A remembered vault never beats
+    /// a marked one.
     #[tokio::test]
-    async fn the_active_vault_is_remembered_then_marked_then_first() {
+    async fn the_active_vault_is_marked_then_remembered_then_first() {
         let dirs: Vec<tempfile::TempDir> =
             (0..3).map(|_| tempfile::TempDir::new().unwrap()).collect();
         let vault = |name: &str, dir: usize, marked: bool| {
@@ -1324,11 +1341,14 @@ mod tests {
 
         let configured = || vec![vault("a", 0, false), vault("b", 1, true)];
         let saved = || vec![vault("c", 2, false)];
-        assert_eq!(active_after(configured(), saved(), "c").await, "c");
+        assert_eq!(active_after(configured(), saved(), "c").await, "b");
+        assert_eq!(active_after(configured(), saved(), "a").await, "b");
         assert_eq!(active_after(configured(), saved(), "gone").await, "b");
         assert_eq!(active_after(configured(), saved(), "").await, "b");
-        let unmarked = vec![vault("a", 0, false), vault("b", 1, false)];
-        assert_eq!(active_after(unmarked, saved(), "").await, "a");
+        let unmarked = || vec![vault("a", 0, false), vault("b", 1, false)];
+        assert_eq!(active_after(unmarked(), saved(), "c").await, "c");
+        assert_eq!(active_after(unmarked(), saved(), "gone").await, "a");
+        assert_eq!(active_after(unmarked(), saved(), "").await, "a");
         assert_eq!(active_after(Vec::new(), saved(), "").await, "c");
     }
 

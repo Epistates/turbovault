@@ -31,7 +31,7 @@ TurboVault reads `~/.turbovault/config.yaml` when it exists; `--config <PATH>` (
 |---|---|---|
 | `name` | | The vault's registered name |
 | `path` | | The vault folder (`~` and `$VAR` are expanded). It must exist: a missing folder stops startup rather than being created |
-| `is_default` | `false` | Make this the active vault at startup, unless the registry remembers another that is still registered. At most one vault may set it |
+| `is_default` | `false` | Make this the active vault at startup, ahead of the one an earlier session left active. `--vault` overrides it. At most one vault may set it |
 | `write_backend` | `direct` | `direct` (atomic renames) or `git` (one commit per write) |
 | `git.branch` | current branch | Branch the Git backend commits to |
 | `git.merge_strategy` | `merge-commit` | How a fanout merges back: `merge-commit` or `fast-forward` |
