@@ -406,9 +406,7 @@ fn flow_item(item: &Value) -> String {
     if let Value::String(text) = item {
         let bare = yaml_serde::to_string(item).unwrap_or_default();
         let safe_in_brackets = !text.contains([',', '[', ']', '{', '}', '#', ':'])
-            && !text.starts_with([
-                '?', '-', '!', '&', '*', '|', '>', '\'', '"', '%', '@', '`',
-            ]);
+            && !text.starts_with(['?', '-', '!', '&', '*', '|', '>', '\'', '"', '%', '@', '`']);
         if bare.trim_end_matches('\n') == text && safe_in_brackets {
             return text.clone();
         }
