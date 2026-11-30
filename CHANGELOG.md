@@ -98,6 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`move_file` never replaces what is at its destination unless asked to.** It replaced whatever was there, a note included. A caller sees the move refused, saying a file is already there. To replace it, pass `dest_expected_hash` with its hash from `read_note`, or `"blind"`, as the refusal says; a client that supports elicitation then asks the user to confirm. `move_note` refuses a taken destination with the same message.
 - **`move_note` refuses a file that isn't a note.** It tried to read an image or a canvas as a note and failed with an encoding error. A caller sees an invalid-input error that names `move_file`, which renames any file byte for byte and updates the links to it.
 - **A batch `WriteNote` with no `expected_hash` only creates**, as `write_note` does, and `CreateNote` never replaces a note whatever `force` says. A caller sees the batch refused, naming the note that exists. To replace it, use `WriteNote` with the note's hash from `read_note` as `expected_hash`, or `"blind"`, as the refusal says.
+- **A batch refused before it writes anything records the operation that refused it.** `records` was empty for such a batch, and `failed_at` was `null`. It now holds one record, for that operation, with its `error`, and `failed_at` is its index, as a batch that stopped partway already reported. A client that counts records sees one where it saw none.
 
 ### Deprecated
 
