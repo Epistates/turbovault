@@ -1,7 +1,11 @@
 //! Core SQL engine: session management, table building, query execution
 
 use crate::convert::{json_type_name, payload_to_json};
+use gluesql::core::ast::{Expr as SqlAst, Literal, Query, Statement};
 use gluesql::core::plan::StatementPlan;
+use gluesql::core::sqlparser::dialect::PostgreSqlDialect;
+use gluesql::core::sqlparser::tokenizer::{Token, Tokenizer};
+use gluesql::core::store::Planner;
 use gluesql::params;
 use gluesql::prelude::{Glue, MemoryStorage, ParamLiteral, Payload};
 use serde_json::{Value, json};
@@ -19,10 +23,27 @@ pub const MAX_RESULT_ROWS: usize = 1000;
 
 /// How long a query may run before the caller gets an error instead.
 ///
-/// GlueSQL cannot be interrupted, so a query past this keeps its blocking
-/// thread until it finishes on its own; the caller and the async runtime are
-/// released at the deadline, and the session's tables go with the query.
+/// GlueSQL cannot be interrupted, so a query past this keeps its thread
+/// until it finishes on its own; the caller is released at the deadline, and
+/// the session's tables go with the query.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The deepest an expression in a query may nest, counting each operator in
+/// a chain such as `1 + 1 + 1` as a level, as the parsed query nests it.
+///
+/// GlueSQL reads and evaluates a query by recursion, one level per level of
+/// the expression, and a stack overflow ends the whole server. A chain of a
+/// hundred `+` is enough on the stack a thread gets by default.
+pub const MAX_SQL_EXPRESSION_DEPTH: usize = 128;
+
+/// Functions that build output out of proportion to the query: `SERIES(n)`
+/// makes `n` rows from nothing, and `REPEAT`, `LPAD` and `RPAD` make text of
+/// any length, in one row the row cap says nothing about.
+const REFUSED_FUNCTIONS: [&str; 4] = ["SERIES", "REPEAT", "LPAD", "RPAD"];
+
+/// The stack a query runs on. The depth bound keeps a query well inside it,
+/// with room for GlueSQL's frames in a debug build.
+const QUERY_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 /// SQL-based frontmatter query engine backed by GlueSQL.
 ///
@@ -313,21 +334,32 @@ impl SqlSession {
     /// most [`QUERY_TIMEOUT`], and each result keeps its first
     /// [`MAX_RESULT_ROWS`] rows.
     pub async fn query(&mut self, sql: &str) -> Result<Value> {
-        // The tables move to the blocking thread with the query and come
-        // back with its result. A query that times out keeps them.
+        check_query_shape(sql)?;
+        // The tables move to the query's thread with it and come back with
+        // its result. A query that times out keeps them. The thread is the
+        // query's own rather than one of the runtime's blocking threads, so
+        // a query that outlives its deadline holds nothing the runtime waits
+        // for, and it has the stack its depth bound is measured against.
         let mut glue = std::mem::replace(&mut self.glue, Glue::new(MemoryStorage::default()));
         let owned_sql = sql.to_string();
-        let task = tokio::task::spawn_blocking(move || {
-            let payloads = run_select(&mut glue, &owned_sql);
-            (glue, payloads)
-        });
-        let payloads = match tokio::time::timeout(QUERY_TIMEOUT, task).await {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("sql-query".to_string())
+            .stack_size(QUERY_STACK_BYTES)
+            .spawn(move || {
+                let payloads = run_select(&mut glue, &owned_sql);
+                let _ = sender.send((glue, payloads));
+            })
+            .map_err(|e| Error::other(format!("SQL query could not start: {e}")))?;
+        let payloads = match tokio::time::timeout(QUERY_TIMEOUT, receiver).await {
             Ok(Ok((glue, payloads))) => {
                 self.glue = glue;
                 payloads?
             }
-            Ok(Err(join_error)) => {
-                return Err(Error::other(format!("SQL query failed: {join_error}")));
+            Ok(Err(_)) => {
+                return Err(Error::other(
+                    "SQL query failed: its thread ended without an answer".to_string(),
+                ));
             }
             Err(_) => {
                 return Err(Error::other(format!(
@@ -359,38 +391,183 @@ struct SchemaInfo {
     nullable: bool,
 }
 
-/// Plan `sql` and run it if every statement is a query.
+/// Plan `sql` and run it if every statement is a query, each held to one
+/// row more than [`MAX_RESULT_ROWS`].
 fn run_select(glue: &mut Glue<MemoryStorage>, sql: &str) -> Result<Vec<Payload>> {
-    let plans = glue
-        .plan(sql)
-        .map_err(|e| Error::validation_error(format!("SQL error: {e}")))?;
-    if plans.is_empty() {
+    let sql_error =
+        |e: gluesql::core::error::Error| Error::validation_error(format!("SQL error: {e}"));
+    let parsed = gluesql::core::parse_sql::parse(sql).map_err(sql_error)?;
+    if parsed.is_empty() {
         return Err(Error::validation_error(
             "SQL error: no statement".to_string(),
         ));
     }
-    if !plans.iter().all(|plan| {
-        matches!(
-            plan,
-            StatementPlan::Query(_) | StatementPlan::ShowColumns { .. }
-        )
-    }) {
-        return Err(Error::validation_error(
-            "query_frontmatter_sql only runs SELECT statements: the tables are a read-only \
-             view of the vault"
-                .to_string(),
-        ));
+    let mut statements = parsed
+        .iter()
+        .map(gluesql::core::translate::translate)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sql_error)?;
+    for statement in &mut statements {
+        match statement {
+            Statement::Query(query) => cap_rows(query)?,
+            Statement::ShowColumns { .. } => {}
+            _ => {
+                return Err(Error::validation_error(
+                    "query_frontmatter_sql only runs SELECT statements: the tables are a \
+                     read-only view of the vault"
+                        .to_string(),
+                ));
+            }
+        }
     }
+    let plans = statements
+        .into_iter()
+        .map(|statement| glue.storage.plan(StatementPlan::from(statement)))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sql_error)?;
     plans
         .iter()
-        .map(|plan| {
-            glue.execute_stmt(plan)
-                .map_err(|e| Error::validation_error(format!("SQL error: {e}")))
-        })
+        .map(|plan| glue.execute_stmt(plan).map_err(sql_error))
         .collect()
 }
 
+/// Hold `query` to one row more than [`MAX_RESULT_ROWS`], so a result past
+/// the cap is never built in full and still shows it was cut. A smaller
+/// `LIMIT` of its own stands.
+fn cap_rows(query: &mut Query) -> Result<()> {
+    let cap = MAX_RESULT_ROWS + 1;
+    let own = match &query.limit {
+        None => None,
+        Some(SqlAst::Literal(Literal::Number(n))) => {
+            Some(n.to_string().parse::<usize>().map_err(|_| {
+                Error::validation_error(format!("SQL error: LIMIT {n} is not a row count"))
+            })?)
+        }
+        Some(_) => {
+            return Err(Error::validation_error(
+                "SQL error: LIMIT takes a number of rows".to_string(),
+            ));
+        }
+    };
+    if own.is_none_or(|own| own > cap) {
+        let cap = cap
+            .to_string()
+            .parse()
+            .map_err(|_| Error::other("the row cap is not a number".to_string()))?;
+        query.limit = Some(SqlAst::Literal(Literal::Number(cap)));
+    }
+    Ok(())
+}
+
+/// Refuse a query that would overflow the stack or build output out of
+/// proportion to itself, before GlueSQL parses it: an expression nested past
+/// [`MAX_SQL_EXPRESSION_DEPTH`] (parsing it would already recurse that
+/// deep), or a call to one of [`REFUSED_FUNCTIONS`].
+///
+/// This reads the query's tokens, not its tree. The depth it measures is an
+/// upper bound: within each pair of brackets, the operators in each
+/// comma-separated part, plus the deepest brackets inside it.
+fn check_query_shape(sql: &str) -> Result<()> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .map_err(|e| Error::validation_error(format!("SQL error: {e}")))?;
+
+    /// One open pair of brackets (or the whole query): the operators in
+    /// its current part, the deepest bracket inside that part, and the
+    /// deepest part so far.
+    #[derive(Default)]
+    struct Group {
+        operators: usize,
+        inner: usize,
+        deepest: usize,
+    }
+    impl Group {
+        fn end_part(&mut self) {
+            self.deepest = self.deepest.max(self.operators + self.inner);
+            self.operators = 0;
+            self.inner = 0;
+        }
+    }
+    let too_deep = || {
+        Error::validation_error(format!(
+            "SQL error: an expression nests more than {MAX_SQL_EXPRESSION_DEPTH} levels deep, \
+             the limit for query_frontmatter_sql; a long chain of operators counts one level \
+             for each"
+        ))
+    };
+
+    let mut groups = vec![Group::default()];
+    let meaningful: Vec<&Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    for (at, token) in meaningful.iter().enumerate() {
+        let group = groups
+            .last_mut()
+            .expect("the query's own group is never closed");
+        match token {
+            Token::LParen | Token::LBracket => groups.push(Group::default()),
+            Token::RParen | Token::RBracket => {
+                if groups.len() > 1 {
+                    let mut closed = groups.pop().expect("more than one group is open");
+                    closed.end_part();
+                    let parent = groups.last_mut().expect("the query's own group remains");
+                    parent.inner = parent.inner.max(closed.deepest + 1);
+                }
+            }
+            Token::Comma | Token::SemiColon => group.end_part(),
+            Token::Word(word) => {
+                let name = word.value.to_ascii_uppercase();
+                if matches!(meaningful.get(at + 1), Some(Token::LParen))
+                    && REFUSED_FUNCTIONS.contains(&name.as_str())
+                {
+                    return Err(Error::validation_error(format!(
+                        "SQL error: {name}() is not available in query_frontmatter_sql: it builds \
+                         rows or text out of proportion to the query"
+                    )));
+                }
+                match name.as_str() {
+                    // Operators that are words.
+                    "AND" | "OR" | "NOT" | "XOR" | "IS" | "IN" | "LIKE" | "ILIKE" | "BETWEEN"
+                    | "CASE" => group.operators += 1,
+                    // Clauses: what follows is another expression.
+                    "SELECT" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT"
+                    | "OFFSET" | "ON" | "JOIN" | "UNION" | "WHEN" | "THEN" | "ELSE" | "END" => {
+                        group.end_part();
+                    }
+                    _ => {}
+                }
+            }
+            Token::Period => {}
+            other => {
+                // Anything made only of punctuation is an operator: `+`,
+                // `||`, `::`, `->`. Literals and names are not.
+                let text = other.to_string();
+                if !text.is_empty()
+                    && !text.starts_with(['\'', '"', '`', '$'])
+                    && text.chars().all(|c| c.is_ascii_punctuation())
+                {
+                    group.operators += 1;
+                }
+            }
+        }
+        let group = groups
+            .last()
+            .expect("the query's own group is never closed");
+        if group.operators + group.inner > MAX_SQL_EXPRESSION_DEPTH
+            || groups.len() > MAX_SQL_EXPRESSION_DEPTH
+        {
+            return Err(too_deep());
+        }
+    }
+    Ok(())
+}
+
 /// [`payload_to_json`] with at most [`MAX_RESULT_ROWS`] rows.
+///
+/// The query was held to one row more than the cap ([`cap_rows`]), so a
+/// result that reaches it is marked `truncated`; how many rows there would
+/// have been in all is not known.
 fn capped_json(payload: Payload) -> Value {
     let (payload, total_rows) = match payload {
         Payload::Select { labels, mut rows } => {
@@ -408,7 +585,6 @@ fn capped_json(payload: Payload) -> Value {
     let mut value = payload_to_json(payload);
     if total_rows > MAX_RESULT_ROWS {
         value["truncated"] = json!(true);
-        value["total_rows"] = json!(total_rows);
     }
     value
 }
