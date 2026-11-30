@@ -520,6 +520,31 @@ pub fn http_server_config(
     Ok(builder.build())
 }
 
+/// The server configuration the WebSocket transport is served with: the
+/// browser origins it admits.
+///
+/// A browser lets any page open a WebSocket to a local port and read what
+/// comes back, so unlike HTTP, which keeps a page from reading replies with
+/// CORS, a page served from another local port (a development server, an
+/// app's web interface) must not count as trusted for being on localhost.
+/// Only the origins in `allowed_origins` are admitted. A client that sends
+/// no `Origin` at all is not a browser; it is admitted from loopback, and
+/// from elsewhere only with `allow_unauthenticated_network`, since the
+/// WebSocket transport has no authorization of its own.
+#[cfg(feature = "websocket")]
+pub fn websocket_server_config(security: &SecuritySettings) -> turbomcp_server::ServerConfig {
+    turbomcp_server::ServerConfig::builder()
+        .protocol(turbomcp::ProtocolConfig::multi_version())
+        .origin_validation(turbomcp_server::OriginValidationConfig {
+            allowed_origins: security.allowed_origins.iter().cloned().collect(),
+            allow_localhost: false,
+            trusted_proxies: security.trusted_proxies.clone(),
+            allow_missing_origin: security.allow_unauthenticated_network,
+            ..turbomcp_server::OriginValidationConfig::default()
+        })
+        .build()
+}
+
 #[cfg(feature = "http")]
 fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {

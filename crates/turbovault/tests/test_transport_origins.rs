@@ -6,8 +6,11 @@
 //! and each line of its body ran as a JSON-RPC request. The page can't read
 //! the reply, but a delete needs none. TurboVault's TCP loop now refuses a
 //! connection that does not open with JSON.
+//!
+//! WebSocket: any page served from localhost was admitted, and a page can
+//! read what a WebSocket sends back. Only configured origins are now.
 
-#![cfg(feature = "tcp")]
+#![cfg(any(feature = "websocket", feature = "tcp"))]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -129,4 +132,71 @@ async fn tcp_still_answers_a_client_that_opens_with_json() {
     assert!(reply.contains(r#""id":1"#), "{reply}");
     assert!(reply.contains("serverInfo"), "{reply}");
     assert!(vault.path().join("victim.md").exists());
+}
+
+#[cfg(feature = "websocket")]
+async fn upgrade_status(origins: &[&str], origin: Option<&str>) -> String {
+    use turbomcp::McpServerExt;
+
+    let port = free_port();
+    let settings = turbovault::security::SecuritySettings {
+        allowed_origins: origins.iter().map(|origin| origin.to_string()).collect(),
+        ..Default::default()
+    };
+    let config = turbovault::security::websocket_server_config(&settings);
+    let server = ObsidianMcpServer::new().expect("server");
+    tokio::spawn(async move {
+        let _ = server
+            .builder()
+            .with_config(config)
+            .transport(turbomcp::Transport::websocket(&format!("127.0.0.1:{port}")))
+            .serve()
+            .await;
+    });
+    let origin = origin.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        wait_for_listener(port);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut request = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
+             Sec-WebSocket-Version: 13\r\n"
+        );
+        if let Some(origin) = origin {
+            request.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).expect("send");
+        let mut buf = [0u8; 256];
+        let read = stream.read(&mut buf).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..read])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    })
+    .await
+    .expect("upgrade")
+}
+
+#[cfg(feature = "websocket")]
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_admits_only_configured_origins() {
+    for origin in [
+        "https://evil.example",
+        "http://localhost:4321",
+        "http://127.0.0.1:4321",
+    ] {
+        let status = upgrade_status(&[], Some(origin)).await;
+        assert!(status.contains("403"), "Origin {origin}: {status}");
+    }
+    // A client that sends no Origin is not a browser.
+    let status = upgrade_status(&[], None).await;
+    assert!(status.contains("101"), "no Origin: {status}");
+    // An origin the operator lists is admitted, localhost or not.
+    let status = upgrade_status(&["http://localhost:4321"], Some("http://localhost:4321")).await;
+    assert!(status.contains("101"), "a listed origin: {status}");
 }

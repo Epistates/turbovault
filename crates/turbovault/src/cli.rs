@@ -127,8 +127,9 @@ pub struct Args {
     #[arg(long, env = "TURBOVAULT_RATE_LIMIT_WINDOW_SECS")]
     rate_limit_window_secs: Option<u64>,
 
-    /// Comma-separated browser origins the HTTP transport accepts, besides
-    /// localhost.
+    /// Comma-separated browser origins the HTTP and WebSocket transports
+    /// accept. HTTP also accepts any localhost origin; WebSocket, which a
+    /// page can read replies from, accepts only these.
     #[arg(long, value_delimiter = ',', env = "TURBOVAULT_ALLOWED_ORIGINS")]
     allowed_origins: Vec<String>,
 
@@ -455,7 +456,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("Output format: {:?}", output_format);
             server
                 .builder()
-                .with_protocol(ProtocolConfig::multi_version())
+                .with_config(crate::security::websocket_server_config(&security))
                 .transport(turbomcp::Transport::websocket(&addr))
                 .serve()
                 .await?;

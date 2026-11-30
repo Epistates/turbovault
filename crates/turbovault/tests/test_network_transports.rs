@@ -181,8 +181,13 @@ async fn websocket_serves_an_mcp_session() {
         WebSocketBidirectionalConfig, WebSocketBidirectionalTransport,
     };
 
+    // With the origin policy the CLI serves it with: a client that sends
+    // no Origin, as this one, is not a browser.
     let (addr, stopped) = start_on_free_port(|port| {
-        serve(turbomcp::Transport::websocket(format!("127.0.0.1:{port}")))
+        serve_with(
+            turbomcp::Transport::websocket(format!("127.0.0.1:{port}")),
+            turbovault::security::websocket_server_config(&Default::default()),
+        )
     })
     .await;
 
