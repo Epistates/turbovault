@@ -50,6 +50,49 @@ pub struct VaultRepo {
     pub(crate) commit_outside_edits: bool,
 }
 
+/// Refuse a repository that would put a vault's writes, or its history,
+/// somewhere else: a working tree other than the vault folder (`core.worktree`
+/// in its config), or a Git directory outside the folder (`.git` as a file
+/// naming another repository). A vault folder can arrive from an archive or a
+/// sync with either already set. A linked worktree, which is how a fanout is
+/// checked out, is allowed when its Git directory names this folder back.
+fn check_layout(repo: &Repository, vault_root: &Path) -> Result<()> {
+    let canonical = |path: &Path| std::fs::canonicalize(path).map_err(Error::from);
+    let root = canonical(vault_root)?;
+    let refuse = |what: String| {
+        Err(Error::Core(turbovault_core::Error::config_error(format!(
+            "the Git repository at {} {what}, so TurboVault won't write through it. Remove the \
+             setting, or register the folder with write_backend=direct",
+            vault_root.display()
+        ))))
+    };
+    let Some(workdir) = repo.workdir() else {
+        return refuse("is bare".to_string());
+    };
+    if canonical(workdir)? != root {
+        return refuse(format!(
+            "has its working tree at {} (core.worktree)",
+            workdir.display()
+        ));
+    }
+    let git_dir = canonical(repo.path())?;
+    if git_dir.starts_with(&root) {
+        return Ok(());
+    }
+    // A linked worktree's Git directory says where its working tree's `.git`
+    // file is; Git keeps the two pointing at each other.
+    let back = std::fs::read_to_string(git_dir.join("gitdir")).unwrap_or_default();
+    let points_back = repo.is_worktree()
+        && std::fs::canonicalize(back.trim()).is_ok_and(|path| path == root.join(".git"));
+    if points_back {
+        return Ok(());
+    }
+    refuse(format!(
+        "keeps its history in {}, outside the folder",
+        repo.path().display()
+    ))
+}
+
 impl VaultRepo {
     /// Open the git repository whose working tree root is `vault_root`, with a
     /// **private** commit-lock registry. Use [`Self::open_with_locks`] when
@@ -66,14 +109,17 @@ impl VaultRepo {
     /// the same worktree serialize their commit critical sections.
     pub fn open_with_locks(vault_root: &Path, commit_locks: Arc<CommitLocks>) -> Result<Self> {
         match Repository::open(vault_root) {
-            Ok(repo) => Ok(Self {
-                repo,
-                commit_locks,
-                commit_hook: None,
-                author: None,
-                branch: None,
-                commit_outside_edits: true,
-            }),
+            Ok(repo) => {
+                check_layout(&repo, vault_root)?;
+                Ok(Self {
+                    repo,
+                    commit_locks,
+                    commit_hook: None,
+                    author: None,
+                    branch: None,
+                    commit_outside_edits: true,
+                })
+            }
             Err(e) if e.code() == git2::ErrorCode::NotFound => {
                 Err(Error::NotARepo(vault_root.to_path_buf()))
             }
