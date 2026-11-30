@@ -1160,9 +1160,11 @@ impl PartialOrd for ByScore {
 impl Ord for ByScore {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Reversed, so a max-heap keeps the least alike on top to drop.
-        other.0.2.total_cmp(&self.0.2).then_with(|| {
-            (self.0.0, self.0.1).cmp(&(other.0.0, other.0.1))
-        })
+        other
+            .0
+            .2
+            .total_cmp(&self.0.2)
+            .then_with(|| (self.0.0, self.0.1).cmp(&(other.0.0, other.0.1)))
     }
 }
 
