@@ -62,14 +62,14 @@ use tantivy::collector::sort_key::{SortBySimilarityScore, SortByString};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::{Directory, INDEX_WRITER_LOCK};
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, FuzzyTermQuery, Occur, Query,
-    QueryParser, TermQuery, TermSetQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, EnableScoring, FuzzyTermQuery,
+    Occur, Query, QueryParser, TermQuery, TermSetQuery,
 };
 use tantivy::schema::*;
 use tantivy::tokenizer::TokenStream;
 use tantivy::{
-    DocAddress, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, Searcher,
-    TantivyDocument, Term,
+    DocAddress, DocSet, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, Searcher,
+    SeekDangerResult, TantivyDocument, Term,
 };
 use tracing::instrument;
 use turbovault_core::prelude::*;
@@ -322,6 +322,20 @@ const ALL_WORDS_WEIGHT: Score = 1.0;
 /// What having the words of a several-word query side by side, in order,
 /// adds: twice the phrase's score.
 const PHRASE_WEIGHT: Score = 2.0;
+
+/// How many of the best notes the phrase clause rescores. Matching a phrase
+/// reads word positions, and doing it for every note that has all the words
+/// made a two-word search on a 10,000-note vault ten times slower. So the
+/// notes are ranked without it, and it reorders only this many of the best,
+/// the way Lucene's rescorer does. The window is the same for every page, so
+/// pages never disagree, and the notes after it keep their order below it:
+/// the phrase only adds, so the order is still by score.
+///
+/// Each note in the window costs a lookup of its path in the term
+/// dictionary (tantivy decompresses a block per lookup), so the window is
+/// kept small: 25 adds about 0.6 ms to a search on 10,000 notes, and 100
+/// added 4.5.
+const PHRASE_RESCORE_WINDOW: usize = 25;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct IndexMarker {
@@ -891,6 +905,7 @@ impl SearchEngine {
 
         let mut filters = self.filter_clauses(&query).await;
         let mut wanted: Option<Box<dyn Query>> = None;
+        let mut phrase: Vec<Box<dyn Query>> = Vec::new();
         if let Some(path) = &query.related_to {
             let (rel_path, note) = self.resolve_note(path).await?;
             filters.push((
@@ -902,17 +917,25 @@ impl SearchEngine {
             ));
             wanted = Some(self.like_note(&searcher, &note)?);
         } else if has_words(&query.query) {
-            wanted = Some(self.parse(&query.query)?);
+            let parsed = self.parse(&query.query)?;
+            wanted = Some(parsed.query);
+            phrase = parsed.phrase;
         }
 
-        let mut found = self.collect(&searcher, wanted.as_deref(), &filters, &query)?;
+        let mut found = self.collect(&searcher, wanted.as_deref(), &phrase, &filters, &query)?;
         let mut corrections = Vec::new();
         if found.total == 0 && query.related_to.is_none() && wanted.is_some() {
             let (respelled, used) = self.respell(&searcher, &query.query)?;
             if !used.is_empty() {
                 let retry = self.parse(&respelled)?;
-                found = self.collect(&searcher, Some(retry.as_ref()), &filters, &query)?;
-                wanted = Some(retry);
+                found = self.collect(
+                    &searcher,
+                    Some(retry.query.as_ref()),
+                    &retry.phrase,
+                    &filters,
+                    &query,
+                )?;
+                wanted = Some(retry.query);
                 corrections = used;
             }
         }
@@ -1015,8 +1038,9 @@ impl SearchEngine {
     /// its own that lets a note with one of the words in its name outrank
     /// the note that has all of them in a row, so two more clauses add to
     /// the score of a note that has every word, and of one that has them
-    /// side by side.
-    fn parse(&self, text: &str) -> Result<Box<dyn Query>> {
+    /// side by side. The second is kept apart: it never changes which notes
+    /// match, and [`Self::collect`] applies it only to the best of them.
+    fn parse(&self, text: &str) -> Result<Parsed> {
         let fields = &self.fields;
         let mut parser = QueryParser::for_index(
             &self.index,
@@ -1035,27 +1059,38 @@ impl SearchEngine {
         // terms given"), so they are answered here.
         let words = tokenizer::terms(&mut tokenizer::words(), text).len();
         if words == 0 {
-            return Ok(Box::new(EmptyQuery));
+            return Ok(Parsed::alone(Box::new(EmptyQuery)));
         }
         let any = parse(&parser, text)?;
         if words == 1 || !is_plain_words(text) {
-            return Ok(any);
+            return Ok(Parsed::alone(any));
         }
-        // Plain words hold no quote, so quoting them is the phrase.
-        let phrase = parse(&parser, &format!("\"{text}\""))?;
+        // Plain words hold no quote, so quoting them is the phrase. One
+        // phrase query per field, so each can be probed at a single note (see
+        // `rescore`); the parser would join them in a union, which can't.
+        let mut phrase = Vec::new();
+        for (field, weight) in [
+            (fields.title, TITLE_WEIGHT),
+            (fields.content, 1.0),
+            (fields.stems, STEMS_WEIGHT),
+        ] {
+            let mut one = QueryParser::for_index(&self.index, vec![field]);
+            one.set_field_boost(field, weight);
+            let query = parse(&one, &format!("\"{text}\""))?;
+            phrase.push(Box::new(BoostQuery::new(query, PHRASE_WEIGHT)) as Box<dyn Query>);
+        }
         parser.set_conjunction_by_default();
         let all = parse(&parser, text)?;
-        Ok(Box::new(BooleanQuery::new(vec![
-            (Occur::Should, any),
-            (
-                Occur::Should,
-                Box::new(BoostQuery::new(all, ALL_WORDS_WEIGHT)),
-            ),
-            (
-                Occur::Should,
-                Box::new(BoostQuery::new(phrase, PHRASE_WEIGHT)),
-            ),
-        ])))
+        Ok(Parsed {
+            query: Box::new(BooleanQuery::new(vec![
+                (Occur::Should, any),
+                (
+                    Occur::Should,
+                    Box::new(BoostQuery::new(all, ALL_WORDS_WEIGHT)),
+                ),
+            ])),
+            phrase,
+        })
     }
 
     /// The filters of `query` as clauses that match or not and score nothing.
@@ -1142,6 +1177,7 @@ impl SearchEngine {
         &self,
         searcher: &Searcher,
         wanted: Option<&dyn Query>,
+        phrase: &[Box<dyn Query>],
         filters: &[(Occur, Box<dyn Query>)],
         query: &SearchQuery,
     ) -> Result<Found> {
@@ -1171,7 +1207,34 @@ impl SearchEngine {
         }
         let page = TopDocs::with_limit(limit).and_offset(query.offset);
         let by_path = (SortByString::for_field(PATH_FIELD), Order::Asc);
-        if wanted.is_some() {
+        if wanted.is_some() && !phrase.is_empty() {
+            // The page and the window past it, ranked without the phrase,
+            // then rescored with it. The phrase matches no note the rest
+            // doesn't, so the total stands.
+            let ranked =
+                TopDocs::with_limit((query.offset + limit).max(PHRASE_RESCORE_WINDOW).min(notes))
+                    .order_by(((SortBySimilarityScore, Order::Desc), by_path));
+            let (mut candidates, total) =
+                searcher.search(&all, &(ranked, Count)).map_err(failed)?;
+            let rest = candidates.split_off(PHRASE_RESCORE_WINDOW.min(candidates.len()));
+            let mut hits = rescore(searcher, phrase, candidates).map_err(failed)?;
+            hits.sort_by(|(a, a_path, _), (b, b_path, _)| {
+                b.total_cmp(a).then_with(|| a_path.cmp(b_path))
+            });
+            hits.extend(
+                rest.into_iter()
+                    .map(|((score, path), address)| (score, path, address)),
+            );
+            Ok(Found {
+                hits: hits
+                    .into_iter()
+                    .skip(query.offset)
+                    .take(limit)
+                    .map(|(score, _, address)| (score, address))
+                    .collect(),
+                total,
+            })
+        } else if wanted.is_some() {
             // Best first, and equal scores by path: without the second key
             // they fall in the index's own order, which moves whenever a
             // note is re-indexed.
@@ -1371,6 +1434,82 @@ impl SearchEngine {
         let note = self.note(&rel_path).await?;
         Ok((rel_path, note))
     }
+}
+
+/// A query in two parts: what decides which notes match and ranks them, and
+/// the phrase clause that only reorders the best (see
+/// [`PHRASE_RESCORE_WINDOW`]).
+struct Parsed {
+    query: Box<dyn Query>,
+    /// The phrase, one query per field; empty when there is none.
+    phrase: Vec<Box<dyn Query>>,
+}
+
+impl Parsed {
+    fn alone(query: Box<dyn Query>) -> Self {
+        Self {
+            query,
+            phrase: Vec::new(),
+        }
+    }
+}
+
+/// `candidates`, each with the phrase's score added to its own.
+///
+/// Each field's phrase is probed at each candidate with `seek_danger`, which
+/// checks the phrase at that note alone. `seek` would instead look for the
+/// next note with the phrase, checking every note on the way.
+fn rescore(
+    searcher: &Searcher,
+    phrase: &[Box<dyn Query>],
+    candidates: Vec<((Score, Option<String>), DocAddress)>,
+) -> tantivy::Result<Vec<(Score, Option<String>, DocAddress)>> {
+    let mut by_segment: BTreeMap<u32, Vec<(Score, Option<String>, DocAddress)>> = BTreeMap::new();
+    for ((score, path), address) in candidates {
+        by_segment
+            .entry(address.segment_ord)
+            .or_default()
+            .push((score, path, address));
+    }
+    let mut weights = Vec::with_capacity(phrase.len());
+    for query in phrase {
+        weights.push(query.weight(EnableScoring::enabled_from_searcher(searcher))?);
+    }
+    let mut rescored = Vec::new();
+    for (segment, mut hits) in by_segment {
+        hits.sort_by_key(|(_, _, address)| address.doc_id);
+        let reader = searcher.segment_reader(segment);
+        for weight in &weights {
+            let mut scorer = weight.scorer(reader, 1.0)?;
+            // The first note that could still match, and whether the scorer
+            // stands on it. After a miss, `seek_danger` leaves the scorer
+            // where only another `seek_danger` may be asked of it.
+            let mut floor = scorer.doc();
+            let mut standing = true;
+            for (score, _, address) in hits.iter_mut() {
+                let target = address.doc_id;
+                if target < floor {
+                    continue;
+                }
+                let found = (standing && target == floor)
+                    || match scorer.seek_danger(target) {
+                        SeekDangerResult::Found => true,
+                        SeekDangerResult::SeekLowerBound(next) => {
+                            floor = next;
+                            standing = false;
+                            false
+                        }
+                    };
+                if found {
+                    *score += scorer.score();
+                    floor = target;
+                    standing = true;
+                }
+            }
+        }
+        rescored.extend(hits);
+    }
+    Ok(rescored)
 }
 
 /// A page of matching documents with their BM25 scores, and how many
