@@ -121,6 +121,9 @@ const MIN_MENTION_CHARS: usize = 3;
 /// sources no page cites.
 const MAX_SOURCE_FILES: usize = 10_000;
 
+/// The most folders walked under the immutable folders.
+const MAX_SOURCE_FOLDERS: usize = 10_000;
+
 /// File extensions that are a source's attachments rather than sources:
 /// nobody writes a page about a screenshot.
 const ASSET_EXTENSIONS: [&str; 20] = [
@@ -764,8 +767,20 @@ impl Snapshot {
         }
 
         let mut files: Vec<String> = Vec::new();
+        let mut folders = 0usize;
         for root in &self.policy.immutable {
-            collect_files(&self.root, Path::new(root), &mut files);
+            // Only a folder that is really inside the vault: a symlink to
+            // somewhere else would list that place's files.
+            let inside = self
+                .root
+                .join(root)
+                .canonicalize()
+                .ok()
+                .zip(self.root.canonicalize().ok())
+                .is_some_and(|(real, vault)| real.starts_with(vault));
+            if inside {
+                collect_files(&self.root, Path::new(root), &mut files, &mut folders);
+            }
         }
         files.sort();
         files.dedup();
@@ -1095,10 +1110,14 @@ fn remember_target(cited: &mut HashSet<String>, target: &str) {
 
 /// The files under `folder` (vault-relative) that are sources rather than a
 /// source's attachments, as vault-relative paths.
-fn collect_files(root: &Path, folder: &Path, files: &mut Vec<String>) {
+fn collect_files(root: &Path, folder: &Path, files: &mut Vec<String>, folders: &mut usize) {
     let absolute = root.join(folder);
     if absolute.is_file() {
         files.push(turbovault_core::path_to_slash(folder));
+        return;
+    }
+    *folders += 1;
+    if *folders > MAX_SOURCE_FOLDERS {
         return;
     }
     let Ok(entries) = std::fs::read_dir(&absolute) else {
@@ -1118,7 +1137,7 @@ fn collect_files(root: &Path, folder: &Path, files: &mut Vec<String>) {
             continue;
         };
         if kind.is_dir() {
-            collect_files(root, &relative, files);
+            collect_files(root, &relative, files, folders);
         } else if kind.is_file() {
             let extension = relative
                 .extension()

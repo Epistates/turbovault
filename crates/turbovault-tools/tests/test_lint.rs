@@ -496,3 +496,26 @@ async fn grounding_counts_links_to_sources_and_sources_frontmatter() {
     assert_eq!(paths, ["bare.md"]);
     assert_eq!(report.total_notes, 3);
 }
+
+/// An immutable folder that is a symlink out of the vault lists nothing:
+/// the lint never names files outside the vault.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_source_folder_outside_the_vault_lists_nothing() {
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("passwords.txt"), "secret\n").unwrap();
+    let (dir, manager) = vault(&[
+        (".turbovault.yaml", "immutable: raw\n"),
+        ("a.md", "A note.\n"),
+    ])
+    .await;
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("raw")).unwrap();
+
+    let issues = lint(&manager, LintCheck::Sources).await;
+    assert!(
+        issues
+            .iter()
+            .all(|issue| !issue.path.as_deref().unwrap_or("").contains("passwords")),
+        "{issues:?}"
+    );
+}
