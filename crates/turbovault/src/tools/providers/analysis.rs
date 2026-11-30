@@ -826,6 +826,12 @@ impl AnalysisProvider {
         ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
+        let threshold = threshold.unwrap_or(0.8);
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(McpError::invalid_params(format!(
+                "threshold is {threshold}; it must be from 0.0 to 1.0"
+            )));
+        }
         let mut stages = Stages::new(ctx, 2);
         let (vault_name, manager) = self.get_vault_pair().await?;
         stages.next("Building the similarity index").await?;
@@ -833,7 +839,7 @@ impl AnalysisProvider {
         stages.next("Comparing notes").await?;
         let result = DuplicateTools::new(manager).find_duplicates_with(
             &engine,
-            threshold.unwrap_or(0.8),
+            threshold,
             clamp_count(limit, 20, MAX_REPORT_ITEMS),
         );
         stages.finish().await;

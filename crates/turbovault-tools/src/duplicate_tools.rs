@@ -91,13 +91,21 @@ impl DuplicateTools {
     /// Pairs come most alike first, then by path, and at most `limit` of
     /// them. A pair is left out when both its notes are already in pairs
     /// listed above it, so three copies of one note are two pairs, not
-    /// three.
+    /// three. `threshold` is held to 0.0 through 1.0, and at most
+    /// [`crate::similarity_engine::MAX_SIMILAR_PAIRS`] of the closest pairs
+    /// are considered.
     pub fn find_duplicates_with(
         &self,
         engine: &SimilarityEngine,
         threshold: f64,
         limit: usize,
     ) -> Vec<DuplicateGroup> {
+        // A cosine is between 0 and 1; anything else is held to that.
+        let threshold = if threshold.is_nan() {
+            1.0
+        } else {
+            threshold.clamp(0.0, 1.0)
+        };
         let mut groups: Vec<DuplicateGroup> = Vec::new();
         let mut grouped: HashSet<PathBuf> = HashSet::new();
         for (left, right, similarity) in engine.similar_pairs(threshold) {

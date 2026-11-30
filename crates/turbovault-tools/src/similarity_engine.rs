@@ -429,29 +429,44 @@ impl Corpus {
                 holders.entry(id).or_default().push(index as u32);
             }
         }
-        (0..count)
+        // One heap of the closest pairs per worker, each taking every
+        // `workers`-th note: interleaved, so the notes early in the order,
+        // which have the most candidates after them, are shared out evenly.
+        let workers = rayon::current_num_threads().max(1);
+        let pairs = (0..workers)
             .into_par_iter()
-            .flat_map_iter(|index| {
-                let mut candidates: Vec<u32> = prefixes[index]
-                    .iter()
-                    .flat_map(|id| holders[id].iter().copied())
-                    .filter(|&other| other as usize > index)
-                    .collect();
-                candidates.sort_unstable();
-                candidates.dedup();
-                let vector = if candidates.is_empty() {
-                    Vec::new()
-                } else {
-                    self.document_vector(index)
-                };
-                candidates.into_iter().filter_map(move |other| {
-                    let other = other as usize;
-                    let dot = self.dot_with(&vector, other, |_, _| {});
-                    let score = cosine(dot, self.norms[index], self.norms[other]);
-                    (dot > 0.0 && score >= threshold).then_some((index, other, score))
-                })
+            .map(|worker| {
+                let mut closest = ClosestPairs::default();
+                for index in (worker..count).step_by(workers) {
+                    let mut candidates: Vec<u32> = prefixes[index]
+                        .iter()
+                        .flat_map(|id| holders[id].iter().copied())
+                        .filter(|&other| other as usize > index)
+                        .collect();
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    let vector = self.document_vector(index);
+                    for other in candidates {
+                        let other = other as usize;
+                        let dot = self.dot_with(&vector, other, |_, _| {});
+                        let score = cosine(dot, self.norms[index], self.norms[other]);
+                        if dot > 0.0 && score >= threshold {
+                            closest.push((index, other, score));
+                        }
+                    }
+                }
+                closest
             })
-            .collect()
+            .reduce(ClosestPairs::default, |mut closest, other| {
+                for pair in other.0 {
+                    closest.push(pair.0);
+                }
+                closest
+            });
+        pairs.0.into_iter().map(|pair| pair.0).collect()
     }
 
     /// Names of the shared terms, most heavily weighted in the document
@@ -1122,5 +1137,50 @@ mod tests {
                 path,
             );
         }
+    }
+}
+
+/// The most pairs `similar_pairs` keeps, the closest ones.
+pub(crate) const MAX_SIMILAR_PAIRS: usize = 20_000;
+
+/// A pair and its score, ordered so the least alike is the heap's top.
+struct ByScore((usize, usize, f64));
+
+impl PartialEq for ByScore {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for ByScore {}
+impl PartialOrd for ByScore {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ByScore {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reversed, so a max-heap keeps the least alike on top to drop.
+        other.0.2.total_cmp(&self.0.2).then_with(|| {
+            (self.0.0, self.0.1).cmp(&(other.0.0, other.0.1))
+        })
+    }
+}
+
+/// At most [`MAX_SIMILAR_PAIRS`] pairs, the most alike.
+#[derive(Default)]
+struct ClosestPairs(std::collections::BinaryHeap<ByScore>);
+
+impl ClosestPairs {
+    fn push(&mut self, pair: (usize, usize, f64)) {
+        let pair = ByScore(pair);
+        if self.0.len() >= MAX_SIMILAR_PAIRS {
+            // Full: a pair no closer than the least alike kept one is
+            // dropped without touching the heap.
+            if self.0.peek().is_some_and(|least| pair >= *least) {
+                return;
+            }
+            self.0.pop();
+        }
+        self.0.push(pair);
     }
 }
