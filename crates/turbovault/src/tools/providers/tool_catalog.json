@@ -3121,7 +3121,7 @@
       "readOnlyHint": false,
       "title": "Create Note from Template"
     },
-    "description": "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. Refuses to replace an existing note unless expected_hash says so.",
+    "description": "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. A field left out takes its default, and a field the body has no place for is written as a property. Refuses to replace an existing note unless expected_hash says so.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3255,7 +3255,7 @@
       "readOnlyHint": true,
       "title": "Find Notes from Template"
     },
-    "description": "List the notes created from a template, found by the template id create_from_template records in their frontmatter.",
+    "description": "List the notes created from a template, found by the template id create_from_template records in their frontmatter, as sorted vault-relative paths.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

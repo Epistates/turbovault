@@ -125,9 +125,9 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `visualize` *(advanced)*: Render the graph as a self-contained HTML file
 
 ### Templates & OFM (4)
-- `list_templates`: Available templates with their fields, or one by `template_id`
-- `create_from_template`: Render and write a templated note
-- `find_notes_from_template` *(advanced)*: Notes created from a template
+- `list_templates`: Available templates with their fields, ordered by id, or one by `template_id`
+- `create_from_template`: Render and write a templated note; a field the body has no place for (such as `due_date` or `tags`) is written as a property, and a field left out takes its default
+- `find_notes_from_template` *(advanced)*: Notes created from a template, as sorted vault-relative paths
 - `get_ofm_guide`: The Obsidian Flavored Markdown `quick_ref`, full `syntax` guide or an `example` note
 
 ### Vaults (4)
