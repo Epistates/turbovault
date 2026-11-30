@@ -22,7 +22,9 @@ pub(super) struct VaultHealth {
     orphaned_notes_count: usize,
     /// Notes that are linked to but link nowhere.
     dead_end_notes_count: usize,
-    /// The most connected notes (up to ten). Only with `depth: full`.
+    /// The most connected notes (up to ten). Present only when `vault_health`
+    /// runs with `depth: full`; the quick check doesn't count them, so
+    /// `get_vault_context`, which runs it, never has this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hub_notes_count: Option<usize>,
     /// Overall health, 0 to 100, the same at every depth.

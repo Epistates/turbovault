@@ -135,6 +135,71 @@ pub struct StaleNote {
     pub days_since_created: u64,
 }
 
+/// One note `find_stale_notes` lists: its ages, and through 4.x the quality
+/// score 4.1 returned for it. The score fields are deprecated and go in 5.0;
+/// `compact` leaves them out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct StaleNoteRecord {
+    /// The note and its ages.
+    #[serde(flatten)]
+    pub note: StaleNote,
+    /// Weighted quality score, 0 to 100. Deprecated: call `note_quality` on
+    /// the path. Removed in 5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub overall_score: Option<u8>,
+    /// How easy the text is to read. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub readability: Option<ReadabilityScore>,
+    /// How well the note is organized. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub structure: Option<StructureScore>,
+    /// How much content, metadata and linking it has. Deprecated, as
+    /// `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub completeness: Option<CompletenessScore>,
+    /// How recently it changed. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub staleness: Option<StalenessScore>,
+    /// What would raise the score. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub recommendations: Option<Vec<String>>,
+}
+
+impl StaleNoteRecord {
+    /// The note with only its ages.
+    fn compact(note: StaleNote) -> Self {
+        Self {
+            note,
+            overall_score: None,
+            readability: None,
+            structure: None,
+            completeness: None,
+            staleness: None,
+            recommendations: None,
+        }
+    }
+
+    /// The note with its ages and the score 4.1 returned for it.
+    fn scored(note: StaleNote, score: QualityScore) -> Self {
+        Self {
+            note,
+            overall_score: Some(score.overall_score),
+            readability: Some(score.readability),
+            structure: Some(score.structure),
+            completeness: Some(score.completeness),
+            staleness: Some(score.staleness),
+            recommendations: Some(score.recommendations),
+        }
+    }
+}
+
 /// Score distribution buckets
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -442,6 +507,33 @@ impl QualityTools {
         });
         stale.truncate(limit);
         Ok(stale)
+    }
+
+    /// What the `find_stale_notes` tool returns: [`Self::stale_notes`], each
+    /// with the quality score 4.1 returned unless `compact`.
+    pub async fn stale_note_records(
+        &self,
+        threshold_days: u64,
+        limit: usize,
+        compact: bool,
+    ) -> Result<Vec<StaleNoteRecord>> {
+        let notes = self.stale_notes(threshold_days, limit).await?;
+        if compact {
+            return Ok(notes.into_iter().map(StaleNoteRecord::compact).collect());
+        }
+        let mut scores: std::collections::HashMap<String, QualityScore> = self
+            .find_stale_notes(threshold_days, limit)
+            .await?
+            .into_iter()
+            .map(|score| (score.path.clone(), score))
+            .collect();
+        Ok(notes
+            .into_iter()
+            .map(|note| match scores.remove(&note.path) {
+                Some(score) => StaleNoteRecord::scored(note, score),
+                None => StaleNoteRecord::compact(note),
+            })
+            .collect())
     }
 
     /// Find stale notes sorted by staleness, each with its full quality

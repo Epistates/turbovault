@@ -33,7 +33,9 @@ struct VaultContextPayload {
     /// when none is active.
     active_vault: String,
     all_vaults: Vec<VaultSummary>,
-    /// The described vault's link health; `null` with no vault.
+    /// The described vault's link health from the quick check, so without
+    /// `hub_notes_count` (`vault_health` with `depth: full` counts hubs);
+    /// `null` with no vault.
     current_stats: Option<VaultHealth>,
     /// How to read the vault when it is an OKF bundle; otherwise `null`.
     okf: Option<OkfContext>,

@@ -6,7 +6,7 @@ use turbovault_core::Precondition;
 use turbovault_tools::okf_tools::LogEntryResult;
 use turbovault_tools::{
     CompareResult, DiffResult, DuplicateGroup, GenerateIndexReport, GroundingAnalysis,
-    OkfValidateReport, QualityScore, SimilarityResult, StaleNote, UngroundedReport,
+    OkfValidateReport, QualityScore, SimilarityResult, StaleNoteRecord, UngroundedReport,
     VaultQualityReport, VisualizationResult,
 };
 
@@ -617,14 +617,14 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note.",
+        description = "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note. Each note also carries its quality score fields (overall_score, readability, structure, completeness, staleness, recommendations), which are deprecated and go in 5.0; pass compact: true to leave them out.",
         title = "Find Stale Notes",
         tags = ["read", "health"],
         read_only = true,
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = Paged<Vec<StaleNote>>,
+        output_schema = Paged<Vec<StaleNoteRecord>>,
     )]
     async fn find_stale_notes(
         &self,
@@ -637,13 +637,21 @@ impl AnalysisProvider {
             "How many of the stalest notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset."
         )]
         offset: Option<usize>,
+        #[description(
+            "Return only each note's path, last modified time and ages, without the deprecated quality score fields. Default false."
+        )]
+        compact: Option<bool>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = QualityTools::new(manager);
         let request = PageRequest::ranked(offset, limit, 20, MAX_REPORT_ITEMS)?;
         let result = tools
-            .stale_notes(threshold_days.unwrap_or(90), request.fetch())
+            .stale_note_records(
+                threshold_days.unwrap_or(90),
+                request.fetch(),
+                compact.unwrap_or(false),
+            )
             .await
             .map_err(to_mcp_error)?;
         let (result, page) = request.slice_ranked(result);

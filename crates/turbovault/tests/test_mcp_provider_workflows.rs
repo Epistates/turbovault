@@ -1634,6 +1634,16 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
     assert!(traversal.to_lowercase().contains("traversal"));
     assert!(!temp.path().parent().unwrap().join("outside.html").exists());
 
+    let fields = |response: &Value| {
+        let mut fields: Vec<String> = response["data"][0]
+            .as_object()
+            .expect("a stale note")
+            .keys()
+            .cloned()
+            .collect();
+        fields.sort_unstable();
+        fields
+    };
     let stale = call(
         &server,
         "find_stale_notes",
@@ -1643,12 +1653,33 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
     assert_eq!(stale["count"], 1);
     let stale_path = stale["data"][0]["path"].as_str().expect("stale-note path");
     assert!(!stale_path.starts_with(temp.path().to_str().unwrap()));
-    // Each stale note is its ages, not a quality score sheet.
-    let record = stale["data"][0].as_object().unwrap();
-    let mut fields: Vec<&str> = record.keys().map(String::as_str).collect();
-    fields.sort_unstable();
+    // Through 4.x each stale note keeps the quality score 4.1 returned,
+    // beside its ages.
     assert_eq!(
-        fields,
+        fields(&stale),
+        [
+            "completeness",
+            "days_since_created",
+            "days_since_modified",
+            "modified",
+            "overall_score",
+            "path",
+            "readability",
+            "recommendations",
+            "staleness",
+            "structure"
+        ]
+    );
+
+    // compact leaves the deprecated score out.
+    let compact = call(
+        &server,
+        "find_stale_notes",
+        json!({"threshold_days": 0, "limit": 1, "compact": true}),
+    )
+    .await;
+    assert_eq!(
+        fields(&compact),
         [
             "days_since_created",
             "days_since_modified",

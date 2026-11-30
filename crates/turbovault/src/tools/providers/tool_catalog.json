@@ -7691,11 +7691,18 @@
       "readOnlyHint": true,
       "title": "Find Stale Notes"
     },
-    "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note.",
+    "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note. Each note also carries its quality score fields (overall_score, readability, structure, completeness, staleness, recommendations), which are deprecated and go in 5.0; pass compact: true to leave them out.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "compact": {
+          "description": "Return only each note's path, last modified time and ages, without the deprecated quality score fields. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "limit": {
           "description": "Most notes to return. Default 20, maximum 500.",
           "format": "uint",
@@ -7733,6 +7740,46 @@
     "name": "find_stale_notes",
     "outputSchema": {
       "$defs": {
+        "CompletenessScore": {
+          "properties": {
+            "frontmatter_keys": {
+              "type": "integer"
+            },
+            "has_frontmatter": {
+              "type": "boolean"
+            },
+            "has_incoming_links": {
+              "type": "boolean"
+            },
+            "has_outgoing_links": {
+              "type": "boolean"
+            },
+            "has_tags": {
+              "type": "boolean"
+            },
+            "link_density": {
+              "type": "number"
+            },
+            "score": {
+              "maximum": 255,
+              "type": "integer"
+            },
+            "word_count": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "score",
+            "word_count",
+            "link_density",
+            "has_tags",
+            "has_frontmatter",
+            "frontmatter_keys",
+            "has_outgoing_links",
+            "has_incoming_links"
+          ],
+          "type": "object"
+        },
         "Page": {
           "properties": {
             "limit": {
@@ -7780,8 +7827,47 @@
           ],
           "type": "object"
         },
-        "StaleNote": {
+        "ReadabilityScore": {
           "properties": {
+            "avg_sentence_length": {
+              "type": "number"
+            },
+            "avg_word_length": {
+              "type": "number"
+            },
+            "flesch_kincaid_grade": {
+              "type": "number"
+            },
+            "score": {
+              "maximum": 255,
+              "type": "integer"
+            },
+            "vocabulary_diversity": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "score",
+            "flesch_kincaid_grade",
+            "avg_sentence_length",
+            "avg_word_length",
+            "vocabulary_diversity"
+          ],
+          "type": "object"
+        },
+        "StaleNoteRecord": {
+          "properties": {
+            "completeness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CompletenessScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
             "days_since_created": {
               "type": "integer"
             },
@@ -7791,8 +7877,59 @@
             "modified": {
               "type": "string"
             },
+            "overall_score": {
+              "deprecated": true,
+              "maximum": 255,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "path": {
               "type": "string"
+            },
+            "readability": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReadabilityScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "recommendations": {
+              "deprecated": true,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StalenessScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "structure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StructureScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
             }
           },
           "required": [
@@ -7800,6 +7937,70 @@
             "modified",
             "days_since_modified",
             "days_since_created"
+          ],
+          "type": "object"
+        },
+        "StalenessScore": {
+          "properties": {
+            "days_since_created": {
+              "type": "integer"
+            },
+            "days_since_modified": {
+              "type": "integer"
+            },
+            "linked_notes_newer": {
+              "type": "integer"
+            },
+            "score": {
+              "maximum": 255,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "score",
+            "days_since_modified",
+            "days_since_created",
+            "linked_notes_newer"
+          ],
+          "type": "object"
+        },
+        "StructureScore": {
+          "properties": {
+            "has_frontmatter": {
+              "type": "boolean"
+            },
+            "has_links": {
+              "type": "boolean"
+            },
+            "has_title": {
+              "type": "boolean"
+            },
+            "heading_count": {
+              "type": "integer"
+            },
+            "heading_hierarchy_valid": {
+              "type": "boolean"
+            },
+            "link_count": {
+              "type": "integer"
+            },
+            "score": {
+              "maximum": 255,
+              "type": "integer"
+            },
+            "tag_count": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "score",
+            "has_title",
+            "heading_count",
+            "has_frontmatter",
+            "tag_count",
+            "has_links",
+            "link_count",
+            "heading_hierarchy_valid"
           ],
           "type": "object"
         }
@@ -7813,7 +8014,7 @@
         },
         "data": {
           "items": {
-            "$ref": "#/$defs/StaleNote"
+            "$ref": "#/$defs/StaleNoteRecord"
           },
           "type": "array"
         },
