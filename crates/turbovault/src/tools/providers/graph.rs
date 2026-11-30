@@ -7,6 +7,46 @@ use turbovault_tools::{BrokenLinkInfo, HealthInfo};
 
 use super::super::*;
 
+/// The vault's link health as `vault_health` and `get_vault_context` report
+/// it: every count the score is made of, and the hub count only when it was
+/// counted (`depth: full`).
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct VaultHealth {
+    /// Notes in the vault.
+    total_notes: usize,
+    /// Links between notes.
+    total_links: usize,
+    /// Links whose target doesn't exist.
+    broken_links_count: usize,
+    /// Notes with no links in or out.
+    orphaned_notes_count: usize,
+    /// Notes that are linked to but link nowhere.
+    dead_end_notes_count: usize,
+    /// The most connected notes (up to ten). Only with `depth: full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub_notes_count: Option<usize>,
+    /// Overall health, 0 to 100, the same at every depth.
+    health_score: u8,
+    /// Whether the score is 80 or more.
+    is_healthy: bool,
+}
+
+impl VaultHealth {
+    /// `health` as reported, with its hub count when `hubs_counted`.
+    pub(super) fn new(health: HealthInfo, hubs_counted: bool) -> Self {
+        Self {
+            total_notes: health.total_notes,
+            total_links: health.total_links,
+            broken_links_count: health.broken_links_count,
+            orphaned_notes_count: health.orphaned_notes_count,
+            dead_end_notes_count: health.dead_end_notes_count,
+            hub_notes_count: hubs_counted.then_some(health.hub_notes_count),
+            health_score: health.health_score,
+            is_healthy: health.is_healthy,
+        }
+    }
+}
+
 /// Response payload for `explain_vault`.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct ExplainVaultPayload {
@@ -465,19 +505,19 @@ impl GraphProvider {
 
     /// The vault's link health.
     #[tool(
-        description = "Score the vault's link health from 0 to 100, with counts of notes, links, broken links and orphans. `depth: full` adds dead-end and hub counts and is slower on a large vault. Start here; graph_report lists the notes behind each count.",
+        description = "Score the vault's link health from 0 to 100, with counts of notes, links, broken links, orphans and dead ends. The score and verdict are the same at every depth; `depth: full` adds the hub count. Start here; graph_report lists the notes behind each count.",
         title = "Vault Health",
         tags = ["read", "health"],
         read_only = true,
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = StandardResponse<HealthInfo>,
+        output_schema = StandardResponse<VaultHealth>,
     )]
     async fn vault_health(
         &self,
         #[description(
-            "`quick` (default) for the score and core counts, `full` to add dead-end and hub counts."
+            "`quick` (default) for the score and its counts, `full` to add the hub count."
         )]
         depth: Option<HealthDepth>,
         ctx: &RequestContext,
@@ -495,15 +535,15 @@ impl GraphProvider {
                 health
             }
         };
+        let report = VaultHealth::new(health.clone(), matches!(depth, HealthDepth::Full));
 
-        let mut response = StandardResponse::new(vault_name, "vault_health", health.clone())
-            .with_meta(
-                "depth",
-                serde_json::json!(match depth {
-                    HealthDepth::Quick => "quick",
-                    HealthDepth::Full => "full",
-                }),
-            );
+        let mut response = StandardResponse::new(vault_name, "vault_health", report).with_meta(
+            "depth",
+            serde_json::json!(match depth {
+                HealthDepth::Quick => "quick",
+                HealthDepth::Full => "full",
+            }),
+        );
         if health.broken_links_count > 0 || health.orphaned_notes_count > 0 {
             response = response.with_next_step("graph_report");
         }

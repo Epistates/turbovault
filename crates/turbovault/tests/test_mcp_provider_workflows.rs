@@ -1292,6 +1292,14 @@ async fn graph_health_and_explanation_return_actionable_public_responses() {
     assert_eq!(full["data"]["orphaned_notes_count"], 1);
     assert_eq!(full["data"]["dead_end_notes_count"], 1);
     assert_eq!(full["meta"]["depth"], "full");
+    // One vault has one score and one verdict, whatever the depth. The
+    // quick answer counts dead ends too, and leaves out the hub count it
+    // didn't make.
+    assert_eq!(quick["data"]["health_score"], full["data"]["health_score"]);
+    assert_eq!(quick["data"]["is_healthy"], full["data"]["is_healthy"]);
+    assert_eq!(quick["data"]["dead_end_notes_count"], 1);
+    assert!(quick["data"].get("hub_notes_count").is_none(), "{quick}");
+    assert!(full["data"]["hub_notes_count"].is_u64(), "{full}");
     assert_eq!(full["next_steps"], json!(["graph_report", "suggest_links"]));
 
     let explanation = call(&server, "explain_vault", json!({})).await;

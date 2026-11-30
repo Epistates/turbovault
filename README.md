@@ -90,7 +90,7 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `get_links`: A note's backlinks (`incoming`, canvases included) or outgoing links
 - `get_related_notes`: Multi-hop graph traversal
 - `graph_report`: One list about the graph: `hubs`, `centrality`, `dead_ends`, `isolated_clusters`, `cycles` or `broken_links`
-- `vault_health`: 0-100 health score with counts; `depth: full` adds dead-end and hub counts
+- `vault_health`: 0-100 health score with the counts it is made of, the same score at every depth; `depth: full` adds the hub count
 - `explain_vault`: Holistic overview of structure, health, hubs and next actions
 
 ### Search & Similarity (6)

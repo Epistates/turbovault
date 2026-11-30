@@ -48,46 +48,6 @@
     "name": "get_vault_context",
     "outputSchema": {
       "$defs": {
-        "HealthInfo": {
-          "properties": {
-            "broken_links_count": {
-              "type": "integer"
-            },
-            "dead_end_notes_count": {
-              "type": "integer"
-            },
-            "health_score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "hub_notes_count": {
-              "type": "integer"
-            },
-            "is_healthy": {
-              "type": "boolean"
-            },
-            "orphaned_notes_count": {
-              "type": "integer"
-            },
-            "total_links": {
-              "type": "integer"
-            },
-            "total_notes": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "total_notes",
-            "total_links",
-            "broken_links_count",
-            "orphaned_notes_count",
-            "dead_end_notes_count",
-            "hub_notes_count",
-            "health_score",
-            "is_healthy"
-          ],
-          "type": "object"
-        },
         "MarkdownDialect": {
           "properties": {
             "base": {
@@ -323,7 +283,7 @@
             "current_stats": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/HealthInfo"
+                  "$ref": "#/$defs/VaultHealth"
                 },
                 {
                   "type": "null"
@@ -372,6 +332,48 @@
             "active_vault",
             "all_vaults",
             "ready"
+          ],
+          "type": "object"
+        },
+        "VaultHealth": {
+          "properties": {
+            "broken_links_count": {
+              "type": "integer"
+            },
+            "dead_end_notes_count": {
+              "type": "integer"
+            },
+            "health_score": {
+              "maximum": 255,
+              "type": "integer"
+            },
+            "hub_notes_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_healthy": {
+              "type": "boolean"
+            },
+            "orphaned_notes_count": {
+              "type": "integer"
+            },
+            "total_links": {
+              "type": "integer"
+            },
+            "total_notes": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "total_notes",
+            "total_links",
+            "broken_links_count",
+            "orphaned_notes_count",
+            "dead_end_notes_count",
+            "health_score",
+            "is_healthy"
           ],
           "type": "object"
         },
@@ -1936,7 +1938,7 @@
       "readOnlyHint": true,
       "title": "Vault Health"
     },
-    "description": "Score the vault's link health from 0 to 100, with counts of notes, links, broken links and orphans. `depth: full` adds dead-end and hub counts and is slower on a large vault. Start here; graph_report lists the notes behind each count.",
+    "description": "Score the vault's link health from 0 to 100, with counts of notes, links, broken links, orphans and dead ends. The score and verdict are the same at every depth; `depth: full` adds the hub count. Start here; graph_report lists the notes behind each count.",
     "inputSchema": {
       "$defs": {
         "HealthDepth": {
@@ -1967,7 +1969,7 @@
               "type": "null"
             }
           ],
-          "description": "`quick` (default) for the score and core counts, `full` to add dead-end and hub counts."
+          "description": "`quick` (default) for the score and its counts, `full` to add the hub count."
         },
         "vault": {
           "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
@@ -1979,7 +1981,7 @@
     "name": "vault_health",
     "outputSchema": {
       "$defs": {
-        "HealthInfo": {
+        "VaultHealth": {
           "properties": {
             "broken_links_count": {
               "type": "integer"
@@ -1992,7 +1994,10 @@
               "type": "integer"
             },
             "hub_notes_count": {
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "is_healthy": {
               "type": "boolean"
@@ -2013,7 +2018,6 @@
             "broken_links_count",
             "orphaned_notes_count",
             "dead_end_notes_count",
-            "hub_notes_count",
             "health_score",
             "is_healthy"
           ],
@@ -2028,7 +2032,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/HealthInfo"
+          "$ref": "#/$defs/VaultHealth"
         },
         "meta": {
           "additionalProperties": true,

@@ -2,7 +2,7 @@
 
 use std::ops::Deref;
 
-use turbovault_tools::HealthInfo;
+use super::graph::VaultHealth;
 
 use super::super::*;
 
@@ -34,7 +34,7 @@ struct VaultContextPayload {
     active_vault: String,
     all_vaults: Vec<VaultSummary>,
     /// The described vault's link health; `null` with no vault.
-    current_stats: Option<HealthInfo>,
+    current_stats: Option<VaultHealth>,
     /// How to read the vault when it is an OKF bundle; otherwise `null`.
     okf: Option<OkfContext>,
     ready: bool,
@@ -206,7 +206,10 @@ impl ContextProvider {
             // OKF orientation: tell the agent whether to navigate via index.md
             // (progressive disclosure) rather than blind search.
             let bundle = OkfTools::new(manager).bundle_info().await;
-            (Some(health), okf_context_block(&bundle))
+            (
+                Some(VaultHealth::new(health, false)),
+                okf_context_block(&bundle),
+            )
         } else {
             (None, None)
         };
