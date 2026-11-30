@@ -1686,6 +1686,19 @@ async fn audit_preview_diff_and_rollback_restore_the_previous_note() {
     assert_eq!(version_diff["success"], true);
     assert!(version_diff["data"].is_object());
 
+    // An entry about another note is refused rather than diffed against it.
+    write_note(&server, "other.md", "# Other\n").await;
+    let refused = call_error(
+        &server,
+        "diff_notes",
+        json!({"left": "other.md", "operation_id": operation_id}),
+    )
+    .await;
+    assert!(
+        refused.contains("release.md") && refused.contains("not other.md"),
+        "{refused}"
+    );
+
     let preview = call(
         &server,
         "rollback_preview",

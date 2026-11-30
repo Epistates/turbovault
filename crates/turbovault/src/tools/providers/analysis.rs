@@ -160,7 +160,7 @@ impl AnalysisProvider {
         )]
         right: Option<String>,
         #[description(
-            "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. Give this or right."
+            "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. An entry about another note is refused. Give this or right."
         )]
         operation_id: Option<String>,
     ) -> McpResult<serde_json::Value> {
@@ -209,6 +209,18 @@ impl AnalysisProvider {
                             ),
                         )
                     })?;
+                // The entry must be about `left`, or the diff would set one
+                // note's old version against another note.
+                let wanted = left.trim_start_matches("./").replace('\\', "/");
+                let names_left = std::iter::once(&entry.path)
+                    .chain(entry.new_path.as_ref())
+                    .any(|path| path.trim_start_matches("./") == wanted);
+                if !names_left {
+                    return Err(McpError::invalid_params(format!(
+                        "audit entry {operation_id} is about {}, not {left}; pass left: {:?}, or find {left}'s entries with audit_log",
+                        entry.path, entry.path
+                    )));
+                }
                 let snapshot_id = entry
                     .before_snapshot_id
                     .as_ref()

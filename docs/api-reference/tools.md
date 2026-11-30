@@ -15,7 +15,7 @@ Coming from 3.x, [the 4.0 migration guide](../migration/4.0.md) maps every old t
 - `move_note`: Rename or relocate a note, rewriting the wikilinks, embeds, Markdown links and canvas references that point at it on every kind of vault (one commit on a Git-backed vault); never replaces a note unless asked to
 - `get_notes_info`: Existence, size, modified time, chosen frontmatter values, tags and hash for several notes at once
 - `move_file` *(advanced)*: Move or rename any file, such as an image, a PDF or a canvas, rewriting the links and embeds that point at it; never replaces a file unless asked to
-- `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version
+- `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version of the same note, with each rewritten line paired with its replacement
 
 ## Batch & Git Fanout (3)
 - `batch_execute`: One all-or-nothing commit with `write_backend: git`; direct stays sequential. Each operation reports its type, path, status and the note's new hash
