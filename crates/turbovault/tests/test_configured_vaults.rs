@@ -176,9 +176,12 @@ async fn the_registry_remembers_runtime_vaults_and_the_active_one() {
         call(&client, "set_active_vault", json!({"name": "extra"})).await;
     }
 
+    // The vault is remembered, but --vault decides where a new process
+    // starts: what the operator configured wins over what an earlier session
+    // left active.
     let client = start(configured.path(), cache.path()).await;
     let listed = call(&client, "list_vaults", json!({})).await;
-    assert_eq!(listed["data"]["active_vault"], "extra", "{listed}");
+    assert_eq!(listed["data"]["active_vault"], "default", "{listed}");
     let mut names: Vec<&str> = listed["data"]["vaults"]
         .as_array()
         .unwrap()
@@ -311,7 +314,7 @@ fn startup_says_which_vault_is_active_and_why() {
     ));
     let log = startup_log(&args, cache.path());
     assert!(
-        log.contains("Active vault: 'second', because the config file marks it is_default"),
+        log.contains("Active vault: 'second', because it is the configured startup vault"),
         "{log}"
     );
 
@@ -320,7 +323,7 @@ fn startup_says_which_vault_is_active_and_why() {
     let args = vec!["--vault".to_string(), only.path().display().to_string()];
     let log = startup_log(&args, cache.path());
     assert!(
-        log.contains("because it is the only vault registered"),
+        log.contains("Active vault: 'default', because it is the configured startup vault"),
         "{log}"
     );
 }
