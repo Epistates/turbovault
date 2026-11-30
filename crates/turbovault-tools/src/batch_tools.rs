@@ -800,16 +800,30 @@ impl BatchTools {
         // read would otherwise be deleted with it.
         let from_token = self.version_read(from, content.as_bytes(), request.expected_hash)?;
         // A rename by case is one file under a new name. Written as a copy
-        // and a remove, it would write the note and then delete it.
-        let mut plan = if ends.same_file {
-            // Its own links by name still reach it: names are matched
-            // without regard to case. They keep the old spelling.
-            rename_in_place(plan, &ends).expect_blob(from, from_token)
+        // and a remove, it would write the note and then delete it. Its own
+        // links by name still reach it, since names are matched without
+        // regard to case, so they keep the old spelling.
+        let moved = if ends.same_file {
+            None
         } else {
-            let moved = self.with_own_links_moved(&ends, &content, &after).await;
+            Some(self.with_own_links_moved(&ends, &content, &after).await)
+        };
+        // A move that changes no bytes, its own or another note's, is a
+        // rename too: the note moves as it is, and the audit trail records
+        // the move it is.
+        let renamed =
+            ends.same_file || (link_updates.is_empty() && moved.as_deref() == Some(&content));
+        let mut plan = if renamed {
+            let plan = rename_in_place(plan, &ends).expect_blob(from, from_token);
+            if ends.same_file {
+                plan
+            } else {
+                apply_dest_precondition(plan, to, request.dest_expected_hash)
+            }
+        } else {
             moves.push((from.to_string(), to.to_string()));
             let plan = plan
-                .upsert(to, moved.into_bytes())
+                .upsert(to, moved.unwrap_or_default().into_bytes())
                 .expect_blob(from, from_token);
             apply_dest_precondition(plan, to, request.dest_expected_hash)
         };
@@ -821,11 +835,7 @@ impl BatchTools {
         // The source goes last. A direct apply is sequential with no
         // rollback, so a failure partway leaves a copy behind rather than no
         // copy at all.
-        let plan = if ends.same_file {
-            plan
-        } else {
-            plan.remove(from)
-        };
+        let plan = if renamed { plan } else { plan.remove(from) };
 
         let updated = link_updates.into_iter().map(|(p, _, _)| p).collect();
         Ok((plan, updated))

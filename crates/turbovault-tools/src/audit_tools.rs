@@ -28,8 +28,37 @@ pub struct TransactionRollbackResult {
     pub rollback_transaction_id: Option<String>,
 }
 
+/// `change` with every one of `steps` added, each held to what it found on
+/// disk. A plan changes each path once, so a move back from a path another
+/// step restores (a move that replaced a note, undone) writes the moved
+/// bytes to where they came from rather than renaming them away.
+fn with_steps<'a>(
+    mut change: ChangePlan,
+    steps: impl IntoIterator<Item = &'a UndoStep> + Clone,
+    manager: &VaultManager,
+) -> Result<ChangePlan> {
+    let restored: std::collections::HashSet<&str> = steps
+        .clone()
+        .into_iter()
+        .filter_map(|step| match step {
+            UndoStep::Restore { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    for step in steps {
+        change = with_step(change, step, manager, &restored)?;
+    }
+    Ok(change)
+}
+
 /// `change` with `step` added, held to what the step found on disk.
-fn with_step(change: ChangePlan, step: &UndoStep, manager: &VaultManager) -> Result<ChangePlan> {
+/// `restored` are the paths other steps of the same plan write.
+fn with_step(
+    change: ChangePlan,
+    step: &UndoStep,
+    manager: &VaultManager,
+    restored: &std::collections::HashSet<&str>,
+) -> Result<ChangePlan> {
     let hold = |change: ChangePlan, path: &str, bytes: Option<&[u8]>| -> Result<ChangePlan> {
         Ok(match bytes {
             Some(bytes) => change.expect_blob(path.to_string(), manager.hash_bytes(bytes)?),
@@ -56,10 +85,14 @@ fn with_step(change: ChangePlan, step: &UndoStep, manager: &VaultManager) -> Res
             moved,
             at_destination,
         } => {
-            let change = change.with_change(Change::Rename {
-                from: from.clone(),
-                to: to.clone(),
-            });
+            let change = if restored.contains(from.as_str()) {
+                change.upsert(to.clone(), moved.clone())
+            } else {
+                change.with_change(Change::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                })
+            };
             let change = hold(change, from, Some(moved))?;
             hold(change, to, at_destination.as_deref())
         }
@@ -157,11 +190,9 @@ impl AuditTools {
             "rolled_back_operation": operation_id,
             "rolled_back_type": plan.entry.operation.to_string(),
         });
-        let mut change = ChangePlan::new(format!("Roll back {} of {}", plan.entry.operation, path))
+        let change = ChangePlan::new(format!("Roll back {} of {}", plan.entry.operation, path))
             .with_metadata(metadata);
-        for step in &plan.steps {
-            change = with_step(change, step, manager)?;
-        }
+        let change = with_steps(change, &plan.steps, manager)?;
         manager.apply_changes(&change).await?.into_result()?;
 
         let recorded = self
@@ -231,6 +262,7 @@ impl AuditTools {
             }))
             .with_transaction_id(rollback_id.clone());
         let mut paths = Vec::new();
+        let mut steps = Vec::new();
         // A note a move replaced is put back by undoing the move itself.
         for entry in entries
             .into_iter()
@@ -240,11 +272,12 @@ impl AuditTools {
             let plan = engine
                 .plan_entry(entry, manager.vault_path(), force)
                 .await?;
-            for step in &plan.steps {
-                paths.extend(step_paths(step));
-                change = with_step(change, step, manager)?;
+            for step in plan.steps {
+                paths.extend(step_paths(&step));
+                steps.push(step);
             }
         }
+        change = with_steps(change, &steps, manager)?;
         paths.dedup();
         if !change.changes.is_empty() {
             manager.apply_changes(&change).await?.into_result()?;

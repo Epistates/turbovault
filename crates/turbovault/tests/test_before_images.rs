@@ -54,6 +54,7 @@ async fn undoing_a_move_that_replaced_a_note_brings_both_back() {
         json!({
             "from": "Draft.md", "to": "Keep.md",
             "confirm_from": "Draft.md", "confirm_to": "Keep.md",
+            "dest_expected_hash": "blind",
         }),
     )
     .await;
