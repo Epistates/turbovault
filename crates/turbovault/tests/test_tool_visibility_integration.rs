@@ -181,7 +181,8 @@ async fn a_batch_refused_before_it_writes_names_the_operation_and_warns_of_nothi
 }
 
 /// Each record is the operation's index, type, path, status and the note's
-/// new hash: never the content it carried.
+/// new hash, beside the fields records had in 4.1: never the content it
+/// carried.
 #[tokio::test]
 async fn batch_records_are_compact_and_carry_the_new_hash() {
     let temp = tempfile::TempDir::new().expect("temp vault");
@@ -231,7 +232,23 @@ async fn batch_records_are_compact_and_carry_the_new_hash() {
     };
     assert_eq!(
         keys(&records[0]),
-        ["hash", "index", "path", "status", "type"]
+        [
+            "affected_files",
+            "error",
+            "hash",
+            "operation",
+            "operation_index",
+            "path",
+            "status",
+            "success",
+            "type"
+        ]
+    );
+    assert_eq!(records[0]["operation"], "created big.md");
+    // The 4.1 fields stay through 4.x: `changes` lists what landed.
+    assert_eq!(
+        data["changes"],
+        serde_json::json!(["created big.md", "moved old.md -> archive/new.md"])
     );
     assert_eq!(records[1]["path"], "archive/new.md");
     assert_eq!(records[1]["links_updated"], serde_json::json!(["index.md"]));

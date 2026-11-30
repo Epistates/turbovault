@@ -4079,7 +4079,7 @@
       "readOnlyHint": false,
       "title": "Batch Execute"
     },
-    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
+    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. The top-level changes list and each record's success and affected_files are deprecated and go in 5.0: read records, status, path and links_updated instead. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
     "inputSchema": {
       "$defs": {
         "BatchOperation": {
@@ -4435,6 +4435,13 @@
       "$defs": {
         "BatchReport": {
           "properties": {
+            "changes": {
+              "deprecated": true,
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "duration_ms": {
               "type": "integer"
             },
@@ -4477,6 +4484,7 @@
             "executed",
             "total",
             "partial",
+            "changes",
             "errors",
             "records",
             "transaction_id",
@@ -4486,6 +4494,13 @@
         },
         "OperationReport": {
           "properties": {
+            "affected_files": {
+              "deprecated": true,
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "error": {
               "type": [
                 "string",
@@ -4498,14 +4513,17 @@
                 "null"
               ]
             },
-            "index": {
-              "type": "integer"
-            },
             "links_updated": {
               "items": {
                 "type": "string"
               },
               "type": "array"
+            },
+            "operation": {
+              "type": "string"
+            },
+            "operation_index": {
+              "type": "integer"
             },
             "path": {
               "type": "string"
@@ -4513,15 +4531,22 @@
             "status": {
               "$ref": "#/$defs/OperationStatus"
             },
+            "success": {
+              "deprecated": true,
+              "type": "boolean"
+            },
             "type": {
               "type": "string"
             }
           },
           "required": [
-            "index",
+            "operation_index",
             "type",
+            "operation",
             "path",
-            "status"
+            "status",
+            "success",
+            "affected_files"
           ],
           "type": "object"
         },

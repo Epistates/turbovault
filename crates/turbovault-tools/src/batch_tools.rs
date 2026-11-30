@@ -38,19 +38,17 @@ impl BatchTools {
         operations: Vec<BatchOperation>,
         message: &str,
     ) -> Result<BatchResult> {
-        let ran = self.run_batch(&operations, message).await?;
-        let report = &ran.report;
+        let report = self.run_batch(&operations, message).await?.report;
         let records = report
             .records
             .iter()
-            .zip(&ran.affected)
-            .filter(|(record, _)| record.status != OperationStatus::NotApplied)
-            .map(|(record, affected)| OperationRecord {
-                operation_index: record.index,
-                operation: describe_op(&operations[record.index]),
+            .filter(|record| record.status != OperationStatus::NotApplied)
+            .map(|record| OperationRecord {
+                operation_index: record.operation_index,
+                operation: record.operation.clone(),
                 success: record.status == OperationStatus::Applied,
                 error: record.error.clone(),
-                affected_files: affected.clone(),
+                affected_files: record.affected_files.clone(),
             })
             .collect();
         Ok(BatchResult {
@@ -58,15 +56,10 @@ impl BatchTools {
             executed: report.executed,
             total: report.total,
             failed_at: report.failed_at,
-            changes: report
-                .records
-                .iter()
-                .filter(|record| record.status == OperationStatus::Applied)
-                .map(|record| describe_op(&operations[record.index]))
-                .collect(),
-            errors: report.errors.clone(),
+            changes: report.changes,
+            errors: report.errors,
             records,
-            transaction_id: report.transaction_id.clone(),
+            transaction_id: report.transaction_id,
             duration_ms: report.duration_ms,
         })
     }
@@ -146,6 +139,7 @@ impl BatchTools {
             let span = &plan.changes[spans[index].clone()];
             let record = &mut ran.report.records[index];
             record.status = OperationStatus::Applied;
+            record.success = true;
             let primary = primary_path(&operations[index], span);
             if let Some(path) = &primary {
                 record.path = path.clone();
@@ -158,7 +152,7 @@ impl BatchTools {
                         && !removed_by_move(&operations[index], span, path)
                 })
                 .collect();
-            ran.affected[index] = changed_paths(span);
+            record.affected_files = changed_paths(span);
         }
         ran.report.executed = landed;
         if let Some(error) = outcome.error {
@@ -166,7 +160,8 @@ impl BatchTools {
             ran.fail(operations, Some(landed), &error);
             // A multi-change operation (a move and its link rewrites) can
             // stop partway through its own changes.
-            ran.affected[landed] = changed_paths(&plan.changes[spans[landed].start..stopped_at]);
+            ran.report.records[landed].affected_files =
+                changed_paths(&plan.changes[spans[landed].start..stopped_at]);
             ran.report.partial = !outcome.changed.is_empty();
         } else {
             ran.report.success = true;
@@ -1534,7 +1529,6 @@ struct PlanFailure {
 /// touched (what [`BatchResult`]'s records list).
 struct RanBatch {
     report: BatchReport,
-    affected: Vec<Vec<String>>,
 }
 
 impl RanBatch {
@@ -1547,24 +1541,27 @@ impl RanBatch {
                 total: operations.len(),
                 failed_at: None,
                 partial: false,
+                changes: Vec::new(),
                 errors: Vec::new(),
                 records: operations
                     .iter()
                     .enumerate()
                     .map(|(index, operation)| OperationReport {
-                        index,
-                        operation: operation.kind().to_string(),
+                        operation_index: index,
+                        kind: operation.kind().to_string(),
+                        operation: describe_op(operation),
                         path: operation.target().to_string(),
                         status: OperationStatus::NotApplied,
+                        success: false,
                         hash: None,
                         links_updated: Vec::new(),
+                        affected_files: Vec::new(),
                         error: None,
                     })
                     .collect(),
                 transaction_id: uuid::Uuid::new_v4().to_string(),
                 duration_ms: 0,
             },
-            affected: vec![Vec::new(); operations.len()],
         }
     }
 
@@ -1590,6 +1587,13 @@ impl RanBatch {
     }
 
     fn finished(mut self, started: Instant) -> Self {
+        self.report.changes = self
+            .report
+            .records
+            .iter()
+            .filter(|record| record.status == OperationStatus::Applied)
+            .map(|record| record.operation.clone())
+            .collect();
         self.report.duration_ms = started.elapsed().as_millis() as u64;
         self
     }

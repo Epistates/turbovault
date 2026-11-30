@@ -515,18 +515,27 @@ pub enum OperationStatus {
 /// One operation of a batch as a [`BatchReport`] tells it: what it was,
 /// which note it was about and what became of it, without the content it
 /// carried.
+///
+/// `success` and `affected_files` are the fields records had before
+/// `status`, `path` and `links_updated`. They are kept, with the same
+/// meaning, through 4.x and go in 5.0.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OperationReport {
     /// Its index in the batch.
-    pub index: usize,
+    pub operation_index: usize,
     /// Its `type`, such as `WriteNote` or `MoveNote`.
     #[serde(rename = "type")]
+    pub kind: String,
+    /// What it does, in a line, such as `moved a.md -> b.md`.
     pub operation: String,
     /// The note it was about, vault-relative. For a move, where the note is
     /// now; for one that didn't land, the path as the operation gave it.
     pub path: String,
     /// What became of it.
     pub status: OperationStatus,
+    /// Whether it landed. Deprecated: read `status`. Removed in 5.0.
+    #[schemars(extend("deprecated" = true))]
+    pub success: bool,
     /// The note's hash once the batch applied, to pass as `expected_hash` to
     /// a later write. Absent when the operation didn't land, deleted the
     /// note, or moved a file that isn't a note.
@@ -536,8 +545,11 @@ pub struct OperationReport {
     /// followed a move, or were struck through by a delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links_updated: Vec<String>,
+    /// Every file it changed. Deprecated: read `path` and `links_updated`.
+    /// Removed in 5.0.
+    #[schemars(extend("deprecated" = true))]
+    pub affected_files: Vec<String>,
     /// Why it failed, naming the path the failure is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -557,6 +569,10 @@ pub struct BatchReport {
     /// plain-folder vault does that: it applies operations in order and
     /// rolls nothing back. A Git-backed vault's batch is all or nothing.
     pub partial: bool,
+    /// Each operation that landed, in a line. Deprecated: read `records`,
+    /// whose `operation` holds the same line. Removed in 5.0.
+    #[schemars(extend("deprecated" = true))]
+    pub changes: Vec<String>,
     /// What went wrong, each naming the operation and path it is about.
     pub errors: Vec<String>,
     /// Every operation, in order.

@@ -33,7 +33,7 @@ The operation and result types behind [TurboVault](https://github.com/epistates/
 - On a Git-backed vault the whole batch is one commit: every operation lands, or none does.
 - On a direct vault operations apply in order. If one fails, the ones before it stay applied, and the report says exactly how far it got (`executed`, `failed_at`, `partial`).
 
-`BatchReport` is what `batch_execute` returns on the wire: one `OperationReport` per operation with its index, type, path, `OperationStatus` and the note's new hash, and never the content it carried. `BatchResult` is the older shape, still returned by `BatchTools::batch_execute`.
+`BatchReport` is what `batch_execute` returns on the wire: one `OperationReport` per operation with its index, type, path, `OperationStatus` and the note's new hash, and never the content it carried. Its `changes` list and each record's `success` and `affected_files` are the 4.1 fields, kept through 4.x and removed in 5.0. `BatchResult` is the older shape, still returned by `BatchTools::batch_execute`.
 
 ## Example
 
