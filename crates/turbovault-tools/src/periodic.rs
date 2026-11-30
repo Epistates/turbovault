@@ -13,12 +13,26 @@
 //! These files live under `.obsidian`, which no note tool reaches. They are
 //! read here directly, for their settings only, and never written.
 //!
-//! A new note's template is filled the way Obsidian fills it: `{{title}}`,
-//! `{{date}}` and `{{time}}` (in the Templates plugin's date and time
-//! formats, `YYYY-MM-DD` and `HH:mm` unless `.obsidian/templates.json` says
-//! otherwise), `{{date:FORMAT}}` and `{{time:FORMAT}}`, and the Periodic
-//! Notes additions: `{{yesterday}}` and `{{tomorrow}}` in a daily note, and
-//! `{{sunday:FORMAT}}` through `{{saturday:FORMAT}}` in a weekly one.
+//! A new note's template is filled the way Obsidian fills it. Under the
+//! core Daily notes plugin that is `{{title}}`, `{{date}}` and `{{time}}`
+//! (in the Templates plugin's date and time formats, `YYYY-MM-DD` and
+//! `HH:mm` unless `.obsidian/templates.json` says otherwise),
+//! `{{date:FORMAT}}` and `{{time:FORMAT}}`, `{{yesterday}}` and
+//! `{{tomorrow}}`. Under the Periodic Notes plugin it is what that plugin's
+//! obsidian-daily-notes-interface does: a bare `{{date}}` is the note's own
+//! name format (a monthly note's `{{date}}` is `2026-10`), `{{date+1d:FORMAT}}`
+//! and `{{time-2h}}` take an offset in `y`, `Q`, `M`, `w`, `d`, `h`, `m` or
+//! `s`, a format is trimmed, and a weekly note fills `{{sunday:FORMAT}}`
+//! through `{{saturday:FORMAT}}` with that day of the note's own week.
+//!
+//! Locale weeks (`gggg-[W]ww`, the default weekly name) follow moment's
+//! locale, which Obsidian sets from the app's language. That language is
+//! kept by the app, not in the vault, so the only vault setting that says
+//! anything about it is the Calendar plugin's (`.obsidian/plugins/calendar/data.json`,
+//! when the plugin is enabled): its `localeOverride` names a locale and its
+//! `weekStart` a first day of the week, which it applies to moment the same
+//! way. Without one, weeks follow moment's `en` rules (Sunday start, week 1
+//! holds January 1). An ISO format (`GGGG-[W]WW`) always uses ISO weeks.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -30,7 +44,7 @@ use turbovault_core::Precondition;
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
 
-use crate::moment_format::{format, start_of_locale_week, uses_iso_weeks};
+use crate::moment_format::{WeekRules, format_in, start_of_locale_week_in, uses_iso_weeks};
 
 /// A kind of periodic note: `Daily`, `Weekly`, `Monthly`, `Quarterly` or
 /// `Yearly`.
@@ -203,16 +217,54 @@ fn display_settings(path: &Path) -> String {
     }
 }
 
+/// The week rules the vault's settings give moment: the Calendar plugin's
+/// locale override and week start, when it's enabled and sets them, and
+/// otherwise moment's `en` rules. A locale this doesn't know the rules of
+/// keeps the `en` ones.
+pub fn week_rules(root: &Path) -> Result<WeekRules> {
+    let config = root.join(".obsidian");
+    let enabled = read_json(&config.join("community-plugins.json"))?
+        .and_then(|value| value.as_array().cloned())
+        .is_some_and(|plugins| plugins.iter().any(|p| p == "calendar"));
+    if !enabled {
+        return Ok(WeekRules::US);
+    }
+    let Some(data) = read_json(&config.join("plugins/calendar/data.json"))? else {
+        return Ok(WeekRules::US);
+    };
+    let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::trim);
+    let mut rules = text("localeOverride")
+        .filter(|locale| !locale.is_empty() && *locale != "system-default")
+        .and_then(WeekRules::for_locale)
+        .unwrap_or(WeekRules::US);
+    if let Some(day) = text("weekStart").and_then(|day| weekday_offset(&day.to_lowercase())) {
+        rules = rules.starting_on(day as u32);
+    }
+    Ok(rules)
+}
+
 /// The first day of the `period` holding `date`. A week starts on Sunday,
 /// as in Obsidian's default locale, unless the name format numbers weeks
 /// the ISO way, whose weeks start on Monday.
 pub fn period_start(period: Period, date: NaiveDate, format: &str) -> NaiveDate {
+    period_start_in(period, date, format, WeekRules::US)
+}
+
+/// The first day of the `period` holding `date`, with locale weeks starting
+/// the way `week` says. A name format that numbers weeks the ISO way starts
+/// them on Monday whatever the locale.
+pub fn period_start_in(
+    period: Period,
+    date: NaiveDate,
+    format: &str,
+    week: WeekRules,
+) -> NaiveDate {
     match period {
         Period::Daily => date,
         Period::Weekly if uses_iso_weeks(format) => {
             date - Days::new(u64::from(date.weekday().num_days_from_monday()))
         }
-        Period::Weekly => start_of_locale_week(date),
+        Period::Weekly => start_of_locale_week_in(date, week),
         Period::Monthly => date.with_day(1).unwrap_or(date),
         Period::Quarterly => {
             NaiveDate::from_ymd_opt(date.year(), date.month0() / 3 * 3 + 1, 1).unwrap_or(date)
@@ -223,7 +275,17 @@ pub fn period_start(period: Period, date: NaiveDate, format: &str) -> NaiveDate 
 
 /// The vault-relative path of the `period` note for `start`.
 pub fn note_path(settings: &PeriodSettings, start: NaiveDate) -> Result<String> {
-    let name = format(start.and_time(NaiveTime::MIN), &settings.format)
+    note_path_in(settings, start, WeekRules::US)
+}
+
+/// The vault-relative path of the `period` note for `start`, numbering
+/// locale weeks the way `week` says.
+pub fn note_path_in(
+    settings: &PeriodSettings,
+    start: NaiveDate,
+    week: WeekRules,
+) -> Result<String> {
+    let name = format_in(start.and_time(NaiveTime::MIN), &settings.format, week)
         .map_err(Error::validation_error)?;
     let name = name.trim_matches('/');
     if name.is_empty() {
@@ -251,8 +313,9 @@ pub async fn get_periodic_note(
 ) -> Result<PeriodicNote> {
     let root = manager.vault_path().clone();
     let settings = settings(&root, period)?;
-    let start = period_start(period, date, &settings.format);
-    let path = note_path(&settings, start)?;
+    let week = week_rules(&root)?;
+    let start = period_start_in(period, date, &settings.format, week);
+    let path = note_path_in(&settings, start, week)?;
 
     let existing = match manager.read_file(Path::new(&path)).await {
         Ok(content) => Some(content),
@@ -284,16 +347,17 @@ pub async fn get_periodic_note(
                             other => other,
                         },
                     )?;
-                    let time_settings = template_formats(&root)?;
-                    fill_template(
-                        &template_text,
+                    let filling = Filling {
                         period,
                         start,
                         now,
-                        &note.path,
-                        &note.settings.format,
-                        &time_settings,
-                    )?
+                        path: &note.path,
+                        note_format: &note.settings.format,
+                        formats: template_formats(&root)?,
+                        periodic_notes: note.settings.source == "periodic-notes",
+                        week,
+                    };
+                    fill_template(&template_text, &filling)?
                 }
                 None => String::new(),
             };
@@ -334,23 +398,161 @@ fn template_formats(root: &Path) -> Result<(String, String)> {
     ))
 }
 
-/// `template` with its variables filled for the note at `path`. A variable
-/// this doesn't know is left as written, as Obsidian leaves it.
-fn fill_template(
-    template: &str,
+/// What a new note's template is filled with.
+struct Filling<'a> {
     period: Period,
+    /// The first day of the note's period.
     start: NaiveDate,
     now: NaiveDateTime,
-    path: &str,
-    note_format: &str,
-    (date_format, time_format): &(String, String),
-) -> Result<String> {
-    let at = start.and_time(now.time());
-    let title = path
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
-        .trim_end_matches(".md");
+    /// The note's vault-relative path.
+    path: &'a str,
+    /// The format that names the note.
+    note_format: &'a str,
+    /// The Templates plugin's `{{date}}` and `{{time}}` formats.
+    formats: (String, String),
+    /// Whether the Periodic Notes plugin creates the note, rather than the
+    /// core Daily notes plugin.
+    periodic_notes: bool,
+    week: WeekRules,
+}
+
+impl Filling<'_> {
+    fn format(&self, at: NaiveDateTime, pattern: &str) -> Result<String> {
+        format_in(at, pattern, self.week).map_err(Error::validation_error)
+    }
+
+    /// The value of one `{{...}}` variable, or `None` to leave it as
+    /// written, as Obsidian leaves a variable it doesn't know.
+    fn variable(&self, inner: &str) -> Result<Option<String>> {
+        let at = self.start.and_time(self.now.time());
+        let title = self
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(self.path)
+            .trim_end_matches(".md");
+        let (name, custom) = match inner.split_once(':') {
+            Some((name, fmt)) => (name.trim(), Some(fmt)),
+            None => (inner.trim(), None),
+        };
+        if self.periodic_notes {
+            return self.periodic_notes_variable(name, custom, at, title);
+        }
+        let name = name.to_lowercase();
+        let (date_format, time_format) = &self.formats;
+        Ok(match (name.as_str(), self.period) {
+            ("title", _) => Some(title.to_string()),
+            ("date", _) => Some(self.format(at, custom.unwrap_or(date_format))?),
+            ("time", _) => Some(self.format(self.now, custom.unwrap_or(time_format))?),
+            ("yesterday", Period::Daily) => {
+                Some(self.format(at - Days::new(1), custom.unwrap_or(self.note_format))?)
+            }
+            ("tomorrow", Period::Daily) => {
+                Some(self.format(at + Days::new(1), custom.unwrap_or(self.note_format))?)
+            }
+            _ => None,
+        })
+    }
+
+    /// A variable as obsidian-daily-notes-interface, which the Periodic
+    /// Notes plugin creates notes with, fills it. `written` keeps its case,
+    /// because an offset's `M` (months) and `m` (minutes) differ.
+    fn periodic_notes_variable(
+        &self,
+        written: &str,
+        custom: Option<&str>,
+        at: NaiveDateTime,
+        title: &str,
+    ) -> Result<Option<String>> {
+        let custom = custom.map(str::trim);
+        let name = written.to_lowercase();
+        let name = name.as_str();
+        if name == "title" && custom.is_none() {
+            return Ok(Some(title.to_string()));
+        }
+        // A daily note's bare `{{time}}` is the clock time; every other
+        // `{{date}}` and `{{time}}` is the note's date at the clock's time,
+        // offset if asked, in the given format or the note's own.
+        if name == "time" && custom.is_none() && self.period == Period::Daily {
+            return Ok(Some(self.format(self.now, "HH:mm")?));
+        }
+        if (name.starts_with("date") || name.starts_with("time"))
+            && let Some(offset) = written.get(4..)
+        {
+            let Some(shifted) = shift(at, offset.trim()) else {
+                return Ok(None);
+            };
+            let shifted = shifted?;
+            return Ok(Some(
+                self.format(shifted, custom.unwrap_or(self.note_format))?,
+            ));
+        }
+        if self.period == Period::Daily && custom.is_none() {
+            let day = match name {
+                "yesterday" => at - Days::new(1),
+                "tomorrow" => at + Days::new(1),
+                _ => return Ok(None),
+            };
+            return Ok(Some(self.format(day, self.note_format)?));
+        }
+        // `{{monday:FORMAT}}` in a weekly note: that day of the note's week,
+        // which starts on the note's own first day.
+        if self.period == Period::Weekly
+            && let (Some(day), Some(pattern)) = (weekday_offset(name), custom)
+        {
+            let start_day = u64::from(self.start.weekday().num_days_from_sunday());
+            let offset = (day + 7 - start_day) % 7;
+            let date = (self.start + Days::new(offset)).and_time(self.now.time());
+            return Ok(Some(self.format(date, pattern)?));
+        }
+        Ok(None)
+    }
+}
+
+/// `at` moved by an offset such as `+1d`, `-2w` or `+3M` (empty for none),
+/// the way moment's `add` reads the unit: `M` months, `m` minutes. `None`
+/// when the text isn't an offset, so the variable is left as written.
+fn shift(at: NaiveDateTime, offset: &str) -> Option<Result<NaiveDateTime>> {
+    if offset.is_empty() {
+        return Some(Ok(at));
+    }
+    let unit = offset.chars().last()?;
+    let amount: i64 = offset[..offset.len() - unit.len_utf8()].parse().ok()?;
+    if !offset.starts_with(['+', '-']) {
+        return None;
+    }
+    let out_of_range = || Error::validation_error(format!("the offset {offset} is out of range"));
+    let months = |count: i64| {
+        let months = chrono::Months::new(u32::try_from(count.unsigned_abs()).ok()?);
+        if count >= 0 {
+            at.checked_add_months(months)
+        } else {
+            at.checked_sub_months(months)
+        }
+    };
+    let span = |seconds: i64| {
+        amount
+            .checked_mul(seconds)
+            .and_then(chrono::TimeDelta::try_seconds)
+            .and_then(|delta| at.checked_add_signed(delta))
+    };
+    let shifted = match unit {
+        'y' | 'Y' => amount.checked_mul(12).and_then(months),
+        'q' | 'Q' => amount.checked_mul(3).and_then(months),
+        'M' => months(amount),
+        'w' | 'W' => span(7 * 86_400),
+        'd' | 'D' => span(86_400),
+        'h' | 'H' => span(3_600),
+        'm' => span(60),
+        's' | 'S' => span(1),
+        _ => return None,
+    };
+    Some(shifted.ok_or_else(out_of_range))
+}
+
+/// `template` with its variables filled. A variable this doesn't know is
+/// left as written, as Obsidian leaves it.
+fn fill_template(template: &str, filling: &Filling<'_>) -> Result<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find("{{") {
@@ -361,42 +563,7 @@ fn fill_template(
             break;
         };
         let inner = &rest[open + 2..open + close];
-        let (name, custom) = match inner.split_once(':') {
-            Some((name, fmt)) => (name.trim(), Some(fmt)),
-            None => (inner.trim(), None),
-        };
-        let filled = match (name.to_lowercase().as_str(), period) {
-            ("title", _) => Some(title.to_string()),
-            ("date", _) => {
-                Some(format(at, custom.unwrap_or(date_format)).map_err(Error::validation_error)?)
-            }
-            ("time", _) => {
-                Some(format(now, custom.unwrap_or(time_format)).map_err(Error::validation_error)?)
-            }
-            ("yesterday", Period::Daily) => Some(
-                format(at - Days::new(1), custom.unwrap_or(note_format))
-                    .map_err(Error::validation_error)?,
-            ),
-            ("tomorrow", Period::Daily) => Some(
-                format(at + Days::new(1), custom.unwrap_or(note_format))
-                    .map_err(Error::validation_error)?,
-            ),
-            (day, Period::Weekly) => match weekday_offset(day) {
-                Some(offset) => {
-                    let sunday = start_of_locale_week(start);
-                    Some(
-                        format(
-                            (sunday + Days::new(offset)).and_time(now.time()),
-                            custom.unwrap_or(note_format),
-                        )
-                        .map_err(Error::validation_error)?,
-                    )
-                }
-                None => None,
-            },
-            _ => None,
-        };
-        match filled {
+        match filling.variable(inner)? {
             Some(filled) => out.push_str(&filled),
             None => out.push_str(&rest[open..open + close + 2]),
         }
@@ -524,32 +691,44 @@ mod tests {
     #[test]
     fn templates_fill_obsidian_variables() {
         let now = day(2026, 10, 13).and_hms_opt(9, 5, 0).unwrap();
-        let formats = ("YYYY-MM-DD".to_string(), "HH:mm".to_string());
+        let filling = |period, start, path, note_format, periodic_notes| Filling {
+            period,
+            start,
+            now,
+            path,
+            note_format,
+            formats: ("YYYY-MM-DD".to_string(), "HH:mm".to_string()),
+            periodic_notes,
+            week: WeekRules::US,
+        };
         let daily = fill_template(
             "# {{title}}\n{{date:dddd}} at {{time}}\n<< {{yesterday}} | {{tomorrow}} >> {{unknown}}",
-            Period::Daily,
-            day(2026, 10, 13),
-            now,
-            "Journal/2026-10-13.md",
-            "YYYY-MM-DD",
-            &formats,
+            &filling(
+                Period::Daily,
+                day(2026, 10, 13),
+                "Journal/2026-10-13.md",
+                "YYYY-MM-DD",
+                false,
+            ),
         )
         .unwrap();
         assert_eq!(
             daily,
             "# 2026-10-13\nTuesday at 09:05\n<< 2026-10-12 | 2026-10-14 >> {{unknown}}"
         );
+        // A Sunday-start locale week: its Sunday comes first.
         let weekly = fill_template(
-            "{{monday:MMM D}} to {{sunday:MMM D}}",
-            Period::Weekly,
-            day(2026, 10, 11),
-            now,
-            "2026-W42.md",
-            "gggg-[W]ww",
-            &formats,
+            "{{monday:MMM D}} to {{sunday:MMM D}}, {{sunday}}",
+            &filling(
+                Period::Weekly,
+                day(2026, 10, 11),
+                "2026-W42.md",
+                "gggg-[W]ww",
+                true,
+            ),
         )
         .unwrap();
-        assert_eq!(weekly, "Oct 12 to Oct 11");
+        assert_eq!(weekly, "Oct 12 to Oct 11, {{sunday}}");
     }
 
     #[tokio::test]

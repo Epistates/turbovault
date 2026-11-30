@@ -52,7 +52,7 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 - `write_canvas`: Create or replace a canvas, validated against the spec and written the way Obsidian writes it
 - `query_base`: Run a `.base` file's filters, formulas, sort, grouping (with `groupOrder`) and limit over the vault's notes
 - `query_tasks`: Find tasks by status (a custom checkbox character is `other`), due and scheduled dates, tag anywhere on the line, folder, priority and text (Tasks plugin emoji, including its alternates, and Dataview fields)
-- `get_periodic_note`: Find or create the daily, weekly, monthly, quarterly or yearly note, using the vault's Daily notes or Periodic Notes settings
+- `get_periodic_note`: Find or create the daily, weekly, monthly, quarterly or yearly note, using the vault's Daily notes or Periodic Notes settings, and filling its template the way that plugin does
 
 ## Quality & Open Knowledge Format (8)
 - `validate_vault`: Problems Obsidian would trip on (pre-1.9 `tags`/`aliases`, bad frontmatter, broken links), by note and severity, for one note or the vault; a vault-wide check also lists notes that couldn't be indexed

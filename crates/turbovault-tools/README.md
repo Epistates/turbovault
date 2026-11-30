@@ -20,7 +20,7 @@ The logic behind [TurboVault](https://github.com/epistates/turbovault)'s MCP too
 | `canvas_tools` | Reads and writes JSON Canvas files, and finds the canvases that reference a note |
 | `bases` | Parses `.base` files and evaluates their filters, formulas, sort, grouping and group order over the vault, typing properties the way `.obsidian/types.json` does |
 | `task_query` | Finds tasks by status, dates, tags, folder, priority and text |
-| `periodic`, `moment_format` | Daily to yearly notes, named by the vault's Daily notes or Periodic Notes settings |
+| `periodic`, `moment_format` | Daily to yearly notes, named by the vault's Daily notes or Periodic Notes settings, with locale weeks from the Calendar plugin's settings when the vault has them |
 | `templates` | Built-in note templates (`doc`, `task`, `research`) with `{field}` placeholders |
 | `quality_tools`, `grounding`, `okf_tools`, `validation_tools` | Note quality scoring, grounding analysis, Open Knowledge Format checks and indexes, Obsidian validation |
 | `audit_tools`, `diff_tools` | Audit log queries, rollback, diffs |

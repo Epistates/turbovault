@@ -405,7 +405,7 @@ impl ObsidianProvider {
 
     /// Get or create a periodic note
     #[tool(
-        description = "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its {{date}}, {{title}} and {{time}} variables filled; an existing note is never replaced.",
+        description = "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its variables filled the way the plugin that owns the note fills them ({{date}}, {{title}}, {{time}}, and under Periodic Notes date offsets such as {{date+1d:YYYY-MM-DD}} and weekday variables such as {{monday:YYYY-MM-DD}}); an existing note is never replaced. Locale week names (gggg-[W]ww) follow the Calendar plugin's locale and week start when the vault sets them, otherwise US weeks.",
         title = "Get Periodic Note",
         tags = ["write", "periodic"],
         read_only = false,
