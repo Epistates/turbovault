@@ -100,7 +100,8 @@ pub(crate) fn parse_base(yaml: &str) -> Result<Base> {
     let document: Json = if yaml.trim().is_empty() {
         Json::Object(Default::default())
     } else {
-        yaml_serde::from_str(yaml)
+        // A base is vault content, so it gets the bounds frontmatter has.
+        turbovault_parser::parse_frontmatter_yaml(yaml)
             .map_err(|error| Error::validation_error(format!("not a valid .base file: {error}")))?
     };
     let Json::Object(document) = document else {
@@ -428,6 +429,7 @@ pub async fn query_base(
         now,
         formulas: base.formulas.iter().cloned().collect::<HashMap<_, _>>(),
         types,
+        budget: std::cell::Cell::new(eval::QUERY_WORK_BUDGET),
     };
 
     let warn = |warnings: &mut Vec<String>, path: &str, error: String| {
@@ -444,8 +446,20 @@ pub async fn query_base(
         values: serde_json::Map<String, Json>,
         group: Option<Json>,
     }
+    // The query's work is bounded as a whole, not per row: once it is
+    // spent, every row after would only fail.
+    let over_budget = || {
+        Error::validation_error(format!(
+            "{base_path} is too much work to evaluate: it needs more than {} steps, \
+             the limit for one query",
+            eval::QUERY_WORK_BUDGET
+        ))
+    };
     let mut pending = Vec::new();
     for index in 0..note_count {
+        if env.budget_spent() {
+            return Err(over_budget());
+        }
         let path = env.files[index].path.clone();
         let mut row = Row::new(&env, index);
         let included = [&base.filters, &view.filters]
@@ -500,6 +514,9 @@ pub async fn query_base(
             values,
             group,
         });
+    }
+    if env.budget_spent() {
+        return Err(over_budget());
     }
 
     let directions: Vec<bool> = view

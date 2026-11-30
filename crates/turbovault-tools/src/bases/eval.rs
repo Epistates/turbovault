@@ -1,5 +1,6 @@
 //! Evaluating Bases expressions against one note at a time.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -74,6 +75,20 @@ impl FileInfo {
     }
 }
 
+/// The deepest evaluation nests, counting each formula an expression reads
+/// as the levels of its own expression. Evaluating recurses once per level,
+/// and a chain of formulas each reading the next overflowed the stack.
+pub(crate) const MAX_EVALUATION_DEPTH: usize = 128;
+
+/// The work one query may do, in steps: one for each expression evaluated,
+/// and one for each character of text and each item of a list it produces.
+/// Expressions nest and chain, so a short one can ask for any amount of
+/// work, and a query holds the link graph while it runs.
+pub(crate) const QUERY_WORK_BUDGET: u64 = 20_000_000;
+
+/// The longest text an expression may build, in bytes.
+pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
 /// Everything a query shares across its rows.
 pub(crate) struct Env<'a> {
     /// The notes, then the base file itself as the last entry.
@@ -83,9 +98,27 @@ pub(crate) struct Env<'a> {
     pub(crate) formulas: HashMap<String, Expr>,
     /// Property types from `.obsidian/types.json`, by property name.
     pub(crate) types: HashMap<String, String>,
+    /// Steps left of [`QUERY_WORK_BUDGET`].
+    pub(crate) budget: Cell<u64>,
 }
 
 impl Env<'_> {
+    /// Spend `steps` of the query's budget, or refuse once it is gone.
+    fn spend(&self, steps: u64) -> Result<(), String> {
+        let left = self.budget.get();
+        if steps > left {
+            self.budget.set(0);
+            return Err(budget_spent());
+        }
+        self.budget.set(left - steps);
+        Ok(())
+    }
+
+    /// Whether the query has used up its budget.
+    pub(crate) fn budget_spent(&self) -> bool {
+        self.budget.get() == 0
+    }
+
     fn base(&self) -> usize {
         self.files.len() - 1
     }
@@ -163,6 +196,8 @@ pub(crate) struct Row<'e, 'a> {
     vars: Vec<(String, Value)>,
     formulas: HashMap<String, Value>,
     in_progress: Vec<String>,
+    /// How deep the evaluation in progress is. See [`MAX_EVALUATION_DEPTH`].
+    depth: usize,
 }
 
 type EvalResult = Result<Value, String>;
@@ -175,10 +210,27 @@ impl<'e, 'a> Row<'e, 'a> {
             vars: Vec::new(),
             formulas: HashMap::new(),
             in_progress: Vec::new(),
+            depth: 0,
         }
     }
 
     pub(crate) fn eval(&mut self, expr: &Expr) -> EvalResult {
+        if self.depth >= MAX_EVALUATION_DEPTH {
+            return Err(format!(
+                "the expression nests more than {MAX_EVALUATION_DEPTH} levels deep, \
+                 counting the formulas it reads"
+            ));
+        }
+        self.env.spend(1)?;
+        self.depth += 1;
+        let value = self.eval_node(expr);
+        self.depth -= 1;
+        let value = value?;
+        self.env.spend(size(&value))?;
+        Ok(value)
+    }
+
+    fn eval_node(&mut self, expr: &Expr) -> EvalResult {
         match expr {
             Expr::Number(n) => Ok(Value::Number(*n)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
@@ -483,7 +535,9 @@ impl<'e, 'a> Row<'e, 'a> {
             // literal for one.
             (Value::Str(s), "replace") => Value::Str(s.replace(&text_arg(0), &text_arg(1))),
             (Value::Str(s), "repeat") => {
-                Value::Str(s.repeat(number_arg(0).unwrap_or(0.0).clamp(0.0, 10_000.0) as usize))
+                let times = number_arg(0).unwrap_or(0.0).clamp(0.0, 10_000.0) as usize;
+                check_text_len(s.len().saturating_mul(times))?;
+                Value::Str(s.repeat(times))
             }
             (Value::Str(s), "reverse") => Value::Str(s.chars().rev().collect()),
             (Value::Str(s), "slice") => {
@@ -518,30 +572,43 @@ impl<'e, 'a> Row<'e, 'a> {
                 Value::Str(format!("{n:.digits$}"))
             }
 
-            (Value::List(items), "contains") => Value::Bool(
-                values
-                    .first()
-                    .is_some_and(|needle| items.iter().any(|item| self.equals(item, needle))),
-            ),
-            (Value::List(items), "containsAll") => Value::Bool(
-                values
-                    .iter()
-                    .all(|needle| items.iter().any(|item| self.equals(item, needle))),
-            ),
-            (Value::List(items), "containsAny") => Value::Bool(
-                values
-                    .iter()
-                    .any(|needle| items.iter().any(|item| self.equals(item, needle))),
-            ),
-            (Value::List(items), "isEmpty") => Value::Bool(items.is_empty()),
-            (Value::List(items), "join") => Value::Str(
-                items
-                    .iter()
-                    .map(to_text)
-                    .collect::<Vec<_>>()
-                    .join(&text_arg(0)),
-            ),
+            (Value::List(items), "contains" | "containsAll" | "containsAny") => {
+                // Each needle is compared with each item.
+                self.env
+                    .spend((items.len() as u64).saturating_mul(values.len() as u64))?;
+                let found = |needle: &Value| items.iter().any(|item| self.equals(item, needle));
+                Value::Bool(match name {
+                    "contains" => values.first().is_some_and(found),
+                    "containsAll" => values.iter().all(found),
+                    _ => values.iter().any(found),
+                })
+            }
+            (Value::List(items), "unique") => {
+                // Each item is compared with the ones kept so far.
+                self.env
+                    .spend((items.len() as u64).saturating_mul(items.len() as u64) / 2)?;
+                let mut unique: Vec<Value> = Vec::new();
+                for item in items {
+                    if !unique.iter().any(|seen| self.equals(seen, item)) {
+                        unique.push(item.clone());
+                    }
+                }
+                Value::List(unique)
+            }
+            (Value::List(items), "join") => {
+                let separator = text_arg(0);
+                let mut joined = String::new();
+                for (at, item) in items.iter().enumerate() {
+                    if at > 0 {
+                        joined.push_str(&separator);
+                    }
+                    joined.push_str(&to_text(item));
+                    check_text_len(joined.len())?;
+                }
+                Value::Str(joined)
+            }
             (Value::List(items), "reverse") => Value::List(items.iter().rev().cloned().collect()),
+            (Value::List(items), "isEmpty") => Value::Bool(items.is_empty()),
             (Value::List(items), "slice") => {
                 let (start, end) = slice_bounds(items.len(), number_arg(0), number_arg(1));
                 Value::List(items[start..end].to_vec())
@@ -550,15 +617,6 @@ impl<'e, 'a> Row<'e, 'a> {
                 let mut sorted = items.clone();
                 sorted.sort_by(|a, b| self.sort_order(a, b));
                 Value::List(sorted)
-            }
-            (Value::List(items), "unique") => {
-                let mut unique: Vec<Value> = Vec::new();
-                for item in items {
-                    if !unique.iter().any(|seen| self.equals(seen, item)) {
-                        unique.push(item.clone());
-                    }
-                }
-                Value::List(unique)
             }
             (Value::List(items), "flat") => Value::List(flatten(items.clone())),
 
@@ -753,6 +811,32 @@ impl<'e, 'a> Row<'e, 'a> {
     }
 }
 
+fn budget_spent() -> String {
+    format!("the query needs more than {QUERY_WORK_BUDGET} steps of work, the limit for one query")
+}
+
+/// Refuse to build text longer than [`MAX_TEXT_BYTES`].
+fn check_text_len(len: usize) -> Result<(), String> {
+    if len > MAX_TEXT_BYTES {
+        return Err(format!(
+            "the expression builds text of {len} bytes, over the {MAX_TEXT_BYTES}-byte limit"
+        ));
+    }
+    Ok(())
+}
+
+/// What a value costs to have made, in budget steps: its characters or
+/// items, not counting what nested values hold, which were counted when
+/// they were made.
+fn size(value: &Value) -> u64 {
+    match value {
+        Value::Str(text) => text.len() as u64,
+        Value::List(items) => items.len() as u64,
+        Value::Object(map) => map.len() as u64,
+        _ => 0,
+    }
+}
+
 fn arg<'x>(args: &'x [Expr], i: usize, name: &str) -> Result<&'x Expr, String> {
     args.get(i)
         .ok_or_else(|| format!("{name}() needs at least {} argument(s)", i + 1))
@@ -790,7 +874,9 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> EvalResult {
         }),
         (Value::Null, _) | (_, Value::Null) => Value::Null,
         (Value::Str(_), _) | (_, Value::Str(_)) if op == BinaryOp::Add => {
-            Value::Str(format!("{}{}", to_text(l), to_text(r)))
+            let (l, r) = (to_text(l), to_text(r));
+            check_text_len(l.len() + r.len())?;
+            Value::Str(l + &r)
         }
         _ => {
             return Err(format!(

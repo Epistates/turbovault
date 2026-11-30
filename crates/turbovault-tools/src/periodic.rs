@@ -341,16 +341,17 @@ pub async fn get_periodic_note(
     message: &str,
 ) -> Result<PeriodicNote> {
     let root = manager.vault_path().clone();
-<<<<<<< HEAD
-    let settings = settings(&root, period)?;
-    let week = week_rules(&root)?;
+    let settings = load_settings(&root, period).await?;
+    // The week rules are read from the vault's settings files too, off the
+    // async workers.
+    let week = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || week_rules(&root))
+            .await
+            .map_err(|error| Error::Other(format!("settings read task failed: {error}")))??
+    };
     let start = period_start_in(period, date, &settings.format, week);
     let path = note_path_in(&settings, start, week)?;
-=======
-    let settings = load_settings(&root, period).await?;
-    let start = period_start(period, date, &settings.format);
-    let path = note_path(&settings, start)?;
->>>>>>> f08cdab (fix(tools): read periodic-note settings only from regular files in the vault)
 
     let existing = match manager.read_file(Path::new(&path)).await {
         Ok(content) => Some(content),
@@ -382,10 +383,9 @@ pub async fn get_periodic_note(
                             other => other,
                         },
                     )?;
-<<<<<<< HEAD
-                    let filling = Filling {
-=======
-                    let time_settings = {
+                    // The settings are read off the async workers: they are
+                    // files in the vault, read with blocking calls.
+                    let formats = {
                         let root = root.clone();
                         tokio::task::spawn_blocking(move || template_formats(&root))
                             .await
@@ -393,15 +393,13 @@ pub async fn get_periodic_note(
                                 Error::Other(format!("settings read task failed: {error}"))
                             })??
                     };
-                    fill_template(
-                        &template_text,
->>>>>>> f08cdab (fix(tools): read periodic-note settings only from regular files in the vault)
+                    let filling = Filling {
                         period,
                         start,
                         now,
                         path: &note.path,
                         note_format: &note.settings.format,
-                        formats: template_formats(&root)?,
+                        formats,
                         periodic_notes: note.settings.source == "periodic-notes",
                         week,
                     };
