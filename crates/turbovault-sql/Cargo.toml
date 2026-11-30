@@ -18,6 +18,9 @@ turbovault-core = { workspace = true }
 turbovault-vault = { workspace = true }
 
 gluesql = { workspace = true }
+# GlueSQL's own parser, with the visitor that bounds SERIES, REPEAT, LPAD and
+# RPAD. Keep the version GlueSQL uses, or the two ASTs differ.
+sqlparser = { version = "0.52", features = ["visitor"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }

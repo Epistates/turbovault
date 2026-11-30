@@ -36,11 +36,6 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// hundred `+` is enough on the stack a thread gets by default.
 pub const MAX_SQL_EXPRESSION_DEPTH: usize = 128;
 
-/// Functions that build output out of proportion to the query: `SERIES(n)`
-/// makes `n` rows from nothing, and `REPEAT`, `LPAD` and `RPAD` make text of
-/// any length, in one row the row cap says nothing about.
-const REFUSED_FUNCTIONS: [&str; 4] = ["SERIES", "REPEAT", "LPAD", "RPAD"];
-
 /// The stack a query runs on. The depth bound keeps a query well inside it,
 /// with room for GlueSQL's frames in a debug build.
 const QUERY_STACK_BYTES: usize = 32 * 1024 * 1024;
@@ -347,7 +342,17 @@ impl SqlSession {
             .name("sql-query".to_string())
             .stack_size(QUERY_STACK_BYTES)
             .spawn(move || {
-                let payloads = run_select(&mut glue, &owned_sql);
+                // GlueSQL panics on some input (LPAD cutting text inside a
+                // character), which answers the call rather than ending it.
+                let payloads = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_select(&mut glue, &owned_sql)
+                }))
+                .unwrap_or_else(|panic| {
+                    Err(Error::validation_error(format!(
+                        "SQL error: the query failed inside the SQL engine: {}",
+                        turbovault_core::panic_message(panic.as_ref())
+                    )))
+                });
                 let _ = sender.send((glue, payloads));
             })
             .map_err(|e| Error::other(format!("SQL query could not start: {e}")))?;
@@ -394,9 +399,12 @@ struct SchemaInfo {
 /// Plan `sql` and run it if every statement is a query, each held to one
 /// row more than [`MAX_RESULT_ROWS`].
 fn run_select(glue: &mut Glue<MemoryStorage>, sql: &str) -> Result<Vec<Payload>> {
-    let sql_error =
-        |e: gluesql::core::error::Error| Error::validation_error(format!("SQL error: {e}"));
-    let parsed = gluesql::core::parse_sql::parse(sql).map_err(sql_error)?;
+    let sql_error = |e: gluesql::core::error::Error| match crate::generators::refusal_in(&e) {
+        Some(refusal) => Error::validation_error(format!("SQL error: {refusal}")),
+        None => Error::validation_error(format!("SQL error: {e}")),
+    };
+    let mut parsed = gluesql::core::parse_sql::parse(sql).map_err(sql_error)?;
+    crate::generators::bound(&mut parsed).map_err(Error::validation_error)?;
     if parsed.is_empty() {
         return Err(Error::validation_error(
             "SQL error: no statement".to_string(),
@@ -462,7 +470,7 @@ fn cap_rows(query: &mut Query) -> Result<()> {
 /// Refuse a query that would overflow the stack or build output out of
 /// proportion to itself, before GlueSQL parses it: an expression nested past
 /// [`MAX_SQL_EXPRESSION_DEPTH`] (parsing it would already recurse that
-/// deep), or a call to one of [`REFUSED_FUNCTIONS`].
+/// deep).
 ///
 /// This reads the query's tokens, not its tree. The depth it measures is an
 /// upper bound: within each pair of brackets, the operators in each
@@ -501,7 +509,7 @@ fn check_query_shape(sql: &str) -> Result<()> {
         .iter()
         .filter(|token| !matches!(token, Token::Whitespace(_)))
         .collect();
-    for (at, token) in meaningful.iter().enumerate() {
+    for token in &meaningful {
         let group = groups
             .last_mut()
             .expect("the query's own group is never closed");
@@ -518,14 +526,6 @@ fn check_query_shape(sql: &str) -> Result<()> {
             Token::Comma | Token::SemiColon => group.end_part(),
             Token::Word(word) => {
                 let name = word.value.to_ascii_uppercase();
-                if matches!(meaningful.get(at + 1), Some(Token::LParen))
-                    && REFUSED_FUNCTIONS.contains(&name.as_str())
-                {
-                    return Err(Error::validation_error(format!(
-                        "SQL error: {name}() is not available in query_frontmatter_sql: it builds \
-                         rows or text out of proportion to the query"
-                    )));
-                }
                 match name.as_str() {
                     // Operators that are words.
                     "AND" | "OR" | "NOT" | "XOR" | "IS" | "IN" | "LIKE" | "ILIKE" | "BETWEEN"
