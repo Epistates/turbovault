@@ -1707,12 +1707,11 @@ async fn test_a_batch_refused_at_apply_names_the_operation_and_path() {
             "git={git}: {:?}",
             report.errors
         );
+        // Only the operation that ran is recorded: the create never landed.
+        assert_eq!(report.records.len(), 1, "git={git}");
+        assert_eq!(report.records[0].operation_index, 1, "git={git}");
         assert_eq!(
             report.records[0].status,
-            turbovault_tools::OperationStatus::NotApplied
-        );
-        assert_eq!(
-            report.records[1].status,
             turbovault_tools::OperationStatus::Failed
         );
         assert!(!temp_dir.path().join("new.md").exists(), "git={git}");

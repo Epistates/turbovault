@@ -42,7 +42,6 @@ impl BatchTools {
         let records = report
             .records
             .iter()
-            .filter(|record| record.status != OperationStatus::NotApplied)
             .map(|record| OperationRecord {
                 operation_index: record.operation_index,
                 operation: record.operation.clone(),
@@ -1587,6 +1586,11 @@ impl RanBatch {
     }
 
     fn finished(mut self, started: Instant) -> Self {
+        // Records are the operations that ran, as in 4.1: the others show
+        // in `executed`, `total` and `failed_at`.
+        self.report
+            .records
+            .retain(|record| record.status != OperationStatus::NotApplied);
         self.report.changes = self
             .report
             .records

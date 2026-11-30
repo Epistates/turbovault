@@ -27,7 +27,7 @@ impl BatchProvider {
 
     /// Execute a validated batch of file operations.
     #[tool(
-        description = "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. The top-level changes list and each record's success and affected_files are deprecated and go in 5.0: read records, status, path and links_updated instead. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
+        description = "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. The top-level changes list is deprecated and goes in 5.0: read records instead. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
         title = "Batch Execute",
         tags = ["write", "batch"],
         read_only = false,

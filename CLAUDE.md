@@ -233,7 +233,7 @@ The defaults are the same on both backends and in a batch. `move_note` rewrites 
 - On a Git vault, a batch is one commit: all operations land or none do.
 - On a Direct vault, operations apply in order and a failure partway is reported with what already landed (`partial`).
 
-The report (`BatchReport`) has one record per operation: `operation_index`, `type`, a one-line `operation`, path, status (`applied`, `failed`, `not_applied`) and the note's new hash, never the content. The 4.1 fields (`changes`, and each record's `success` and `affected_files`) stay, deprecated, until 5.0. `failed_at` and the error name the operation that stopped the batch and its path.
+The report (`BatchReport`) has a record for each operation that ran (those that landed and the one that stopped the batch), as in 4.1: `operation_index`, `type`, a one-line `operation`, path, status, `success`, the note's new hash, `links_updated` and `affected_files`, never the content. The top-level `changes` list is deprecated and goes in 5.0. `failed_at` and the error name the operation that stopped the batch and its path.
 
 ### Templates
 Templates are built in (`doc`, `task`, `research` in `turbovault-tools/src/templates.rs`) with `{name}` placeholders filled in one pass; frontmatter is written with a YAML serializer. `create_from_template` records the template id in the note's frontmatter.

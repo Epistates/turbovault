@@ -507,18 +507,15 @@ pub enum OperationStatus {
     Applied,
     /// It is the operation that stopped the batch.
     Failed,
-    /// It didn't land: the batch stopped before it, or, on a Git-backed
-    /// vault where a batch is all or nothing, another operation failed.
+    /// It didn't land: on a Git-backed vault, where a batch is all or
+    /// nothing, another operation failed. An operation the batch never
+    /// reached has no record.
     NotApplied,
 }
 
 /// One operation of a batch as a [`BatchReport`] tells it: what it was,
 /// which note it was about and what became of it, without the content it
 /// carried.
-///
-/// `success` and `affected_files` are the fields records had before
-/// `status`, `path` and `links_updated`. They are kept, with the same
-/// meaning, through 4.x and go in 5.0.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OperationReport {
     /// Its index in the batch.
@@ -533,8 +530,7 @@ pub struct OperationReport {
     pub path: String,
     /// What became of it.
     pub status: OperationStatus,
-    /// Whether it landed. Deprecated: read `status`. Removed in 5.0.
-    #[schemars(extend("deprecated" = true))]
+    /// Whether it landed.
     pub success: bool,
     /// The note's hash once the batch applied, to pass as `expected_hash` to
     /// a later write. Absent when the operation didn't land, deleted the
@@ -545,9 +541,8 @@ pub struct OperationReport {
     /// followed a move, or were struck through by a delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links_updated: Vec<String>,
-    /// Every file it changed. Deprecated: read `path` and `links_updated`.
-    /// Removed in 5.0.
-    #[schemars(extend("deprecated" = true))]
+    /// Every file it changed: for a move, both its ends and every note whose
+    /// links it rewrote.
     pub affected_files: Vec<String>,
     /// Why it failed, naming the path the failure is about.
     pub error: Option<String>,
@@ -575,7 +570,9 @@ pub struct BatchReport {
     pub changes: Vec<String>,
     /// What went wrong, each naming the operation and path it is about.
     pub errors: Vec<String>,
-    /// Every operation, in order.
+    /// The operations that ran, in order: those that landed and the one
+    /// that stopped the batch. The others show in `executed`, `total` and
+    /// `failed_at`.
     pub records: Vec<OperationReport>,
     /// Unique transaction ID.
     pub transaction_id: String,

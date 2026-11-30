@@ -87,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A moved note's own links move with it.** `[[old#Part]]` inside `old.md` named nothing once it was `new.md`, and `./sib.md` or `../top.md` named other files once the note changed folder. Both are rewritten for the new path.
 - **Renaming an attachment updates the links and embeds to it.** `move_file` renamed an image, a PDF or a canvas and left every `![[diagram.svg]]`, `![](diagram.svg)` and canvas file card pointing at the old name. They're now rewritten in notes and canvases, in the same change, and a batch move of such a file does the same. A canvas text card's links are read from the canvas's own folder.
 - **A stale hash refused on a plain-folder vault names the file.** In a batch or a move with link rewrites, the refusal didn't say which file had changed.
-- **`batch_execute` no longer echoes the content it wrote.** Each record's `operation` was a debug dump of the request, content included (12.9 KB for a 14-page ingest); it's now one line, such as `moved a.md -> b.md`. A batch refused before it wrote anything said `failed_at: null`; `failed_at` and the error now name the operation that stopped the batch and its path. Each record also gains `type`, `path` (for a move, where the note is now), `status` (`applied`, `failed` or `not_applied`), the note's new `hash` and `links_updated`, the notes and canvases whose links it rewrote. Records are listed for every operation, including those that didn't run, and the top-level `partial` says when a plain-folder batch stopped partway.
+- **`batch_execute` no longer echoes the content it wrote.** Each record's `operation` was a debug dump of the request, content included (12.9 KB for a 14-page ingest); it's now one line, such as `moved a.md -> b.md`. A batch refused before it wrote anything said `failed_at: null`; `failed_at` and the error now name the operation that stopped the batch and its path. Each record also gains `type`, `path` (for a move, where the note is now), `status` (`applied`, `failed` or `not_applied`), the note's new `hash` and `links_updated`, the notes and canvases whose links it rewrote. Records still list the operations that ran, and the top-level `partial` says when a plain-folder batch stopped partway.
 
 ### Changed
 
@@ -101,7 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
-- **`batch_execute`'s `changes` list, and each record's `success` and `affected_files`.** Read `records`, each record's `status`, and its `path` and `links_updated` instead. They keep their 4.1 meaning through 4.x, are marked deprecated in the tool's output schema and description, and are removed in 5.0.
+- **`batch_execute`'s top-level `changes` list.** Each record's `operation` holds the same line, so read `records` instead. `changes` keeps its 4.1 meaning through 4.x, is marked deprecated in the tool's output schema and description, and is removed in 5.0.
 
 ## [4.1.0] - 2026-11-18
 

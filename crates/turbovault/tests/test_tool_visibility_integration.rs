@@ -103,8 +103,11 @@ async fn batch_response_reports_partial_failure_contract() {
             .unwrap_or_default()
             .contains("not rolled back")
     );
+    // Records list the operations that ran, as in 4.1: the one that landed
+    // and the one that stopped the batch. The third never ran.
     let records = data["records"].as_array().expect("records");
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 2, "{data}");
+    assert_eq!(data["total"], 3);
     assert_eq!(records[0]["type"], "CreateNote");
     assert_eq!(records[0]["path"], "created.md");
     assert_eq!(records[0]["status"], "applied");
@@ -122,7 +125,6 @@ async fn batch_response_reports_partial_failure_contract() {
         "{}",
         records[1]
     );
-    assert_eq!(records[2]["status"], "not_applied");
     assert!(temp.path().join("created.md").exists());
     assert!(!temp.path().join("later.md").exists());
 }
@@ -169,8 +171,10 @@ async fn a_batch_refused_before_it_writes_names_the_operation_and_warns_of_nothi
             .contains("taken.md"),
         "{data}"
     );
-    assert_eq!(data["records"][0]["status"], "not_applied");
-    assert_eq!(data["records"][1]["status"], "failed");
+    let records = data["records"].as_array().expect("records");
+    assert_eq!(records.len(), 1, "{data}");
+    assert_eq!(records[0]["operation_index"], 1);
+    assert_eq!(records[0]["status"], "failed");
     assert!(
         response["warnings"]
             .as_array()
