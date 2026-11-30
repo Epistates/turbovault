@@ -187,6 +187,7 @@ pub mod search_tools;
 pub mod similarity_engine;
 pub mod task_query;
 pub mod templates;
+mod tokenizer;
 pub mod validation_tools;
 pub mod vault_lifecycle;
 pub mod viewer;
@@ -215,7 +216,9 @@ pub use okf_tools::{
 pub use output_formatter::OutputFormat;
 pub use quality_tools::{QualityScore, QualityTools, VaultQualityReport};
 pub use relationship_tools::RelationshipTools;
-pub use search_engine::{SearchEngine, SearchQuery, SearchResultInfo};
+pub use search_engine::{
+    SearchEngine, SearchMatch, SearchPage, SearchQuery, SearchResultInfo, SpellingCorrection,
+};
 pub use search_tools::SearchTools;
 pub use similarity_engine::{SimilarityEngine, SimilarityResult};
 pub use templates::{TemplateDefinition, TemplateEngine, TemplateField, TemplateFieldType};

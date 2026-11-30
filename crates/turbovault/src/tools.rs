@@ -232,9 +232,11 @@ const MAX_RANKED_OFFSET: usize = 1000;
 /// `meta.pagination`. Every list-returning tool takes the same two inputs:
 /// `limit` (how many to return, capped per tool) and `offset` (how many to
 /// skip, default 0). `next_offset` is the `offset` that returns the next
-/// page, and is absent on the last one. `total` is absent where counting
-/// every match would cost what the tool exists to avoid, such as a ranked
-/// search.
+/// page. It is absent on the last one, and where a ranked list goes on past
+/// the furthest it can be paged ([`MAX_RANKED_OFFSET`]): `truncated` is true
+/// there, and a warning says so. `total` is absent where counting every
+/// match would cost what the tool exists to avoid, such as ranking a note
+/// against every other.
 #[derive(serde::Serialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
 struct Page {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +255,9 @@ struct Page {
 struct PageRequest {
     offset: usize,
     limit: usize,
+    /// Whether the source is ranked, and so can't be paged past
+    /// [`MAX_RANKED_OFFSET`].
+    ranked: bool,
 }
 
 impl PageRequest {
@@ -260,16 +265,36 @@ impl PageRequest {
         Self {
             offset: offset.unwrap_or(0),
             limit: clamp_count(limit, default, max),
+            ranked: false,
         }
     }
 
     /// A request against a ranked source, which has to produce every item
-    /// up to the end of the page: the offset stops at [`MAX_RANKED_OFFSET`]
-    /// so no request can make it rank without bound.
-    fn ranked(offset: Option<usize>, limit: Option<usize>, default: usize, max: usize) -> Self {
-        let mut request = Self::new(offset, limit, default, max);
-        request.offset = request.offset.min(MAX_RANKED_OFFSET);
-        request
+    /// up to the end of the page. The offset can be at most
+    /// [`MAX_RANKED_OFFSET`], so no request can make it rank without bound,
+    /// and one past that is refused.
+    ///
+    /// It used to be lowered to the maximum without a word, so offset 1050
+    /// returned the page for 1000 and a `next_offset` of 1050: a caller
+    /// following it got the same page for ever.
+    fn ranked(
+        offset: Option<usize>,
+        limit: Option<usize>,
+        default: usize,
+        max: usize,
+    ) -> McpResult<Self> {
+        let request = Self::new(offset, limit, default, max);
+        if request.offset > MAX_RANKED_OFFSET {
+            return Err(McpError::invalid_params(format!(
+                "offset {} is past the furthest this list can be paged, {MAX_RANKED_OFFSET}. \
+                 Narrow the request so what you are looking for comes nearer the top",
+                request.offset
+            )));
+        }
+        Ok(Self {
+            ranked: true,
+            ..request
+        })
     }
 
     /// How many leading items a ranked source must produce to fill this
@@ -296,6 +321,16 @@ impl PageRequest {
         self.take(items, Some(total))
     }
 
+    /// The page a source cut to this request itself: `returned` items from
+    /// `offset` on, of the `total` there are.
+    fn page_of(&self, returned: usize, total: usize) -> Page {
+        self.page(
+            returned,
+            Some(total),
+            self.offset.saturating_add(returned) < total,
+        )
+    }
+
     /// Cut the array under `key` in `data` to this page. `ranked` says the
     /// array holds only the first [`Self::fetch`] items of a longer list.
     fn slice_field(&self, data: &mut serde_json::Value, key: &str, ranked: bool) -> Page {
@@ -316,15 +351,24 @@ impl PageRequest {
         let mut rest = items.into_iter().skip(self.offset);
         let page: Vec<T> = rest.by_ref().take(self.limit).collect();
         let more = rest.next().is_some();
-        let info = Page {
+        let info = self.page(page.len(), total, more);
+        (page, info)
+    }
+
+    /// Where a page of `returned` items sits, given whether `more` follow.
+    fn page(&self, returned: usize, total: Option<usize>, more: bool) -> Page {
+        let next = self.offset.saturating_add(self.limit);
+        // Past the furthest a ranked list can be paged there is no next
+        // page to offer: the offset would only be refused.
+        let reachable = !self.ranked || next <= MAX_RANKED_OFFSET;
+        Page {
             total,
             offset: self.offset,
             limit: self.limit,
-            returned: page.len(),
+            returned,
             truncated: more,
-            next_offset: more.then(|| self.offset + self.limit),
-        };
-        (page, info)
+            next_offset: (more && reachable).then_some(next),
+        }
     }
 }
 
@@ -605,15 +649,22 @@ impl<T: serde::Serialize> StandardResponse<T> {
 
     /// Record which page of a longer list `data` is: `count` becomes the
     /// number returned, `meta.pagination` says where it sits in the whole,
-    /// and a cut list gets a warning naming the offset to continue from.
+    /// and a cut list gets a warning naming the offset to continue from, or
+    /// saying that it can't be paged any further.
     fn with_page(mut self, page: Page) -> Self {
         self.count = Some(page.returned);
+        let of = page
+            .total
+            .map_or_else(String::new, |total| format!(" of {total}"));
         if let Some(next) = page.next_offset {
-            let of = page
-                .total
-                .map_or_else(String::new, |total| format!(" of {total}"));
             self.warnings.push(format!(
                 "Showing {}{of}. Call again with offset {next} for more",
+                page.returned
+            ));
+        } else if page.truncated {
+            self.warnings.push(format!(
+                "Showing {}{of}. The list goes on, but it can't be paged past offset \
+                 {MAX_RANKED_OFFSET}: narrow the request to see the rest",
                 page.returned
             ));
         }

@@ -303,7 +303,7 @@ impl AnalysisProvider {
         #[description("Without `path`: most notes to return. Default 50, maximum 500.")]
         limit: Option<usize>,
         #[description(
-            "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call."
+            "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
@@ -324,7 +324,7 @@ impl AnalysisProvider {
             }
             None => {
                 let request =
-                    PageRequest::ranked(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
+                    PageRequest::ranked(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS)?;
                 let mut report = tools
                     .find_ungrounded_notes(request.fetch())
                     .await
@@ -601,14 +601,14 @@ impl AnalysisProvider {
         threshold_days: Option<u64>,
         #[description("Most notes to return. Default 20, maximum 500.")] limit: Option<usize>,
         #[description(
-            "How many of the stalest notes to skip, for the next page. Default 0, at most 1000."
+            "How many of the stalest notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = QualityTools::new(manager);
-        let request = PageRequest::ranked(offset, limit, 20, MAX_REPORT_ITEMS);
+        let request = PageRequest::ranked(offset, limit, 20, MAX_REPORT_ITEMS)?;
         let result = tools
             .find_stale_notes(threshold_days.unwrap_or(90), request.fetch())
             .await
@@ -624,7 +624,7 @@ impl AnalysisProvider {
     // ─── SIMILARITY ──────────────────────────────────────────────────
 
     #[tool(
-        description = "Find notes by meaning rather than exact words, ranked by TF-IDF cosine similarity: notes about a topic (`query`), or notes most like a given note (`path`). Give exactly one. Use search for exact keywords and phrases, and find_duplicates to scan the vault for near copies.",
+        description = "Find the notes that share the most distinctive words with a topic (`query`) or with a given note (`path`), ranked by TF-IDF cosine similarity, each with the words it shares. It compares words as written, so it finds the same vocabulary, not the same meaning: a synonym or another form of a word doesn't count. Give exactly one of `query` and `path`. Use search to find notes by keyword, phrase, tag or property, and find_duplicates to scan the vault for near copies.",
         title = "Find Similar",
         tags = ["read", "search", "semantic"],
         read_only = true,
@@ -636,7 +636,7 @@ impl AnalysisProvider {
     async fn find_similar(
         &self,
         #[description(
-            "What to look for, in plain words, such as `quarterly revenue forecast`. Give this or path."
+            "The words to look for, such as `quarterly revenue forecast`: notes are ranked by how much of their wording these words make up. Give this or path."
         )]
         query: Option<String>,
         #[description(
@@ -644,16 +644,20 @@ impl AnalysisProvider {
         )]
         path: Option<String>,
         #[description("Most notes to return. Default 10, maximum 100.")] limit: Option<usize>,
-        #[description("How many top results to skip, for the next page. Default 0, at most 1000.")]
+        #[description(
+            "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
+        )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
-        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS);
+        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS)?;
         let vault_name = self.get_active_vault_name().await?;
         let engine = self.get_similarity_engine().await?;
         let results = match (query, path) {
             (Some(query), None) => engine.semantic_search(&query, request.fetch()),
-            (None, Some(path)) => engine.find_similar_notes(&path, request.fetch()),
+            (None, Some(path)) => engine
+                .similar_to(&path, request.fetch())
+                .map_err(to_mcp_error)?,
             _ => {
                 return Err(McpError::invalid_params(
                     "give exactly one of `query` (a topic) or `path` (a note)".to_string(),
@@ -669,7 +673,7 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "Scan the whole vault for pairs of notes with nearly the same content, each with its similarity score, most similar first. Slow on a large vault; compare_notes checks one pair.",
+        description = "Scan the whole vault for pairs of notes with nearly the same text: every pair whose TF-IDF cosine similarity is at least `threshold`, each with that score, most alike first. A note with no text of its own, such as one holding only properties, is in no pair. Slow on a large vault; compare_notes checks one pair.",
         title = "Find Duplicates",
         tags = ["read", "search", "semantic"],
         read_only = true,
@@ -685,7 +689,7 @@ impl AnalysisProvider {
         )]
         threshold: Option<f64>,
         #[description(
-            "Stop after finding this many pairs. Default 20, maximum 500. The scan ends early, so it can't be paged; raise the limit to see more."
+            "Most pairs to return, the most alike first. Default 20, maximum 500. The list isn't paged; raise the limit, or the threshold, to see what a shorter list left out."
         )]
         limit: Option<usize>,
         ctx: &RequestContext,
@@ -711,7 +715,7 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "Compare two notes: how alike their content is (a similarity score, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
+        description = "Compare two notes: how alike their content is (a TF-IDF similarity score from 0.0, no word in common, to 1.0, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
         title = "Compare Notes",
         tags = ["read", "semantic"],
         read_only = true,

@@ -42,7 +42,7 @@ TurboVault checks for outside edits before serving search, graph and similarity 
 - Tools that preserve modification times (`rsync -t`, `cp -p`) can hide an edit that doesn't change the file's size. Touch the file, or restart the server.
 - A note over `max_file_size` (10 MiB by default) isn't indexed.
 
-To rebuild a vault's search index from scratch, stop the server and delete its directory under `~/.cache/turbovault/search/`.
+To rebuild a vault's search index from scratch, stop the server and delete its directory under `~/.cache/turbovault/search/`. An index written by a version that indexed notes differently is rebuilt on its own the first time it is opened.
 
 ## A note is missing from search and the graph
 
