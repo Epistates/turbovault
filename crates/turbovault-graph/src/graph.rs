@@ -993,8 +993,6 @@ impl LinkGraph {
         &self.unresolved_links
     }
 
-    /// Find weakly connected components in the graph (treating edges as undirected).
-    /// Uses UnionFind for O(V + E * alpha(V)) performance.
     /// How many notes each connected component holds, links read in both
     /// directions: [`Self::connected_components`] without a path cloned, for
     /// a caller that only counts.
@@ -1010,6 +1008,8 @@ impl LinkGraph {
         sizes.into_values().collect()
     }
 
+    /// Find weakly connected components in the graph (treating edges as undirected).
+    /// Uses UnionFind for O(V + E * alpha(V)) performance.
     pub fn connected_components(&self) -> Result<Vec<Vec<PathBuf>>> {
         let node_bound = self.graph.node_bound();
         if node_bound == 0 {
