@@ -260,9 +260,11 @@ impl EditEngine {
     ) -> Result<(String, Vec<String>)> {
         let mut result = content.to_string();
         let mut warnings = Vec::new();
+        let mut budget = Budget::new(self.config.max_fuzzy_budget);
 
         for (idx, block) in blocks.iter().enumerate() {
-            match self.find_and_replace(&result, &block.search, &block.replace) {
+            match self.find_and_replace_within(&result, &block.search, &block.replace, &mut budget)
+            {
                 Ok((new_content, match_type)) => {
                     result = new_content;
                     if match_type != MatchType::Exact {
@@ -329,11 +331,25 @@ impl EditEngine {
     ///
     /// The error is the reason the block can't be applied, worded for the
     /// caller that wrote it.
+    #[cfg(test)]
     fn find_and_replace(
         &self,
         content: &str,
         search: &str,
         replace: &str,
+    ) -> std::result::Result<(String, MatchType), String> {
+        let mut budget = Budget::new(self.config.max_fuzzy_budget);
+        self.find_and_replace_within(content, search, replace, &mut budget)
+    }
+
+    /// [`Self::find_and_replace`], spending from `budget`, the work limit
+    /// one call shares across its blocks.
+    fn find_and_replace_within(
+        &self,
+        content: &str,
+        search: &str,
+        replace: &str,
+        budget: &mut Budget,
     ) -> std::result::Result<(String, MatchType), String> {
         // SEARCH text names the passage to change. With none there is no
         // passage: an empty search used to match at byte 0, which put the
@@ -359,8 +375,10 @@ impl EditEngine {
         // lines is also looked for with `\r\n` between them. Both are the
         // search text exactly as given.
         let mut exact: Option<Found> = None;
+        let mut more = false;
         for form in search_forms(content, search) {
-            let count = count_exact(content, &form);
+            let (count, cut_short) = count_exact(content, &form, budget);
+            more |= cut_short;
             if let Some(pos) = content.find(form.as_ref()) {
                 match &mut exact {
                     Some(found) => found.count += count,
@@ -373,6 +391,15 @@ impl EditEngine {
                 }
             }
         }
+        if more && exact.is_some() {
+            // Counting stopped at the work limit: there may be more, so
+            // which one was meant can't be told.
+            let found = exact.map_or(0, |found| found.count);
+            return Err(format!(
+                "Search text matches {found} or more places (exact); include enough \
+                 surrounding lines that it matches exactly one"
+            ));
+        }
         if let Some(found) = exact {
             let (pos, len) = found.unique(MatchType::Exact)?;
             return Ok((
@@ -383,7 +410,7 @@ impl EditEngine {
 
         // Strategy 2: Whitespace-insensitive
         if self.config.allow_whitespace_flex
-            && let Some(found) = self.fuzzy_find_whitespace(content, search)
+            && let Some(found) = self.fuzzy_find_whitespace(content, search, budget)
         {
             let (pos, len) = found.unique(MatchType::WhitespaceInsensitive)?;
             let new_content = Self::replace_at(content, pos, len, replace);
@@ -392,24 +419,33 @@ impl EditEngine {
 
         // Strategy 3: Indentation-preserving
         if self.config.allow_indent_flex
-            && let Some(found) = self.fuzzy_find_indentation(content, search)
+            && let Some(found) = self.fuzzy_find_indentation(content, search, budget)
         {
             let (pos, len) = found.unique(MatchType::IndentationPreserving)?;
             let new_content = Self::replace_at(content, pos, len, replace);
             return Ok((new_content, MatchType::IndentationPreserving));
         }
 
+        if budget.ran_out {
+            return Err(format!(
+                "could not look for the SEARCH text within the work limit of {} character \
+                 comparisons for one edit, so nothing was changed. Make the search shorter, or \
+                 copy it exactly from the note",
+                self.config.max_fuzzy_budget
+            ));
+        }
+
         // Nothing matched. The passage most like the search text is found
         // for the error and never edited: text that differs in a digit, a
         // date or a key name is other text, however alike it looks.
-        Err(self.not_in_the_note(content, search))
+        Err(self.not_in_the_note(content, search, budget))
     }
 
     /// The reason for a SEARCH that matched nothing, with the closest passage
     /// when there is one to show.
-    fn not_in_the_note(&self, content: &str, search: &str) -> String {
+    fn not_in_the_note(&self, content: &str, search: &str, budget: &mut Budget) -> String {
         let mut reason = "the SEARCH text is not in the note, so nothing was changed.".to_string();
-        match self.closest_passage(content, search) {
+        match self.closest_passage(content, search, budget) {
             Closest::Passage {
                 span: (pos, len),
                 similarity,
@@ -464,30 +500,43 @@ impl EditEngine {
 
     /// Find with whitespace normalization (line-based approach).
     /// Compares lines after collapsing all whitespace runs to single spaces.
-    fn fuzzy_find_whitespace(&self, content: &str, search: &str) -> Option<Found> {
+    fn fuzzy_find_whitespace(
+        &self,
+        content: &str,
+        search: &str,
+        budget: &mut Budget,
+    ) -> Option<Found> {
         let search_lines: Vec<&str> = search.lines().collect();
         let spans = line_spans(content);
-        let content_lines: Vec<&str> = spans.iter().map(|&(_, line)| line).collect();
 
         if search_lines.is_empty() {
             return None;
         }
 
+        // Each line is normalized once. Normalizing a line again for every
+        // window it falls in was most of what this strategy cost.
         let normalized_search_lines: Vec<String> = search_lines
             .iter()
             .map(|l| normalize_whitespace(l))
             .collect();
+        let normalized_content_lines: Vec<String> = spans
+            .iter()
+            .map(|&(_, line)| normalize_whitespace(line))
+            .collect();
 
         let mut found: Option<Found> = None;
-        for start_idx in 0..content_lines.len() {
-            if start_idx + search_lines.len() > content_lines.len() {
+        for start_idx in 0..normalized_content_lines.len() {
+            if start_idx + search_lines.len() > normalized_content_lines.len() {
                 break;
             }
 
             let mut matches = true;
             for (i, norm_search) in normalized_search_lines.iter().enumerate() {
-                let norm_content = normalize_whitespace(content_lines[start_idx + i]);
-                if *norm_search != norm_content {
+                let norm_content = &normalized_content_lines[start_idx + i];
+                if !budget.spend(norm_search.len().min(norm_content.len()) + 1) {
+                    return None;
+                }
+                if norm_search != norm_content {
                     matches = false;
                     break;
                 }
@@ -505,7 +554,12 @@ impl EditEngine {
     }
 
     /// Find with indentation flexibility
-    fn fuzzy_find_indentation(&self, content: &str, search: &str) -> Option<Found> {
+    fn fuzzy_find_indentation(
+        &self,
+        content: &str,
+        search: &str,
+        budget: &mut Budget,
+    ) -> Option<Found> {
         // Split into lines
         let search_lines: Vec<&str> = search.lines().collect();
         let spans = line_spans(content);
@@ -525,6 +579,9 @@ impl EditEngine {
             let mut matches = true;
             for (i, search_line) in search_lines.iter().enumerate() {
                 let content_line = content_lines[start_idx + i];
+                if !budget.spend(search_line.len().min(content_line.len()) + 1) {
+                    return None;
+                }
                 if search_line.trim() != content_line.trim() {
                     matches = false;
                     break;
@@ -552,7 +609,7 @@ impl EditEngine {
     ///
     /// Complexity: O(n * m) vs the previous sliding window O(n * m³)
     #[allow(clippy::needless_range_loop)] // DP loops index multiple arrays by j
-    fn closest_passage(&self, content: &str, search: &str) -> Closest {
+    fn closest_passage(&self, content: &str, search: &str, budget: &mut Budget) -> Closest {
         if !self.config.allow_fuzzy_match {
             return Closest::NotLookedFor;
         }
@@ -561,15 +618,19 @@ impl EditEngine {
         let n = content_chars.len();
         let m = search_chars.len();
 
-        if m == 0
-            || n == 0
-            || m > self.config.max_search_len
-            || n * m > self.config.max_fuzzy_budget
-        {
+        if m == 0 || n == 0 || m > self.config.max_search_len {
             return Closest::NotLookedFor;
         }
 
         let threshold = (m as f32 * (1.0 - self.config.max_fuzzy_distance)) as usize;
+        // The forward pass over the whole note is paid for before it runs;
+        // the backward pass covers at most the search's length and its
+        // slack, which `max_search_len` already bounds. Past what is left of
+        // the call's work limit the search isn't made; the edit is refused
+        // all the same, only without a passage to show.
+        if !budget.afford(n.saturating_mul(m)) {
+            return Closest::NotLookedFor;
+        }
 
         // --- Phase 1: Forward semi-global DP to find best end position ---
         // dp[j] = min edit distance to align search[0..j] ending at current content position.
@@ -791,15 +852,59 @@ impl Found {
 
 /// How many places `search` occurs in `content`, overlapping ones included:
 /// `aa` in `aaa` is two candidate passages, and either could be the one meant.
-fn count_exact(content: &str, search: &str) -> usize {
+///
+/// Each occurrence is paid for from `budget`; when it runs out the count
+/// stops, and the second value says it stopped short.
+fn count_exact(content: &str, search: &str, budget: &mut Budget) -> (usize, bool) {
     let mut count = 0;
     let mut from = 0;
     while let Some(pos) = content[from..].find(search) {
+        if !budget.spend(search.len() + pos) {
+            return (count.max(1), true);
+        }
         count += 1;
         let at = from + pos;
         from = at + content[at..].chars().next().map_or(1, char::len_utf8);
     }
-    count
+    (count, false)
+}
+
+/// The character comparisons left of one call's work limit
+/// ([`EditConfig::max_fuzzy_budget`]).
+struct Budget {
+    left: usize,
+    /// Whether some work was refused for want of budget.
+    ran_out: bool,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Self {
+            left: limit,
+            ran_out: false,
+        }
+    }
+
+    /// Spend `units`, or refuse, spend nothing and note it ran out.
+    fn spend(&mut self, units: usize) -> bool {
+        if units > self.left {
+            self.ran_out = true;
+            return false;
+        }
+        self.left -= units;
+        true
+    }
+
+    /// Spend `units` if there are enough, without counting a refusal as
+    /// running out: for the closest-passage search, which is only for the
+    /// error and is skipped quietly when it can't be afforded.
+    fn afford(&mut self, units: usize) -> bool {
+        if units > self.left {
+            return false;
+        }
+        self.left -= units;
+        true
+    }
 }
 
 /// The texts an exact search looks for: `search` as given and, when it spans
@@ -1697,7 +1802,7 @@ second new
         );
         // Past the budget, the quadratic search doesn't run at all.
         assert!(matches!(
-            engine.closest_passage(&large, search),
+            engine.closest_passage(&large, search, &mut Budget::new(10_000_000)),
             Closest::NotLookedFor
         ));
 
