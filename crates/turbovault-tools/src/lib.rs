@@ -170,6 +170,7 @@ pub mod duplicate_tools;
 pub mod export_tools;
 pub mod file_tools;
 mod frontmatter_edit;
+pub mod git_history_tools;
 pub mod graph_tools;
 pub mod grounding;
 pub mod metadata_tools;
@@ -197,7 +198,7 @@ pub mod wikilink_rewriter;
 pub mod sql_engine;
 
 pub use analysis_tools::{AnalysisTools, VaultStats};
-pub use audit_tools::AuditTools;
+pub use audit_tools::{AuditTools, TransactionRollbackResult};
 pub use batch_tools::BatchTools;
 pub use canvas_tools::CanvasTools;
 pub use diff_tools::{DiffResult, DiffSummary, DiffTools};
@@ -206,6 +207,10 @@ pub use export_tools::ExportTools;
 pub use file_tools::{
     FileTools, NoteInfo, SectionSlice, SliceResult, SliceSpec, WriteMode, WrittenNote,
     obsidian_uri, slice_content,
+};
+pub use git_history_tools::{
+    GitFileChange, GitHistoryEntry, GitHistorySummary, GitHistoryTools, GitRollbackFile,
+    GitRollbackPreview, GitRollbackResult,
 };
 pub use graph_tools::{BrokenLinkInfo, GraphTools, HealthInfo};
 pub use grounding::{GroundingAnalysis, GroundingTools, UngroundedNote, UngroundedReport};

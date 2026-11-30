@@ -976,7 +976,8 @@ impl ObsidianMcpServer {
         self.core.log_orphan_fanouts_warnings().await;
     }
 
-    /// Best-effort cleanup for fanout worktrees during graceful shutdown.
+    /// At shutdown, let go of the fanouts this process opened, keeping their
+    /// worktrees and branches for `list_orphan_fanouts` to find.
     pub async fn shutdown_fanouts_best_effort(&self) {
         self.core.shutdown_fanouts_best_effort().await;
     }
@@ -986,7 +987,8 @@ impl ObsidianMcpServer {
     ///
     /// Closes the plugin hook bus so subscribers observe
     /// `turbovault_plugin_api::HookRecvError::Closed` instead of waiting
-    /// forever, then abandons fanout worktrees registered by this process.
+    /// forever, then lets go of the fanouts opened by this process. Their
+    /// work stays on disk; see [`Self::shutdown_fanouts_best_effort`].
     pub async fn shutdown(&self) {
         #[cfg(feature = "plugin-api")]
         {

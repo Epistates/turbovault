@@ -37,13 +37,16 @@ vaults:
     is_default: true
     write_backend: git          # direct (default) or git
     git:
-      branch: main              # default: the repository's current branch
+      branch: main              # writes are refused while another branch is checked out (default: whichever is)
       merge_strategy: merge-commit   # merge-commit (default) or fast-forward
       include_ignored: false    # refuse writes to paths .gitignore matches (default true)
       require_commit_message: false
-      # author:
-      #   name: TurboVault
-      #   email: turbovault@example.com
+      # A write based on a person's uncommitted edit to a note commits that
+      # edit first, as the repository's user.name. false refuses it instead.
+      commit_outside_edits: true
+      # author:                 # default: TurboVault <turbovault@localhost>
+      #   name: Vault Bot
+      #   email: bot@example.com
 
     # Each of the keys below overrides the server's value for this vault.
 

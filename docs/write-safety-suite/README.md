@@ -35,14 +35,16 @@ Everything else is out of scope — see [Scope boundary](#scope-boundary) below.
 The universal rule the whole matrix encodes:
 
 > The precondition is evaluated against the **working tree**. On the git backend a
-> path with uncommitted changes (staged, unstaged, or an untracked conflict) is
-> **refused**, whatever the precondition: proof of the current bytes
-> (`ExpectBlob(WORKDIR)`) does not license writing over a dirty tree, and neither
-> does `Blind` while the force switch stays off. This is the strict default ratified
-> in [`dirty-tree-policy.md`](./dirty-tree-policy.md), and the matrix asserts it. The
-> switch that turns `Blind` into a working force hatch (`allow_blind`) is future
-> work; its cells join the matrix when it is built. The direct backend is git-blind
-> and has no dirty gate.
+> staged change anywhere is **refused**, whatever the precondition. An unstaged
+> change to a path the write touches (a person's edit, or a note they created) is
+> refused too, unless the write is based on that path's bytes as they are now: proof
+> of the current bytes (`ExpectBlob(WORKDIR)`), a tool that reads the note and holds
+> its write to what it read (`edit_note` with `Exists`), or a move, which carries the
+> source as it is. Then the person's change is committed first, on its own, and the
+> write lands on top, in one ref move. `Blind` still refuses while the force switch
+> stays off. See [`dirty-tree-policy.md`](./dirty-tree-policy.md); the matrix asserts
+> it. The switch that turns `Blind` into a working force hatch (`allow_blind`) is
+> future work. The direct backend is git-blind and has no dirty gate.
 
 ## Model — four axes, cleanly separated
 

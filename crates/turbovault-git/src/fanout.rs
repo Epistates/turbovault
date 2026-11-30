@@ -8,6 +8,8 @@
 //!
 //! When the fan-out is done, `commit_fanout` merges the wip branch back into
 //! main (configurable strategy) and cleans up the scratch worktree + branch.
+//! A merge that doesn't land (a conflict, a refused fast-forward, uncommitted
+//! work in the way) keeps both, so the fan-out can be retried or resolved.
 //! `abandon_fanout` discards the fan-out (no commits land on main).
 //!
 //! The fan-out's worktree gets a separate per-worktree commit mutex (it's a
@@ -97,8 +99,8 @@ impl<'a> FanoutWorktree<'a> {
     }
 
     /// Merge the fan-out back into main and clean up the scratch worktree.
-    /// On any error the fan-out artifacts may be left behind; call
-    /// `abandon_fanout` to clean up explicitly.
+    /// A merge that doesn't land leaves the worktree and its branch as they
+    /// were: retry, resolve the conflict by hand, or `abandon_fanout`.
     #[instrument(
         skip(self),
         fields(
@@ -253,8 +255,11 @@ impl VaultRepo {
 
     /// Stateless merge-back. Mirrors [`FanoutWorktree::commit_fanout`] but
     /// takes the info handle instead of consuming a borrowed `FanoutWorktree`.
-    /// Holds main's commit lock for the critical section and ALWAYS attempts
-    /// cleanup (worktree + wip branch) — even on merge error.
+    /// Holds main's commit lock for the critical section. The worktree and
+    /// the wip branch are removed once main reaches the fan-out's work: after
+    /// a merge that landed (even one whose writing out failed and is finished
+    /// later) or a fan-out with nothing to merge. A merge that didn't land
+    /// keeps both, since the branch is the only ref reaching the work.
     #[instrument(
         skip(self, info),
         fields(
@@ -271,13 +276,28 @@ impl VaultRepo {
         message: Option<&str>,
     ) -> Result<MergeBackResult> {
         let result = self.with_commit_lock(|| merge_inner(self, info, strategy, message));
-        let _ = cleanup_inner(
-            self,
-            &info.wip_branch,
-            &info.worktree_name,
-            &info.worktree_path,
-        );
+        if result.is_ok() || self.main_reaches_fanout(info) {
+            let _ = cleanup_inner(
+                self,
+                &info.wip_branch,
+                &info.worktree_name,
+                &info.worktree_path,
+            );
+        }
         result
+    }
+
+    /// Whether main's branch holds the fan-out's commits, so deleting the wip
+    /// branch loses nothing.
+    fn main_reaches_fanout(&self, info: &FanoutInfo) -> bool {
+        let repo = self.git();
+        let (Ok(main), Ok(wip)) = (
+            repo.refname_to_id(&info.main_branch),
+            repo.refname_to_id(&format!("refs/heads/{}", info.wip_branch)),
+        ) else {
+            return false;
+        };
+        main == wip || repo.graph_descendant_of(main, wip).unwrap_or(false)
     }
 
     /// Stateless abandon — cleanup the worktree + wip branch without
@@ -351,6 +371,9 @@ fn merge_inner(
     strategy: MergeStrategy,
     message: Option<&str>,
 ) -> Result<MergeBackResult> {
+    // A write that landed its commit but didn't finish writing it out is
+    // finished first, as `commit_changeset` does.
+    main.finish_interrupted_write()?;
     let repo = main.git();
     let wip_ref = format!("refs/heads/{}", info.wip_branch);
 
@@ -380,9 +403,7 @@ fn merge_inner(
                     info.parent_tip, main_tip_before
                 )));
             }
-            main.cas_ref(&info.main_branch, Some(main_tip_before), wip_tip)?;
-            let changed = main.paths_changed_between(main_tip_before, wip_tip)?;
-            main.materialize(wip_tip, &changed)?;
+            land(main, info, main_tip_before, wip_tip)?;
             Ok(MergeBackResult {
                 tip_after: wip_tip,
                 tip_before: main_tip_before,
@@ -413,9 +434,7 @@ fn merge_inner(
             });
             let merge_commit_oid =
                 main.commit_tree(merged_tree_oid, &[main_tip_before, wip_tip], &message)?;
-            main.cas_ref(&info.main_branch, Some(main_tip_before), merge_commit_oid)?;
-            let changed = main.paths_changed_between(main_tip_before, merge_commit_oid)?;
-            main.materialize(merge_commit_oid, &changed)?;
+            land(main, info, main_tip_before, merge_commit_oid)?;
             Ok(MergeBackResult {
                 tip_after: merge_commit_oid,
                 tip_before: main_tip_before,
@@ -423,6 +442,33 @@ fn merge_inner(
             })
         }
     }
+}
+
+/// Move main from `main_tip_before` to `new_tip` and write the change into
+/// main's working tree, through the same steps as a normal commit: refuse if
+/// a path the merge changes holds uncommitted work (or anything is staged),
+/// and leave a resync marker while the ref has moved and the tree isn't
+/// written yet, so a failure there is finished by the next write or start.
+/// Call under main's commit lock.
+fn land(main: &VaultRepo, info: &FanoutInfo, main_tip_before: Oid, new_tip: Oid) -> Result<()> {
+    let changed = main.paths_changed_between(main_tip_before, new_tip)?;
+    main.ensure_worktree_matches_commit(Some(main_tip_before), &changed)?;
+    main.mark_resync(Some(main_tip_before), &changed)?;
+    if let Err(error) = main.cas_ref(&info.main_branch, Some(main_tip_before), new_tip) {
+        // The ref didn't move, so finishing finds nothing to do and clears
+        // the marker.
+        if let Err(clear) = main.finish_interrupted_write() {
+            tracing::warn!(error = %clear, "could not clear the resync marker");
+        }
+        return Err(error);
+    }
+    if let Err(error) = main.materialize(new_tip, &changed) {
+        return Err(Error::other(format!(
+            "the fanout merged as {new_tip}, but writing it to the working tree failed: \
+             {error}. It will be written out before the next write"
+        )));
+    }
+    main.clear_resync_marker()
 }
 
 #[cfg(test)]

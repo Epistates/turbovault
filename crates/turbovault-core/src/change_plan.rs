@@ -99,6 +99,9 @@ pub struct ChangePlan {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// The key in [`ChangePlan::metadata`] that names a plan's transaction.
+const TRANSACTION_KEY: &str = "transaction_id";
+
 impl ChangePlan {
     /// Start a plan with a commit message.
     pub fn new(message: impl Into<String>) -> Self {
@@ -140,6 +143,41 @@ impl ChangePlan {
     pub fn with_metadata(mut self, metadata: serde_json::Value) -> Self {
         self.metadata = Some(metadata);
         self
+    }
+
+    /// Name the transaction this plan is. Every audit entry the plan
+    /// produces carries the id (`AuditEntry::transaction_id`), and on a Git
+    /// vault its commit message ends with a `TurboVault-Transaction: <id>`
+    /// trailer, so `audit_log` and `rollback_note` can show and undo the
+    /// whole plan by it. A plan that names none gets a fresh id on a
+    /// plain-folder vault, and is identified by its commit on a Git one.
+    ///
+    /// The id is kept in [`Self::metadata`] under `transaction_id`, added to
+    /// the object already there.
+    pub fn with_transaction_id(mut self, id: impl Into<String>) -> Self {
+        let id = serde_json::Value::String(id.into());
+        match &mut self.metadata {
+            Some(serde_json::Value::Object(object)) => {
+                object.insert(TRANSACTION_KEY.to_string(), id);
+            }
+            Some(other) => {
+                let kept = other.take();
+                self.metadata = Some(serde_json::json!({ "metadata": kept, TRANSACTION_KEY: id }));
+            }
+            None => self.metadata = Some(serde_json::json!({ TRANSACTION_KEY: id })),
+        }
+        self
+    }
+
+    /// The transaction this plan names, if it names one
+    /// ([`Self::with_transaction_id`]).
+    pub fn transaction_id(&self) -> Option<&str> {
+        self.metadata.as_ref()?.get(TRANSACTION_KEY)?.as_str()
+    }
+
+    /// A fresh transaction id, for a plan that names none.
+    pub fn new_transaction_id() -> String {
+        uuid::Uuid::new_v4().to_string()
     }
 
     /// Require `path` to currently hold exactly `token` (the version token
@@ -253,6 +291,25 @@ impl ChangePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transaction_id_rides_in_the_metadata() {
+        let plan = ChangePlan::new("m").with_transaction_id("t-1");
+        assert_eq!(plan.transaction_id(), Some("t-1"));
+        let plan = ChangePlan::new("m")
+            .with_metadata(serde_json::json!({ "source": "agent" }))
+            .with_transaction_id("t-2");
+        assert_eq!(
+            plan.metadata,
+            Some(serde_json::json!({ "source": "agent", "transaction_id": "t-2" }))
+        );
+        let plan = ChangePlan::new("m")
+            .with_metadata(serde_json::json!("note"))
+            .with_transaction_id("t-3");
+        assert_eq!(plan.transaction_id(), Some("t-3"));
+        assert_eq!(plan.metadata.unwrap()["metadata"], "note");
+        assert_eq!(ChangePlan::new("m").transaction_id(), None);
+    }
 
     #[test]
     fn create_pushes_upsert_and_expect_absent() {

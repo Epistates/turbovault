@@ -153,9 +153,9 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 
 On the default (direct) backend, each write is a temp file and an atomic rename, held to the note's `expected_hash` so an edit made since the last read is never lost. Each write returns the note's new hash, so the next change can be held to it without another read. A batch applies in order and reports exactly what landed if it stops partway.
 
-On a Git-backed vault (`write_backend: git`), every write is one commit and every batch is one all-or-nothing commit, with compare-and-swap on the branch so concurrent processes can't interleave. TurboVault refuses to overwrite files with uncommitted changes, and if writing out a commit is interrupted, the next write or the next start finishes it. `fanout` gives an agent a private worktree for long or parallel work, merged back or thrown away as a unit.
+On a Git-backed vault (`write_backend: git`), every write is one commit and every batch is one all-or-nothing commit, with compare-and-swap on the branch so concurrent processes can't interleave. Commits are authored as `git.author` (TurboVault's own identity by default) and land only on `git.branch` when it's set. Notes are compared with Git's line-ending filters, so a CRLF checkout writes like any other. TurboVault never overwrites a change you haven't committed: a write is refused unless it was made from your current text, and then your change is committed first, on its own. If writing out a commit is interrupted, the next write or the next start finishes it. `fanout` gives an agent a private worktree for long or parallel work, merged back or thrown away as a unit; a fanout whose merge can't land, or that is open when the session ends, keeps its work.
 
-Every change is recorded in a hash-chained audit trail under `.turbovault/` (or as Git history), and `rollback_note` undoes one, refusing to discard a later edit unless forced.
+Every change is recorded: in a hash-chained audit trail under `.turbovault/` on a plain-folder vault, and as the branch's commits on a Git one. `audit_log` lists the changes on either, and `rollback_note` undoes one (a move included), or a whole batch by its `transaction_id`, refusing to discard a later edit unless forced.
 
 ## Security
 

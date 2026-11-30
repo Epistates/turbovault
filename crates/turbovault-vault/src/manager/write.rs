@@ -183,6 +183,12 @@ impl VaultManager {
         self.substrate.hash_bytes(bytes)
     }
 
+    /// Whether this vault writes through Git (`write_backend: git`), where
+    /// every write is a commit and the history is the undo log.
+    pub fn is_git_backed(&self) -> bool {
+        matches!(self.substrate, WriteSubstrate::Git(_))
+    }
+
     /// Refuse to read a file larger than `max_file_size`.
     ///
     /// The limit is a documented safety property, but it used to be applied
