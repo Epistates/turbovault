@@ -140,7 +140,7 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `audit_log` *(advanced)*: Change log with operation ids, or `summary: true` for statistics and the hash-chain check
 - `rollback_preview` *(advanced)*: What a rollback would change (read-only)
 - `rollback_note` *(advanced)*: Undo a change by operation id (audited, itself undoable)
-- `export` *(advanced)*: A `health`, `broken_links`, `stats` or `analysis` report as JSON or CSV
+- `export` *(advanced)*: A `health`, `broken_links` (ordered by note, line and target), `stats` or `analysis` report as JSON or CSV
 
 ## Resources, prompts and confirmation
 

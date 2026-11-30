@@ -53,9 +53,9 @@ impl ExportTools {
         }
     }
 
-    /// Export broken links
+    /// Export broken links, ordered by note, line and target.
     pub async fn export_broken_links(&self, format: &str) -> Result<String> {
-        let links: Vec<BrokenLinkRecord> = {
+        let mut links: Vec<BrokenLinkRecord> = {
             let graph = self.manager.link_graph_flushed().await;
             let graph = graph.read().await;
             HealthAnalyzer::with_files(&graph, graph.all_unresolved_links())
@@ -69,6 +69,10 @@ impl ExportTools {
                 })
                 .collect()
         };
+        // The graph keeps links by note in no order of its own.
+        links.sort_by(|a, b| {
+            (&a.source_file, a.line, &a.target).cmp(&(&b.source_file, b.line, &b.target))
+        });
 
         match format {
             "json" => BrokenLinksExporter::to_json(&links),
