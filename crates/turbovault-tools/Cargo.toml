@@ -34,6 +34,7 @@ shellexpand = { workspace = true }
 urlencoding = "2"
 uuid = { workspace = true }
 rayon = { workspace = true }
+aho-corasick = { workspace = true }
 
 # Diff tools
 similar = { workspace = true }

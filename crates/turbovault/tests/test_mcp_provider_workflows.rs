@@ -1511,17 +1511,48 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
         1
     );
 
+    // OKF 0.3: a note with no `type` is not a concept, and the bundle is
+    // still conformant. The call succeeds either way; the counts say what
+    // was found.
     let validation = call(&server, "okf_validate", json!({})).await;
-    assert_eq!(validation["success"], false);
+    assert_eq!(validation["success"], true);
     assert_eq!(validation["count"], 3);
-    assert_eq!(validation["data"]["total"], 3);
-    assert_eq!(validation["data"]["conformant"], 2);
-    assert_eq!(validation["data"]["non_conformant"], 1);
-    assert_eq!(validation["data"]["type_distribution"]["table"], 2);
     assert_eq!(
-        validation["data"]["non_conformant_paths"],
-        json!(["plain.md"])
+        validation["data"]["files"].as_array().expect("files").len(),
+        3,
+        "without limit or offset every document is detailed"
     );
+    assert!(
+        validation["meta"].get("pagination").is_none(),
+        "{validation}"
+    );
+    assert_eq!(validation["data"]["okf_version"], "0.3");
+    assert_eq!(validation["data"]["total"], 3);
+    assert_eq!(validation["data"]["concepts"], 2);
+    assert_eq!(validation["data"]["conformant"], 3);
+    assert_eq!(validation["data"]["non_conformant"], 0);
+    assert_eq!(validation["data"]["type_distribution"]["table"], 2);
+    let plain = validation["data"]["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .find(|file| file["path"] == "plain.md")
+        .expect("plain.md is listed");
+    assert_eq!(plain["conformant"], true);
+    assert!(
+        plain["issues"][0]
+            .as_str()
+            .expect("issue")
+            .contains("not a concept")
+    );
+
+    let paged = call(&server, "okf_validate", json!({"limit": 1, "offset": 1})).await;
+    assert_eq!(paged["data"]["files"].as_array().expect("files").len(), 1);
+    assert_eq!(paged["data"]["total"], 3);
+    assert_eq!(paged["meta"]["pagination"]["next_offset"], 2);
+
+    let missing = call_error(&server, "okf_validate", json!({"subtree": "nope"})).await;
+    assert!(missing.contains("nope"), "{missing}");
 
     let subtree = call(&server, "okf_validate", json!({"subtree": "tables"})).await;
     assert_eq!(subtree["success"], true);
@@ -1541,7 +1572,7 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
             .as_array()
             .expect("index previews")
             .iter()
-            .all(|index| index["written"] == false)
+            .all(|index| index["written"] == false && index["status"] == "would_write")
     );
     assert!(!temp.path().join("index.md").exists());
     assert!(!temp.path().join("tables/index.md").exists());
@@ -1565,7 +1596,7 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
             .as_array()
             .expect("unchanged indexes")
             .iter()
-            .all(|index| index["written"] == false)
+            .all(|index| index["written"] == false && index["status"] == "unchanged")
     );
 
     let first_log = call(
@@ -2260,5 +2291,213 @@ async fn a_note_that_cannot_be_indexed_is_reported_and_costs_nothing_else() {
             .as_str()
             .expect("message")
             .contains("UTF-8")
+    );
+}
+
+/// One call lists what is broken and what needs upkeep. A vault with a
+/// broken link and frontmatter that can't be read used to pass, with its
+/// only issue raised against a correct link to a website.
+#[tokio::test]
+async fn validate_vault_lists_what_is_broken_and_what_needs_upkeep() {
+    let temp = TempDir::new().expect("temporary vault");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, text).expect("write note");
+    };
+    write("index.md", "# Home\n\n* [[Plan]]\n");
+    write(
+        "Plan.md",
+        "---\ntitle: [unclosed\n---\nSee [[Ghost Note]] and [the site](https://example.com).\n",
+    );
+    write("Review.md", "Covers [[Ghost Note]] and [[Plan]] too.\n");
+    write(
+        "Lonely.md",
+        "The Review should link here, and nothing does.\n",
+    );
+    let server = ObsidianMcpServer::new().expect("provider composition");
+    call(
+        &server,
+        "add_vault",
+        json!({"name": "lint", "path": temp.path().to_string_lossy()}),
+    )
+    .await;
+
+    let report = call(&server, "validate_vault", json!({})).await;
+    let data = &report["data"];
+    assert_eq!(data["passed"], false, "{data}");
+    let found: Vec<(&str, &str, Option<&str>)> = data["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .map(|issue| {
+            (
+                issue["severity"].as_str().expect("severity"),
+                issue["category"].as_str().expect("category"),
+                issue["path"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("error", "frontmatter", Some("Plan.md")),
+            ("warning", "links", None),
+            ("info", "catalog", Some("index.md")),
+            ("info", "orphans", Some("Lonely.md")),
+            ("info", "orphans", Some("Review.md")),
+            ("info", "mentions", Some("Lonely.md")),
+        ],
+        "{data}"
+    );
+    let wanted = &data["issues"][1];
+    assert_eq!(
+        wanted["message"],
+        "`Ghost Note` doesn't exist, and 2 notes link to it"
+    );
+    assert_eq!(wanted["related"], json!(["Plan.md", "Review.md"]));
+    assert_eq!(
+        data["by_check"],
+        json!({"catalog": 1, "frontmatter": 1, "links": 1, "mentions": 1, "orphans": 2})
+    );
+    assert_eq!(data["total_issues"], 6);
+    assert_eq!(data["error_count"], 1);
+
+    // Only the checks asked for run, and the counts cover only those.
+    let links = call(&server, "validate_vault", json!({"checks": ["links"]})).await;
+    assert_eq!(links["data"]["total_issues"], 1);
+    assert_eq!(links["data"]["passed"], true);
+
+    // One note: its own issues, with each broken link on its line.
+    let plan = call(&server, "validate_vault", json!({"path": "Plan.md"})).await;
+    let categories: Vec<&str> = plan["data"]["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .map(|issue| issue["category"].as_str().expect("category"))
+        .collect();
+    assert_eq!(categories, ["frontmatter", "links"]);
+    assert_eq!(plan["data"]["issues"][1]["line"], 4);
+
+    let error = call_error(&server, "validate_vault", json!({"checks": ["typos"]})).await;
+    assert!(error.contains("unknown check `typos`"), "{error}");
+    assert!(error.contains("mentions"), "{error}");
+}
+
+/// A vault tells a newly connected agent how it is organized and what it
+/// keeps immutable, in the first call an agent makes.
+#[tokio::test]
+async fn get_vault_context_reports_the_vaults_conventions_and_immutable_folders() {
+    let temp = TempDir::new().expect("temporary vault");
+    std::fs::create_dir_all(temp.path().join("raw")).expect("folder");
+    std::fs::write(temp.path().join("raw/source.md"), "A source.\n").expect("source");
+    std::fs::write(temp.path().join("Note.md"), "A note.\n").expect("note");
+    let server = ObsidianMcpServer::new().expect("provider composition");
+    call(
+        &server,
+        "add_vault",
+        json!({"name": "kb", "path": temp.path().to_string_lossy()}),
+    )
+    .await;
+
+    // A vault with neither says nothing about them.
+    let plain = call(&server, "get_vault_context", json!({})).await;
+    assert!(plain["data"].get("conventions").is_none(), "{plain}");
+    assert!(plain["data"].get("immutable").is_none(), "{plain}");
+
+    std::fs::write(
+        temp.path().join("AGENTS.md"),
+        "# How this wiki works\n\nSources live in `raw/`. Every page has a `type`.\n",
+    )
+    .expect("conventions");
+    std::fs::write(temp.path().join(".turbovault.yaml"), "immutable: raw\n").expect("policy");
+
+    let context = call(&server, "get_vault_context", json!({})).await;
+    assert_eq!(context["data"]["immutable"], json!(["raw"]));
+    assert_eq!(context["data"]["conventions"]["path"], "AGENTS.md");
+    assert_eq!(context["data"]["conventions"]["truncated"], false);
+    assert!(
+        context["data"]["conventions"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("Every page has a `type`")
+    );
+
+    // Concise names the note and leaves its text to read_note.
+    let concise = call(
+        &server,
+        "get_vault_context",
+        json!({"response_format": "concise"}),
+    )
+    .await;
+    assert_eq!(concise["data"]["conventions"]["path"], "AGENTS.md");
+    assert!(concise["data"]["conventions"].get("content").is_none());
+    assert_eq!(concise["data"]["conventions"]["truncated"], true);
+
+    // The vault's rules can name another note, and a long one is cut at a
+    // line with the rest left to read_note.
+    let long: String = (0..600)
+        .map(|line| format!("Rule {line}: be kind.\n"))
+        .collect();
+    std::fs::write(temp.path().join("Guide.md"), &long).expect("guide");
+    std::fs::write(
+        temp.path().join(".turbovault.yaml"),
+        "immutable: raw\nconventions: Guide.md\n",
+    )
+    .expect("policy");
+    let named = call(&server, "get_vault_context", json!({})).await;
+    let conventions = &named["data"]["conventions"];
+    assert_eq!(conventions["path"], "Guide.md");
+    assert_eq!(conventions["truncated"], true);
+    let content = conventions["content"].as_str().expect("content");
+    assert!(
+        content.len() <= 8_000 && content.ends_with('\n'),
+        "{}",
+        content.len()
+    );
+    assert!(long.starts_with(content));
+
+    // And the rule is enforced, not only reported.
+    let refused = call_error(
+        &server,
+        "write_note",
+        json!({"path": "raw/source.md", "content": "rewritten", "expected_hash": "blind"}),
+    )
+    .await;
+    assert!(refused.contains("immutable"), "{refused}");
+}
+
+/// A client lets a model call only the tools it listed, so a result never
+/// suggests one it doesn't list.
+#[tokio::test]
+async fn results_suggest_only_listed_tools() {
+    let (_temp, server) = registered_server("listed").await;
+    server.set_listed_tools(
+        ["get_vault_context", "read_note", "search", "vault_health"]
+            .into_iter()
+            .map(String::from),
+    );
+
+    let health = call(&server, "vault_health", json!({})).await;
+    for step in health["next_steps"].as_array().into_iter().flatten() {
+        assert!(
+            ["get_vault_context", "read_note", "search", "vault_health"]
+                .contains(&step.as_str().expect("name")),
+            "{health}"
+        );
+    }
+    let context = call(&server, "get_vault_context", json!({})).await;
+    let groups = context["data"]["tools"].as_object().expect("tool groups");
+    let named: Vec<&str> = groups
+        .values()
+        .flat_map(|names| names.as_array().expect("names"))
+        .map(|name| name.as_str().expect("name"))
+        .collect();
+    assert!(!named.is_empty());
+    assert!(
+        named.iter().all(
+            |name| ["get_vault_context", "read_note", "search", "vault_health"].contains(name)
+        ),
+        "{named:?}"
     );
 }

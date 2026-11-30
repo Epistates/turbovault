@@ -209,7 +209,7 @@ impl VaultProvider {
 
     /// List the registered vaults
     #[tool(
-        description = "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
+        description = "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Any vault-scoped tool takes `vault` to run against one of these without changing the active vault, so concurrent sessions can each work on their own. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
         title = "List Vaults",
         tags = ["read", "admin"],
         read_only = true,

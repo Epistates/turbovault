@@ -173,6 +173,7 @@ mod frontmatter_edit;
 pub mod git_history_tools;
 pub mod graph_tools;
 pub mod grounding;
+pub mod lint;
 pub mod metadata_tools;
 pub mod moment_format;
 pub mod okf_tools;
@@ -214,9 +215,11 @@ pub use git_history_tools::{
 };
 pub use graph_tools::{BrokenLinkInfo, GraphTools, HealthInfo};
 pub use grounding::{GroundingAnalysis, GroundingTools, UngroundedNote, UngroundedReport};
+pub use lint::{LintCheck, LintIssue, LintTools};
 pub use metadata_tools::MetadataTools;
 pub use okf_tools::{
-    GenerateIndexReport, GeneratedIndex, OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
+    GenerateIndexReport, GeneratedIndex, IndexOutcome, IndexReport, IndexRequest, IndexStatus,
+    OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
 };
 pub use output_formatter::OutputFormat;
 pub use quality_tools::{
@@ -234,7 +237,8 @@ pub use turbovault_batch::{
 };
 pub use turbovault_core::VaultRootPolicy;
 pub use turbovault_git::{
-    CommitLocks, FanoutInfo, MergeStrategy as GitMergeStrategy, Oid, OrphanFanout, VaultRepo,
+    CommitLocks, FanoutInfo, MergeStrategy as GitMergeStrategy, Oid, OrphanFanout,
+    PathChange as GitPathChange, VaultRepo,
 };
 pub use validation_tools::{ValidationReportInfo, ValidationTools};
 pub use vault_lifecycle::{VaultLifecycleTools, direct_over_git_repo_warning};

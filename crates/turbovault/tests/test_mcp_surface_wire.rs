@@ -11,6 +11,17 @@ use turbomcp_client::Client;
 use turbomcp_transport::child_process::{ChildProcessConfig, ChildProcessTransport};
 
 async fn connect() -> (TempDir, TempDir, Client<ChildProcessTransport>) {
+    let (vault, cache, client, _) = connect_and_initialize().await;
+    (vault, cache, client)
+}
+
+/// [`connect`], with the instructions the server answered `initialize` with.
+async fn connect_and_initialize() -> (
+    TempDir,
+    TempDir,
+    Client<ChildProcessTransport>,
+    Option<String>,
+) {
     let vault = TempDir::new().unwrap();
     std::fs::create_dir_all(vault.path().join("projects")).unwrap();
     std::fs::write(vault.path().join("projects/Plan.md"), "# Plan\n").unwrap();
@@ -33,8 +44,19 @@ async fn connect() -> (TempDir, TempDir, Client<ChildProcessTransport>) {
         ..Default::default()
     };
     let client = Client::new(ChildProcessTransport::new(config));
-    client.initialize().await.expect("initialize over stdio");
-    (vault, cache, client)
+    let initialized = client.initialize().await.expect("initialize over stdio");
+    (vault, cache, client, initialized.instructions)
+}
+
+/// The handshake carries the server's instructions: what it is for and how
+/// its tools fit together, which a client shows the model before any tool.
+#[tokio::test]
+#[serial_test::serial]
+async fn wire_initialize_carries_instructions() {
+    let (_vault, _cache, _client, instructions) = connect_and_initialize().await;
+    let instructions = instructions.expect("the handshake carries instructions");
+    assert!(instructions.contains("get_vault_context"), "{instructions}");
+    assert!(instructions.contains("expected_hash"), "{instructions}");
 }
 
 #[tokio::test]

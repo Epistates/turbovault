@@ -96,7 +96,11 @@ fn category_name(category: ErrorCategory) -> &'static str {
 
 /// What a caller can do about `error`, for the ones where that is known.
 fn error_hint(error: &Error) -> Option<String> {
-    if matches!(error, Error::OperationNotAllowed { .. }) {
+    // Only the allowed_operations refusal needs this. A vault's own rules
+    // (immutable folders, its conventions note) say what to do instead.
+    if let Error::OperationNotAllowed { reason } = error
+        && reason.contains("allowed_operations")
+    {
         return Some(
             "The vault's allowed_operations setting permits only the operations listed. The \
              server's operator can change it; until then, use another vault for this change"
@@ -469,7 +473,7 @@ fn okf_context_block(bundle: &turbovault_core::okf::BundleInfo) -> Option<OkfCon
         } else {
             "This vault is an OKF bundle but has no root index.md. Run generate_index to create progressive-disclosure entry points (OKF §6)."
         },
-        tools: ["okf_validate", "generate_index", "append_log_entry"],
+        tools: &["okf_validate", "generate_index", "append_log_entry"],
     })
 }
 
@@ -484,7 +488,7 @@ struct OkfContext {
     has_root_log: bool,
     top_types: Vec<OkfTypeCount>,
     guidance: &'static str,
-    tools: [&'static str; 3],
+    tools: &'static [&'static str],
 }
 
 /// One OKF concept `type` and how many notes carry it.
@@ -2319,6 +2323,19 @@ mod tests {
         );
         assert!(text.contains("allowed_operations setting"), "{text}");
         assert!(!text.contains("Wrapped error"), "{text}");
+    }
+
+    /// A vault's own rules refuse with their own next step, and aren't told
+    /// to use another vault.
+    #[test]
+    fn a_rule_of_the_vault_gets_no_allowed_operations_hint() {
+        let (kind, text, _) = kind_and_text(Error::operation_not_allowed(
+            "raw/a.md can't be changed: it is under `raw`, which this vault keeps immutable \
+             (.turbovault.yaml). Write what you need in a note outside `raw` and link to this one",
+        ));
+        assert_eq!(kind, "permission_denied");
+        assert!(!text.contains("allowed_operations"), "{text}");
+        assert!(!text.contains("another vault"), "{text}");
     }
 
     #[test]

@@ -180,7 +180,7 @@ Search, the link graph, similarity, vault stats, note resources and the plugin c
 
 ### 6. Resources, prompts, progress and confirmation
 - Every note is a resource, `obsidian://note/{vault}/{+path}`, listed, read as markdown and subscribable. The change listener sends `notifications/resources/updated` to subscribers and `list_changed` when notes come or go; while anyone is subscribed, a 2 s sweep catches outside edits without a tool call.
-- Five workflow prompts live in `tools/core_prompts.rs`, with completion for their arguments and the note template.
+- Nine workflow prompts live in `tools/core_prompts.rs`, with completion for their arguments and the note template: five for any vault, and four for a vault kept as a knowledge base (`ingest_source`, `ask_vault`, `lint_vault`, `start_knowledge_base`).
 - Slow tools report progress when the client sends a progress token, and honor cancellation only before they write.
 - `delete_note` (the question says how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, a forced `rollback_note`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it. `add_vault` runs every check first (`VaultLifecycleTools::check_registration`), so the user is never asked about a registration that would be refused. `--no-confirm-destructive` turns this off.
 

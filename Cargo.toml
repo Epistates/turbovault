@@ -73,6 +73,7 @@ rayon = "1.12"               # Parallel parsing and indexing (already in the tre
 
 # Parsing utilities
 regex = "1"
+aho-corasick = "1"           # Many names in one pass (unlinked mentions); already in the tree via regex
 winnow = "1.0.5"
 
 # Error handling

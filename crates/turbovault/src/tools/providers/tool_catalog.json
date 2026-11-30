@@ -12,7 +12,7 @@
       "readOnlyHint": true,
       "title": "Get Vault Context"
     },
-    "description": "Start here. In one call: the active vault and every registered vault, the note and link counts and health score of the vault the call is about (the one named in `vault`, else the active one), the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
+    "description": "Start here. In one call: the active vault and every registered vault; for the vault the call is about (the one named in `vault`, else the active one), its note and link counts and health score, its conventions note (how its owner wants it organized and written: the note its .turbovault.yaml names, or its AGENTS.md when it has a .turbovault.yaml), and the folders it keeps immutable; the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
     "inputSchema": {
       "$defs": {
         "ResponseFormat": {
@@ -36,10 +36,10 @@
               "type": "null"
             }
           ],
-          "description": "`detailed` (default) or `concise`. Concise leaves out `markdown_dialect` and `tools`, which are the same on every call; ask for them once."
+          "description": "`detailed` (default) or `concise`. Concise leaves out `markdown_dialect` and `tools`, which are the same on every call, and the text of the conventions note; ask for them once."
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -48,6 +48,27 @@
     "name": "get_vault_context",
     "outputSchema": {
       "$defs": {
+        "Conventions": {
+          "properties": {
+            "content": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "truncated"
+          ],
+          "type": "object"
+        },
         "MarkdownDialect": {
           "properties": {
             "base": {
@@ -144,8 +165,6 @@
               "items": {
                 "type": "string"
               },
-              "maxItems": 3,
-              "minItems": 3,
               "type": "array"
             },
             "top_types": {
@@ -187,72 +206,54 @@
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             },
             "batch": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 1,
-              "minItems": 1,
               "type": "array"
             },
             "file_operations": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 8,
-              "minItems": 8,
               "type": "array"
             },
             "link_analysis": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             },
             "metadata": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 3,
-              "minItems": 3,
               "type": "array"
             },
             "obsidian": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 5,
-              "minItems": 5,
               "type": "array"
             },
             "search": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             },
             "templates": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 3,
-              "minItems": 3,
               "type": "array"
             },
             "vault_management": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             }
           },
@@ -280,6 +281,16 @@
               },
               "type": "array"
             },
+            "conventions": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Conventions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "current_stats": {
               "anyOf": [
                 {
@@ -289,6 +300,12 @@
                   "type": "null"
                 }
               ]
+            },
+            "immutable": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "markdown_dialect": {
               "anyOf": [
@@ -312,6 +329,12 @@
             },
             "ready": {
               "type": "boolean"
+            },
+            "rules_error": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "tools": {
               "anyOf": [
@@ -514,7 +537,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -737,7 +760,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -876,7 +899,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1039,7 +1062,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1180,7 +1203,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1342,7 +1365,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1506,7 +1529,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1669,7 +1692,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1972,7 +1995,7 @@
           "description": "`quick` (default) for the score and its counts, `full` to add the hub count."
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2114,7 +2137,7 @@
           "description": "`detailed` (default) or `concise`. Concise leaves out `structure` (every folder and its note count, which grows with the vault) and `meta.alternatives`."
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2446,7 +2469,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2649,7 +2672,7 @@
       "additionalProperties": false,
       "properties": {
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2809,7 +2832,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2920,7 +2943,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -3153,7 +3176,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -3265,7 +3288,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -3736,7 +3759,7 @@
       "readOnlyHint": true,
       "title": "List Vaults"
     },
-    "description": "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
+    "description": "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Any vault-scoped tool takes `vault` to run against one of these without changing the active vault, so concurrent sessions can each work on their own. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -4461,7 +4484,7 @@
           "type": "array"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -4698,7 +4721,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5012,7 +5035,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5133,7 +5156,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5331,7 +5354,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5481,7 +5504,7 @@
           "type": "array"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5626,7 +5649,7 @@
           "type": "array"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5839,7 +5862,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5974,7 +5997,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6268,7 +6291,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6465,7 +6488,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6846,7 +6869,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7049,11 +7072,29 @@
       "readOnlyHint": true,
       "title": "Validate OKF Bundle"
     },
-    "description": "Validate the vault as an Open Knowledge Format (OKF) bundle: checks every note for OKF v0.1 conformance (parseable frontmatter with a non-empty `type`) and surfaces each concept's OKF metadata (type, title, description, resource, timestamp, citation count) plus the bundle's type vocabulary. Reports non-conformant files for use as a CI gate",
+    "description": "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and per-document detail: type, title, description, resource, when it last changed and how many sources it cites. `success` is false when any document doesn't conform, so it works as a gate in CI. Every document is detailed unless `limit` or `offset` asks for a page; on a large vault, ask for one. validate_vault is the tool for what needs fixing.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "limit": {
+          "description": "Detail only this many documents in `files`, as one page (at most 500). Default: every document.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "With paging, how many documents to skip; use `meta.pagination.next_offset` from the previous call. Giving it alone pages at 50.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "subtree": {
           "description": "Vault-relative folder to check, such as `concepts/`. Omit to check the whole vault.",
           "type": [
@@ -7062,7 +7103,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7140,7 +7181,7 @@
           ],
           "type": "object"
         },
-        "OkfValidateReport": {
+        "OkfValidatePayload": {
           "properties": {
             "concepts": {
               "type": "integer"
@@ -7163,6 +7204,9 @@
               },
               "type": "array"
             },
+            "okf_version": {
+              "type": "string"
+            },
             "reserved_files": {
               "type": "integer"
             },
@@ -7177,12 +7221,14 @@
             }
           },
           "required": [
+            "okf_version",
             "total",
             "conformant",
             "non_conformant",
             "concepts",
             "reserved_files",
             "type_distribution",
+            "non_conformant_paths",
             "files"
           ],
           "type": "object"
@@ -7208,7 +7254,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/OkfValidateReport"
+          "$ref": "#/$defs/OkfValidatePayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -7264,13 +7310,13 @@
       "readOnlyHint": false,
       "title": "Generate OKF Index"
     },
-    "description": "Write or refresh OKF index.md files: each indexed folder gets an index.md listing its notes (with their frontmatter descriptions) and subfolders, so a reader can navigate one level at a time. Replaces an existing index.md; an index that would not change is left alone.",
+    "description": "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "commit_message": {
-          "description": "Commit message for every index written, on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise each index gets a derived message.",
+          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the indexes written.",
           "type": [
             "string",
             "null"
@@ -7284,7 +7330,7 @@
           ]
         },
         "dry_run": {
-          "description": "Report the indexes that would be written without writing them. Default false.",
+          "description": "Report what would become of each index (`would_write`, `unchanged` or `hand_written`) without writing any. Default false.",
           "type": [
             "boolean",
             "null"
@@ -7297,8 +7343,15 @@
             "null"
           ]
         },
+        "replace": {
+          "description": "Also replace an index.md that someone wrote by hand. Default false: such an index is left as it is.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7307,14 +7360,37 @@
     "name": "generate_index",
     "outputSchema": {
       "$defs": {
-        "GenerateIndexReport": {
+        "IndexOutcome": {
+          "properties": {
+            "entries": {
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/IndexStatus"
+            },
+            "written": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "entries",
+            "status",
+            "written"
+          ],
+          "type": "object"
+        },
+        "IndexReport": {
           "properties": {
             "dry_run": {
               "type": "boolean"
             },
             "indexes": {
               "items": {
-                "$ref": "#/$defs/GeneratedIndex"
+                "$ref": "#/$defs/IndexOutcome"
               },
               "type": "array"
             },
@@ -7329,24 +7405,25 @@
           ],
           "type": "object"
         },
-        "GeneratedIndex": {
-          "properties": {
-            "entries": {
-              "type": "integer"
-            },
-            "path": {
+        "IndexStatus": {
+          "oneOf": [
+            {
+              "const": "written",
               "type": "string"
             },
-            "written": {
-              "type": "boolean"
+            {
+              "const": "unchanged",
+              "type": "string"
+            },
+            {
+              "const": "would_write",
+              "type": "string"
+            },
+            {
+              "const": "hand_written",
+              "type": "string"
             }
-          },
-          "required": [
-            "path",
-            "entries",
-            "written"
-          ],
-          "type": "object"
+          ]
         }
       },
       "properties": {
@@ -7357,7 +7434,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/GenerateIndexReport"
+          "$ref": "#/$defs/IndexReport"
         },
         "meta": {
           "additionalProperties": true,
@@ -7451,7 +7528,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7579,7 +7656,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7731,7 +7808,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8111,7 +8188,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8289,7 +8366,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8421,7 +8498,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8602,7 +8679,7 @@
       "readOnlyHint": true,
       "title": "Validate Vault"
     },
-    "description": "Check notes for problems Obsidian would trip on: frontmatter that doesn't parse, `tags`, `aliases` and `cssclasses` written the pre-1.9 way (a string, or the singular keys, which Obsidian 1.9 and later ignore), broken links and malformed content. Each issue has its severity, note, line and a suggested fix. With `path`, one note; without it, the whole vault, including any note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on), which search and the graph leave out. Run it after upgrading from an older Obsidian.",
+    "description": "Find what in the vault is broken or needs upkeep, most serious first, in one call. It checks frontmatter (a block that can't be read, or `tags`, `aliases` and `cssclasses` written the way Obsidian 1.9 dropped), links (to notes, headings or blocks that don't exist; each missing page is listed once with the notes that want it), pages past their `stale_after` or older than a source they cite, sources that are missing or that no page cites yet, links to deprecated pages and pages changed since they were verified, notes missing from their folder's index.md, notes nothing links to, and notes named in plain text without a link. Each issue has its severity, note, line where there is one, a suggested fix and the other notes involved. With `path`, one note. A note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on) is always listed.",
     "inputSchema": {
       "$defs": {
         "IssueSeverity": {
@@ -8619,6 +8696,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "checks": {
+          "description": "Which checks to run: any of `frontmatter`, `content`, `links`, `stale`, `sources`, `lifecycle`, `catalog`, `orphans` and `mentions`. Default: all of them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "limit": {
           "description": "Most issues to return. Default 50, maximum 500.",
           "format": "uint",
@@ -8656,7 +8743,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8732,6 +8819,12 @@
                 "null"
               ]
             },
+            "related": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "severity": {
               "type": "string"
             },
@@ -8751,6 +8844,12 @@
         },
         "ValidationPayload": {
           "properties": {
+            "by_check": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
             "critical_count": {
               "type": "integer"
             },
@@ -8783,6 +8882,7 @@
             "warning_count",
             "error_count",
             "critical_count",
+            "by_check",
             "issues"
           ],
           "type": "object"
@@ -8904,7 +9004,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -9264,7 +9364,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -9506,7 +9606,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -9711,7 +9811,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -10072,7 +10172,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -10205,7 +10305,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         },
         "view": {
@@ -10515,7 +10615,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -10790,7 +10890,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },

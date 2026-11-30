@@ -5856,6 +5856,7 @@ dependencies = [
 name = "turbovault-tools"
 version = "4.1.0"
 dependencies = [
+ "aho-corasick",
  "chrono",
  "git2",
  "proptest",

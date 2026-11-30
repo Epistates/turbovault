@@ -250,7 +250,7 @@ fn stored_name(dir: &Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString>
 /// A file name as a name-folding filesystem compares it: lower case, and on
 /// macOS in NFC too, since APFS and HFS+ also find a name whichever Unicode
 /// form its accents are in. NTFS doesn't, so there two forms are two files.
-fn fold_name(name: &str) -> String {
+pub(super) fn fold_name(name: &str) -> String {
     if cfg!(target_os = "macos") {
         use unicode_normalization::UnicodeNormalization;
         name.nfc().flat_map(char::to_lowercase).collect()

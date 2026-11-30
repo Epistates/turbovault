@@ -1,5 +1,6 @@
 //! The write path: every change goes through `apply_through_substrate`,
-//! where `allowed_operations` is enforced, to the vault's write substrate.
+//! where `allowed_operations` and the vault's own rules (`policy`) are
+//! enforced, to the vault's write substrate.
 
 use super::*;
 
@@ -17,6 +18,8 @@ impl VaultManager {
     ) -> Result<ApplyOutcome> {
         ensure_plain_relative_paths(plan)?;
         self.check_allowed_operations(plan, moves)?;
+        let held = self.plan_under_policy(plan)?;
+        let plan = held.as_ref().unwrap_or(plan);
         let outcome = {
             let _claim = WriteClaim::new(&self.write_claims, plan.touched_paths());
             let outcome = self.substrate.apply(plan).await?;

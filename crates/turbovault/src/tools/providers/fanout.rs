@@ -285,6 +285,39 @@ impl FanoutProvider {
         .to_json()
     }
 
+    /// Refuse to merge a fanout whose changes the base vault's own rules
+    /// wouldn't let a write make: a file changed, moved or deleted under an
+    /// immutable folder, the conventions note, or a protected path. The
+    /// fanout works in a vault of its own, so its writes were checked
+    /// against that vault's rules, not necessarily the base vault's; the
+    /// merge is where they reach the base vault.
+    async fn check_fanout_under_rules(
+        &self,
+        base_vault: &str,
+        repo_path: &Path,
+        locks: &Arc<CommitLocks>,
+        info: &FanoutInfo,
+    ) -> McpResult<()> {
+        let manager = self.activate_vault_manager(base_vault).await?;
+        let (repo_path, locks, info) = (repo_path.to_path_buf(), Arc::clone(locks), info.clone());
+        let changes = tokio::task::spawn_blocking(move || {
+            VaultRepo::open_with_locks(&repo_path, locks)?.fanout_changes(&info)
+        })
+        .await
+        .map_err(|error| McpError::internal(error.to_string()))?
+        .map_err(|error| McpError::internal(error.to_string()))?;
+        let mut plan = turbovault_core::ChangePlan::new("fanout merge");
+        for (path, change) in changes {
+            plan = match change {
+                turbovault_tools::GitPathChange::Added => plan.create(path, Vec::new()),
+                turbovault_tools::GitPathChange::Modified => plan.upsert(path, Vec::new()),
+                turbovault_tools::GitPathChange::Deleted => plan.remove(path),
+            };
+        }
+        // The fanout stays open, so the change can be undone in it.
+        manager.check_under_rules(&plan).map_err(to_mcp_error)
+    }
+
     async fn fanout_commit(
         &self,
         merge_strategy: Option<String>,
@@ -310,6 +343,8 @@ impl FanoutProvider {
         let locks = self.get_or_init_git_locks(&base_vault).await;
         let path = base_config.path.clone();
         let info = record.info.clone();
+        self.check_fanout_under_rules(&base_vault, &path, &locks, &info)
+            .await?;
         let worktree = info.worktree_path.clone();
         let author = base_config.git.as_ref().and_then(|git| git.author.clone());
         let result = tokio::task::spawn_blocking(move || {
