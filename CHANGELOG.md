@@ -97,9 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Equal scores are ordered by path**, so re-indexing a note no longer reorders a page.
 - **`find_duplicates` finds every pair above its threshold.** It cut candidates by SimHash distance, which is no bound on the score it then reported: of 32 pairs above 0.8 in a test vault it listed 16. Two notes with no body were "exact duplicates" at 1.0, and two unrelated notes could pass 0.5. Candidates now come from the TF-IDF vectors themselves, and each is scored exactly.
 - **`find_similar` keeps short words and splits words as search does.** `AI`, `ML`, `UX` and `Go` were dropped, and a Chinese or Japanese clause was one word.
-- **`find_similar` and `compare_notes` resolve paths as `read_note` does.** `./rust.md` matched nothing, and a path naming no note was a successful empty answer; it now answers not found. `compare_notes` on one note twice scores 1.0.
+- **`find_similar` and `compare_notes` resolve paths as `read_note` does.** `./rust.md` or `sub/../rust.md` matched nothing. `compare_notes` on one note twice now scores 1.0.
 - **Similarity scores stay between 0 and 1, and in order.** A query could read the corpus while a re-index moved documents, ranking one note by another's norm and reporting scores above 1.0.
-- **A persisted search index from an older layout is rebuilt on first open.** `SEARCH_INDEX_VERSION` is 3.
 
 ### Changed
 
@@ -111,7 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`move_note` refuses a file that isn't a note.** It tried to read an image or a canvas as a note and failed with an encoding error. A caller sees an invalid-input error that names `move_file`, which renames any file byte for byte and updates the links to it.
 - **A batch `WriteNote` with no `expected_hash` only creates**, as `write_note` does, and `CreateNote` never replaces a note whatever `force` says. A caller sees the batch refused, naming the note that exists. To replace it, use `WriteNote` with the note's hash from `read_note` as `expected_hash`, or `"blind"`, as the refusal says.
 - **A batch refused before it writes anything records the operation that refused it.** `records` was empty for such a batch, and `failed_at` was `null`. It now holds one record, for that operation, with its `error`, and `failed_at` is its index, as a batch that stopped partway already reported. A client that counts records sees one where it saw none.
-- **Search scores and order change.** Scores are BM25 mapped to 0..1 as `s / (s + 5)`, so every score and most rankings differ from 4.1. A persisted index is rebuilt once, on the first open after the upgrade.
+- **Search scores and order change.** Scores are BM25 mapped to 0..1 as `s / (s + 5)`, a fixed mapping rather than one relative to the top result, so a score means the same in any result list over the same vault. Every score and most rankings differ from 4.1. `search` takes no score threshold. `find_duplicates`' `threshold` is a TF-IDF cosine, which this mapping doesn't touch, but the new word splitting (short words kept, CJK split per character) shifts cosines, so a threshold tuned on 4.1 may need retuning.
+- **The persisted search index is rebuilt on the first open after the upgrade** (`SEARCH_INDEX_VERSION` 3). A 4.1 binary opening it after a downgrade finds a layout version it doesn't know and rebuilds its own index too; it never reads the new one.
+- **`find_similar` and `compare_notes` answer not found for a path with no note.** They returned a successful empty answer, and `compare_notes` reported two different notes.
 - **An offset past 1000 on a ranked list is refused.** `search`, `find_similar`, `suggest_links`, `find_stale_notes` and `analyze_grounding` lowered it to 1000 without a word and offered the same `next_offset` again, so a caller following it looped. The refusal names the furthest offset; narrow the request to see further. A page that ends past 1000 offers no `next_offset` and keeps `truncated: true`.
 - **`find_similar` is described as matching words, not meaning.** It is TF-IDF over the words notes use; the description said "by meaning rather than exact words".
 

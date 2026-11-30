@@ -2384,7 +2384,7 @@
           ]
         },
         "offset": {
-          "description": "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call.",
+          "description": "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -5947,7 +5947,7 @@
           ]
         },
         "offset": {
-          "description": "How many top suggestions to skip, for the next page. Default 0, at most 1000.",
+          "description": "How many top suggestions to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -6812,7 +6812,7 @@
           ]
         },
         "offset": {
-          "description": "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call.",
+          "description": "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -7688,7 +7688,7 @@
           ]
         },
         "offset": {
-          "description": "How many of the stalest notes to skip, for the next page. Default 0, at most 1000.",
+          "description": "How many of the stalest notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -8017,7 +8017,7 @@
           ]
         },
         "offset": {
-          "description": "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call.",
+          "description": "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call.",
           "format": "uint",
           "minimum": 0,
           "type": [

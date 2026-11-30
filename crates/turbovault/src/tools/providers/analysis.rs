@@ -303,7 +303,7 @@ impl AnalysisProvider {
         #[description("Without `path`: most notes to return. Default 50, maximum 500.")]
         limit: Option<usize>,
         #[description(
-            "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call."
+            "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
@@ -601,7 +601,7 @@ impl AnalysisProvider {
         threshold_days: Option<u64>,
         #[description("Most notes to return. Default 20, maximum 500.")] limit: Option<usize>,
         #[description(
-            "How many of the stalest notes to skip, for the next page. Default 0, at most 1000."
+            "How many of the stalest notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
@@ -645,7 +645,7 @@ impl AnalysisProvider {
         path: Option<String>,
         #[description("Most notes to return. Default 10, maximum 100.")] limit: Option<usize>,
         #[description(
-            "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call."
+            "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {

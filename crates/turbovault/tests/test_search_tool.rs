@@ -342,7 +342,8 @@ async fn a_list_longer_than_can_be_paged_says_it_is_cut() {
         .collect();
     let (_temp, server) = vault(&notes).await;
 
-    // Pages follow one another up to the edge, each note once.
+    // Pages follow one another up to the edge, each note once. A caller
+    // that follows next_offset stops at the edge and is never refused.
     let mut seen = Vec::new();
     let mut offset = 0;
     let last = loop {

@@ -65,7 +65,7 @@ impl RelationshipProvider {
         file: String,
         #[description("Most suggestions to return. Default 5, maximum 100.")] limit: Option<i32>,
         #[description(
-            "How many top suggestions to skip, for the next page. Default 0, at most 1000."
+            "How many top suggestions to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset."
         )]
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {

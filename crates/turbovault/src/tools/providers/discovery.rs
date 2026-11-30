@@ -175,7 +175,7 @@ impl DiscoveryProvider {
         related_to: Option<String>,
         #[description("Most results to return. Default 10, maximum 100.")] limit: Option<usize>,
         #[description(
-            "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call."
+            "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
         #[description(
