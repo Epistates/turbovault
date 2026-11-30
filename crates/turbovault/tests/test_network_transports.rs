@@ -29,13 +29,23 @@ type Stopped = Arc<OnceLock<String>>;
 /// (a port taken between `free_port` and the bind, say) fails the test with
 /// its own error instead of a connect timeout.
 fn serve(transport: turbomcp::Transport) -> Stopped {
+    serve_with(
+        transport,
+        turbomcp::ServerConfig::builder()
+            .protocol(ProtocolConfig::multi_version())
+            .build(),
+    )
+}
+
+/// [`serve`] with `config`, as the CLI passes the WebSocket transport.
+fn serve_with(transport: turbomcp::Transport, config: turbomcp::ServerConfig) -> Stopped {
     let stopped: Stopped = Arc::default();
     let record = stopped.clone();
     let server = ObsidianMcpServer::new().expect("server");
     tokio::spawn(async move {
         let outcome = server
             .builder()
-            .with_protocol(ProtocolConfig::multi_version())
+            .with_config(config)
             .transport(transport)
             .serve()
             .await;
@@ -132,9 +142,25 @@ async fn http_serves_an_mcp_session() {
 #[cfg(feature = "tcp")]
 #[tokio::test]
 async fn tcp_serves_an_mcp_session() {
-    let (addr, stopped) =
-        start_on_free_port(|port| serve(turbomcp::Transport::tcp(format!("127.0.0.1:{port}"))))
-            .await;
+    // Served the way the CLI serves it, with TurboVault's own accept loop.
+    let (addr, stopped) = start_on_free_port(|port| {
+        let stopped: Stopped = Arc::default();
+        let record = stopped.clone();
+        let server = ObsidianMcpServer::new().expect("server");
+        tokio::spawn(async move {
+            let config = turbomcp::ServerConfig::builder()
+                .protocol(ProtocolConfig::multi_version())
+                .build();
+            let outcome =
+                turbovault::tcp::serve(server, &format!("127.0.0.1:{port}"), config).await;
+            let _ = record.set(match outcome {
+                Ok(()) => "serve() returned".to_string(),
+                Err(error) => format!("serve() failed: {error}"),
+            });
+        });
+        stopped
+    })
+    .await;
 
     let client = connect_when_ready(&stopped, || {
         let addr = addr.clone();

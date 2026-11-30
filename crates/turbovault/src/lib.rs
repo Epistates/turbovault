@@ -69,6 +69,8 @@
 pub mod cli;
 pub mod resources;
 pub mod security;
+#[cfg(feature = "tcp")]
+pub mod tcp;
 pub mod tool_visibility;
 pub mod tools;
 
