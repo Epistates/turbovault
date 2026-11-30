@@ -5,7 +5,7 @@
 
 use crate::graph::LinkGraph;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use turbovault_core::{Link, Result};
 
@@ -429,15 +429,24 @@ impl StemIndex {
         // Stems the target contains: every substring of the target no
         // longer than the longest stem, the empty one included, looked up as
         // a whole stem.
+        // Positions are in ascending order, so a name's first five are all
+        // it can add, and a name met again (`a` in `aaaa`) adds nothing new.
+        // Adding every note of a name each time it was met made a long
+        // target over a name many notes share build a list of its length
+        // times their number.
         let boundaries: Vec<usize> = target_lower
             .char_indices()
             .map(|(i, _)| i)
             .chain(std::iter::once(target_lower.len()))
             .collect();
+        let mut found: HashSet<&str> = HashSet::new();
         for (a, &start) in boundaries.iter().enumerate() {
             for &end in boundaries[a..].iter().take(self.longest + 1) {
-                if let Some(positions) = self.by_stem.get(&target_lower[start..end]) {
-                    matches.extend(positions);
+                let name = &target_lower[start..end];
+                if let Some(positions) = self.by_stem.get(name)
+                    && found.insert(name)
+                {
+                    matches.extend(positions.iter().take(MAX_SUGGESTIONS));
                 }
             }
         }
@@ -450,10 +459,12 @@ impl StemIndex {
                     .iter()
                     .enumerate()
                     .filter(|(_, (_, lower))| lower.contains(&target_lower))
-                    .map(|(position, _)| position),
+                    .map(|(position, _)| position)
+                    .take(MAX_SUGGESTIONS),
             );
-        } else {
-            // A trigram no stem has rules every stem out.
+        } else if chars.len() <= self.longest {
+            // A trigram no stem has rules every stem out, and so does a
+            // target longer than every stem.
             let lists: Option<Vec<&Vec<usize>>> = chars
                 .windows(3)
                 .map(|w| self.by_trigram.get(&[w[0], w[1], w[2]]))
@@ -461,11 +472,17 @@ impl StemIndex {
             if let Some(mut lists) = lists {
                 lists.sort_by_key(|list| list.len());
                 if let Some((shortest, rest)) = lists.split_first() {
-                    matches.extend(shortest.iter().copied().filter(|&position| {
-                        rest.iter()
-                            .all(|list| list.binary_search(&position).is_ok())
-                            && self.stems[position].1.contains(&target_lower)
-                    }));
+                    matches.extend(
+                        shortest
+                            .iter()
+                            .copied()
+                            .filter(|&position| {
+                                rest.iter()
+                                    .all(|list| list.binary_search(&position).is_ok())
+                                    && self.stems[position].1.contains(&target_lower)
+                            })
+                            .take(MAX_SUGGESTIONS),
+                    );
                 }
             }
         }

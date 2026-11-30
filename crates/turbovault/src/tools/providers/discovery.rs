@@ -124,8 +124,8 @@ struct SqlQueryResult {
     file_count: usize,
     tag_count: usize,
     link_count: usize,
-    /// The statement's result: rows for a SELECT (with `truncated` and
-    /// `total_rows` when cut), or one result per statement for several.
+    /// The statement's result: rows for a SELECT (with `truncated` when
+    /// cut), or one result per statement for several.
     result: serde_json::Value,
 }
 
@@ -283,7 +283,7 @@ impl DiscoveryProvider {
 
     /// Execute SQL query against frontmatter
     #[tool(
-        description = "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
+        description = "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
         title = "Query Frontmatter with SQL",
         tags = ["read", "frontmatter", "sql"],
         read_only = true,

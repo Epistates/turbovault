@@ -8,6 +8,9 @@ use super::*;
 #[derive(Debug)]
 pub(super) struct ScanSpec {
     pub(super) root: PathBuf,
+    /// [`PROTECTED_COMPONENTS`] and the configured exclusions, each folded
+    /// with [`fold_file_name`] as [`VaultManager::protected_component`]
+    /// compares them.
     pub(super) excluded: HashSet<String>,
     /// Admitted extensions, lower-cased and *without* the leading dot, so the
     /// per-entry test is a hash lookup on the raw `Path::extension` slice in
@@ -20,7 +23,12 @@ impl ScanSpec {
     pub(super) fn new(config: &ServerConfig, root: PathBuf) -> Self {
         Self {
             root,
-            excluded: config.excluded_paths.clone(),
+            excluded: PROTECTED_COMPONENTS
+                .iter()
+                .copied()
+                .chain(config.excluded_paths.iter().map(String::as_str))
+                .map(fold_file_name)
+                .collect(),
             allowed_extensions: config
                 .allowed_extensions
                 .iter()
@@ -28,6 +36,12 @@ impl ScanSpec {
                 .collect(),
             max_file_size: config.max_file_size,
         }
+    }
+
+    /// Whether the walk passes over a file or folder called `name`: it is
+    /// protected or excluded, compared the way the tools compare it.
+    fn skips(&self, name: &str) -> bool {
+        self.excluded.contains(&fold_file_name(name))
     }
 
     /// Case-insensitive, matching `sync_index`'s markdown test.
@@ -81,7 +95,7 @@ impl ScanSpec {
                 return None;
             };
             let name = part.to_str()?;
-            if PROTECTED_COMPONENTS.contains(&name) || self.excluded.contains(name) {
+            if self.skips(name) {
                 return None;
             }
             current.push(part);
@@ -134,7 +148,7 @@ impl ScanSpec {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if PROTECTED_COMPONENTS.contains(&name) || self.excluded.contains(name) {
+                if self.skips(name) {
                     continue;
                 }
 

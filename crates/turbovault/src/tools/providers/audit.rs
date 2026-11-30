@@ -253,7 +253,7 @@ impl AuditProvider {
     }
 
     #[tool(
-        description = "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
+        description = "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway. A forced rollback, and one that deletes a note the operation created, ask the user to confirm when the client supports it. A rollback is itself recorded, so it can be rolled back.",
         title = "Roll Back Note",
         tags = ["write", "audit"],
         read_only = false,
@@ -290,17 +290,37 @@ impl AuditProvider {
                 ));
             }
         };
-        if force == Some(true) {
-            self.confirm_destructive(
-                ctx,
-                format!(
-                    "Roll back `{}` in the vault `{vault_name}` even though notes changed since? The later changes will be lost.",
-                    target.as_str()
-                ),
-            )
-            .await?;
+        // Undoing a create deletes the note, which is asked about like any
+        // delete; a forced rollback discards what changed since.
+        let forced = force == Some(true);
+        let deletes = match &target {
+            RollbackTarget::Operation(id) if !manager.is_git_backed() => self
+                .get_audit_tools()
+                .await?
+                .rollback_preview(id, &manager.vault_path().clone())
+                .await
+                .ok()
+                .filter(|preview| preview.would_delete && preview.current_exists)
+                .map(|preview| preview.path),
+            _ => None,
+        };
+        let what = target.as_str();
+        let action = match (&deletes, forced) {
+            (Some(path), true) => Some(format!(
+                "Roll back `{what}` in the vault `{vault_name}`? It created `{path}`, so the note will be deleted, along with the changes made to it since."
+            )),
+            (Some(path), false) => Some(format!(
+                "Roll back `{what}` in the vault `{vault_name}`? It created `{path}`, so the note will be deleted."
+            )),
+            (None, true) => Some(format!(
+                "Roll back `{what}` in the vault `{vault_name}` even though notes changed since? The later changes will be lost."
+            )),
+            (None, false) => None,
+        };
+        if let Some(action) = action {
+            self.confirm_destructive(ctx, action).await?;
         }
-        let force = force.unwrap_or(false);
+        let force = forced;
 
         let (payload, paths) = if manager.is_git_backed() {
             let result = GitHistoryTools::new(Arc::clone(&manager))

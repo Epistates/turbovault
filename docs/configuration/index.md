@@ -80,9 +80,9 @@ security:
 
 **Vault registration.** `add_vault` checks every path, whether it registers a folder or creates one. A filesystem root, the home directory and anything containing it, hidden directories under home (`~/.ssh`, `~/.config`), application data (`~/Library` apart from the iCloud and cloud storage folders, `AppData`) and system directories are never accepted. With `allowed_vault_roots` set, only directories inside those roots are. Without it, any other directory is accepted on stdio, and runtime registration is off on network transports. Vaults from `--vault` and the config file are the operator's choice and aren't restricted; vaults restored from the cache are checked like a new registration. Tool-supplied paths expand `~` only, never environment variables.
 
-**Network exposure.** The HTTP transport listens beyond loopback only with authentication. WebSocket and TCP have no authentication, so they listen on loopback only. `--allow-unauthenticated-network` lifts both refusals for a deployment that authenticates in front of TurboVault.
+**Network exposure.** The HTTP transport listens beyond loopback only with authentication. WebSocket and TCP have no authentication, so they listen on loopback only. `--allow-unauthenticated-network` lifts both refusals for a deployment that authenticates in front of TurboVault. A web page can reach a loopback port too, so WebSocket admits a browser only from an origin in `--allowed-origins`, and TCP refuses a connection that doesn't open with a JSON-RPC message.
 
-**Authentication (HTTP).** With `--auth-mode bearer` or `jwt`, every request needs `Authorization: Bearer <token>`, and the server publishes OAuth protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource`. `bearer` accepts one of a fixed set of shared secrets of at least 32 characters, from `--auth-token-file` or one token in `TURBOVAULT_AUTH_TOKEN`. `jwt` checks the issuer, audience (`--auth-resource` unless `--auth-audience` says otherwise), expiry and signature against the issuer's JWKS, and requires `--auth-required-scopes`.
+**Authentication (HTTP).** With `--auth-mode bearer` or `jwt`, every request needs `Authorization: Bearer <token>`, and the server publishes OAuth protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource`. `bearer` accepts one of a fixed set of shared secrets of at least 32 characters, from `--auth-token-file` or one token in `TURBOVAULT_AUTH_TOKEN`. On Unix the token file must be private to its owner (`chmod 600`); one other users can open is refused. `jwt` checks the issuer, audience (`--auth-resource` unless `--auth-audience` says otherwise), expiry and signature against the issuer's JWKS, and requires `--auth-required-scopes`.
 
 **Rate limiting.** Per client: off on loopback, 600 requests a minute beyond it, unless `--rate-limit` says otherwise (`0` turns it off). Behind a reverse proxy, list it in `--trusted-proxies` so clients are told apart by their forwarded address.
 
@@ -100,7 +100,7 @@ There's no HTTP health endpoint. Check liveness with an MCP `ping`, or a TCP con
 
 ## Confirming destructive calls
 
-`delete_note` (the question says how many notes and canvases link to the note), a `move_note` or `move_file` that replaces what is at its destination (`dest_expected_hash` other than `absent`), `rollback_note` with `force`, a `batch_execute` that deletes or replaces notes (one question for the whole batch), and `add_vault`, which gives the agent a new folder, ask the user to confirm when the client supports form elicitation. Declining, cancelling or leaving the box unchecked stops the call with nothing changed. A client without elicitation is never asked. `--no-confirm-destructive` turns confirmation off.
+`delete_note` (the question says how many notes and canvases link to the note), a `move_note` or `move_file` that replaces what is at its destination (`dest_expected_hash` other than `absent`), a `write_note` with `expected_hash: blind` over an existing note, a `generate_index` with `replace` over a hand-written `index.md`, `rollback_note` with `force` or of a create (which deletes the note), a `batch_execute` that deletes or replaces notes (one question for the whole batch, naming every note; a batch of more than 50 such notes is refused, so split it), and `add_vault`, which gives the agent a new folder (the question names the folder the path resolves to), ask the user to confirm when the client supports form elicitation. Declining, cancelling or leaving the box unchecked stops the call with nothing changed. A client without elicitation is never asked. `--no-confirm-destructive` turns confirmation off.
 
 ## Search index
 
@@ -131,7 +131,7 @@ Each vault's search index persists under TurboVault's cache directory (`$XDG_CAC
 | `--auth-authorization-servers <URLS>` | `TURBOVAULT_AUTH_AUTHORIZATION_SERVERS` | the issuer | Advertised in the resource metadata |
 | `--rate-limit <N>` | `TURBOVAULT_RATE_LIMIT` | off on loopback, else 600 | Requests per client per window |
 | `--rate-limit-window-secs <S>` | `TURBOVAULT_RATE_LIMIT_WINDOW_SECS` | `60` | Rate limit window |
-| `--allowed-origins <ORIGINS>` | `TURBOVAULT_ALLOWED_ORIGINS` | | Browser origins accepted, localhost included only when listed |
+| `--allowed-origins <ORIGINS>` | `TURBOVAULT_ALLOWED_ORIGINS` | | Browser origins the HTTP and WebSocket transports accept, localhost included only when listed |
 | `--trusted-proxies <CIDRS>` | `TURBOVAULT_TRUSTED_PROXIES` | | Proxies whose forwarded headers are trusted |
 | `--allow-unauthenticated-network` | `TURBOVAULT_ALLOW_UNAUTHENTICATED_NETWORK` | off | Listen beyond loopback without auth |
 | `--otlp-endpoint <URL>` | `OTEL_EXPORTER_OTLP_ENDPOINT` | | Export traces over OTLP |

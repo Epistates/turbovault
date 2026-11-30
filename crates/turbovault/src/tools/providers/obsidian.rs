@@ -448,8 +448,9 @@ impl ObsidianProvider {
         // A lookup writes nothing, so it needs no commit message even where
         // the vault requires one.
         let message = if create {
-            let settings =
-                periodic::settings(manager.vault_path(), period).map_err(to_mcp_error)?;
+            let settings = periodic::load_settings(manager.vault_path(), period)
+                .await
+                .map_err(to_mcp_error)?;
             let start = periodic::period_start(period, date, &settings.format);
             let path = periodic::note_path(&settings, start).map_err(to_mcp_error)?;
             self.resolve_commit_message(commit_message, || format!("create periodic note {path}"))

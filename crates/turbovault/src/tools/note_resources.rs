@@ -379,7 +379,11 @@ fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) -> bool
 
 impl super::CoreToolHandler {
     /// The note resources every registered vault has published.
+    /// None when notes aren't served ([`Self::serves_note_resources`]).
     pub(super) fn note_resources(&self) -> Vec<Resource> {
+        if !self.serves_note_resources() {
+            return Vec::new();
+        }
         self.resource_hub.list()
     }
 
@@ -420,19 +424,19 @@ impl super::CoreToolHandler {
     /// are resources.
     pub(super) async fn read_note_resource(&self, uri: &str) -> McpResult<ResourceResult> {
         let (vault, path) = parse_note_uri(uri).ok_or_else(|| McpError::resource_not_found(uri))?;
-        if !turbovault_core::is_note(std::path::Path::new(&path)) {
+        if !self.serves_note_resources() || !turbovault_core::is_note(std::path::Path::new(&path)) {
             return Err(McpError::resource_not_found(uri));
         }
         let manager = self.manager_for_vault(&vault).await?;
-        let content = manager
-            .read_file(std::path::Path::new(&path))
-            .await
-            .map_err(|error| match error.category() {
-                turbovault_core::error::ErrorCategory::NotFound => {
-                    McpError::resource_not_found(uri)
-                }
-                _ => super::to_mcp_error(error),
-            })?;
+        let content = match manager.read_file(std::path::Path::new(&path)).await {
+            Ok(content) => content,
+            Err(error) if error.category() == turbovault_core::error::ErrorCategory::NotFound => {
+                return Err(McpError::resource_not_found(uri));
+            }
+            // Written relative to the vault, as a tool's error is, so the
+            // server's own paths stay on the server.
+            Err(error) => return Err(self.relativize_error(super::to_mcp_error(error)).await),
+        };
         Ok(ResourceResult::text(uri, content).with_mime_type("text/markdown"))
     }
 
@@ -449,6 +453,9 @@ impl super::CoreToolHandler {
             )
         })?;
         if let Some((vault, _)) = parse_note_uri(uri) {
+            if !self.serves_note_resources() {
+                return Err(McpError::resource_not_found(uri));
+            }
             // Activating the vault is what starts its change listener.
             self.manager_for_vault(&vault).await?;
         }

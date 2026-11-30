@@ -444,6 +444,11 @@ pub(crate) struct ParseEngine<'a> {
     content: Cow<'a, str>,
     index: LineIndex,
     source_file: Option<&'a Path>,
+    /// The line the last task was found on, as `(line, start, length)`: where
+    /// its text starts past the indentation, and how long it is. Tasks can
+    /// nest on one line (`- [ ] - [ ] …`), and measuring the line again for
+    /// each made a line of them cost its length times its tasks.
+    task_line: std::cell::Cell<Option<(usize, usize, usize)>>,
 }
 
 impl<'a> ParseEngine<'a> {
@@ -454,6 +459,7 @@ impl<'a> ParseEngine<'a> {
             index: LineIndex::new(&content),
             content,
             source_file: None,
+            task_line: std::cell::Cell::new(None),
         }
     }
 
@@ -989,14 +995,19 @@ impl<'a> ParseEngine<'a> {
     /// checkbox.
     fn task_at(&self, item_start: usize) -> Option<OpenTask> {
         let (status, checkbox_len) = checkbox(&self.content[item_start..])?;
+        let (line, _) = self.index.line_col(item_start);
+        let (start, length) = match self.task_line.get() {
+            Some((cached, start, length)) if cached == line => (start, length),
+            _ => {
+                let (start, length) = task_line_span(&self.content, &self.index, line);
+                self.task_line.set(Some((line, start, length)));
+                (start, length)
+            }
+        };
         Some(OpenTask {
             status,
             text_start: item_start + checkbox_len,
-            position: SourcePosition::from_offset_indexed(
-                &self.index,
-                task_line_start_for_marker(&self.content, &self.index, item_start),
-                task_line_length_for_marker(&self.content, &self.index, item_start),
-            ),
+            position: SourcePosition::from_offset_indexed(&self.index, start, length),
             text: String::new(),
             reading: true,
         })
@@ -1486,17 +1497,13 @@ fn in_heading_text(
         .is_some_and(|(_, _, text_end)| range.start < *text_end)
 }
 
-fn task_line_start_for_marker(content: &str, index: &LineIndex, marker_offset: usize) -> usize {
-    let (line, _) = index.line_col(marker_offset);
-    let line_start = index.line_start(line).unwrap_or(marker_offset);
+/// Where the text of document line `line` starts past its indentation, and
+/// how long it is from there to its line ending.
+fn task_line_span(content: &str, index: &LineIndex, line: usize) -> (usize, usize) {
+    let line_start = index.line_start(line).unwrap_or(0);
     let line_end = line_end_without_line_ending(content, line_start);
-    let line_text = &content[line_start..line_end];
-    line_start + leading_ascii_whitespace_len(line_text)
-}
-
-fn task_line_length_for_marker(content: &str, index: &LineIndex, marker_offset: usize) -> usize {
-    let task_start = task_line_start_for_marker(content, index, marker_offset);
-    line_end_without_line_ending(content, task_start) - task_start
+    let start = line_start + leading_ascii_whitespace_len(&content[line_start..line_end]);
+    (start, line_end - start)
 }
 
 fn line_end_without_line_ending(content: &str, line_start: usize) -> usize {

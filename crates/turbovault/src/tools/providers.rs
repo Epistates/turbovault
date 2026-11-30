@@ -965,6 +965,15 @@ impl ObsidianMcpServer {
         self.core.set_confirm_destructive(enabled);
     }
 
+    /// Whether notes are listed, served and subscribable as resources, and
+    /// linked from search results. On by default. A resource read is a
+    /// read_note by another name, so turn it off when clients may not call
+    /// read_note
+    /// ([`crate::tool_visibility::ToolVisibilitySettings::permits_call`]).
+    pub fn set_serve_note_resources(&self, enabled: bool) {
+        self.core.set_serve_note_resources(enabled);
+    }
+
     /// The policy `add_vault` check paths against.
     pub fn vault_root_policy(&self) -> turbovault_tools::VaultRootPolicy {
         self.core.vault_root_policy()
@@ -1243,7 +1252,10 @@ impl McpHandler for ObsidianMcpServer {
     }
 
     fn list_resource_templates(&self) -> Vec<ResourceTemplate> {
-        let mut templates = vec![note_resources::note_template()];
+        let mut templates = Vec::new();
+        if self.core.serves_note_resources() {
+            templates.push(note_resources::note_template());
+        }
         templates.extend(self.resource_templates.iter().cloned());
         templates
     }
@@ -1511,7 +1523,7 @@ impl ObsidianMcpServer {
         }
         let result = self.without_unlisted_tools(result);
         let result = CoreToolHandler::compact_json_text(result);
-        if RESOURCE_LINK_TOOLS.contains(&name) {
+        if RESOURCE_LINK_TOOLS.contains(&name) && self.core.serves_note_resources() {
             return Ok(with_note_links(result));
         }
         Ok(result)

@@ -69,7 +69,7 @@ Every note is a resource:
 
 - `vault_health` (at `depth: full`), `explain_vault`, `note_quality` (whole vault), `find_duplicates`, `export`, `batch_execute` and `add_vault` report progress by stage when the request carries a progress token.
 - A cancelled call stops at the start of a stage that hasn't written anything; a call either did nothing or finished.
-- `delete_note` (saying how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, `rollback_note` with `force`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it, unless the server runs with `--no-confirm-destructive`.
+- `delete_note` (saying how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, a `write_note` with `expected_hash: blind` over an existing note, a `generate_index` with `replace` over a hand-written index, `rollback_note` with `force` or of a create (which deletes the note), a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it, unless the server runs with `--no-confirm-destructive`. The question names every note; a call that would replace or remove more than 50 is refused instead, so split it.
 
 ## Example workflows
 

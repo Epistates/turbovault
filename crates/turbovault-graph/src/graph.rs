@@ -238,17 +238,14 @@ impl LinkGraph {
         let idx = self.graph.add_node(path.clone());
         self.path_index.insert(path.clone(), idx);
         if let Some(stem) = stem_key(path) {
-            self.file_index.entry(stem).or_default().push(idx);
+            insert_ranked(&self.graph, &mut self.file_index, stem, idx);
         }
         let suffixes = suffix_keys(&self.name_parts(path));
         if let Some(whole) = suffixes.last() {
-            self.exact_path_index
-                .entry(whole.clone())
-                .or_default()
-                .push(idx);
+            insert_ranked(&self.graph, &mut self.exact_path_index, whole.clone(), idx);
         }
         for suffix in suffixes {
-            self.path_suffix_index.entry(suffix).or_default().push(idx);
+            insert_ranked(&self.graph, &mut self.path_suffix_index, suffix, idx);
         }
         (idx, true)
     }
@@ -268,7 +265,7 @@ impl LinkGraph {
         }
         for alias in &aliases {
             if before.binary_search(alias).is_err() {
-                self.alias_index.entry(alias.clone()).or_default().push(idx);
+                insert_ranked(&self.graph, &mut self.alias_index, alias.clone(), idx);
                 changed.push(alias.clone());
             }
         }
@@ -715,17 +712,12 @@ impl LinkGraph {
     /// the fewest folders (the vault root's `Note.md` over `deep/Note.md`, as
     /// Obsidian's shortest-path link format assumes), then the first by path.
     /// It depends only on the paths, never on the order notes were indexed.
+    ///
+    /// Every index keeps a name's notes in that order ([`insert_ranked`]), so
+    /// this is the first. Looking through them all instead made each of a
+    /// million links to a name ten thousand notes share cost ten thousand.
     fn preferred(&self, candidates: &[NodeIndex]) -> Option<NodeIndex> {
-        if let [only] = candidates {
-            return Some(*only);
-        }
-        candidates.iter().copied().min_by(|&a, &b| {
-            let (a, b) = (&self.graph[a], &self.graph[b]);
-            a.components()
-                .count()
-                .cmp(&b.components().count())
-                .then_with(|| a.cmp(b))
-        })
+        candidates.first().copied()
     }
 
     /// Every note, in the order of [`Self::all_files`], and each link from
@@ -1118,13 +1110,45 @@ fn stem_key(path: &Path) -> Option<String> {
         .map(turbovault_core::fold_link_name)
 }
 
-/// Every trailing part of a path, shortest first: `[a, b, note]` as `note`,
-/// `b/note` and `a/b/note`. The last is the whole path.
+/// The most trailing parts of a path a link can name a note by, besides
+/// the whole path: `[[a/b/note]]` is three.
+///
+/// Each trailing part is a key of its own, so indexing every one cost a note
+/// `d` folders deep `d` keys of up to `d` names each: memory that grew with
+/// the square of the depth, whatever the note held. Nobody qualifies a link
+/// with more than a few folders, and the whole path is always a key.
+pub const MAX_LINK_PATH_PARTS: usize = 16;
+
+/// Every trailing part of a path, shortest first, up to
+/// [`MAX_LINK_PATH_PARTS`] of them, then the whole path: `[a, b, note]` as
+/// `note`, `b/note` and `a/b/note`. The last is always the whole path.
 fn suffix_keys(parts: &[String]) -> Vec<String> {
-    (0..parts.len())
+    let mut keys: Vec<String> = (parts.len().saturating_sub(MAX_LINK_PATH_PARTS)..parts.len())
         .rev()
         .map(|from| parts[from..].join("/"))
-        .collect()
+        .collect();
+    if parts.len() > MAX_LINK_PATH_PARTS {
+        keys.push(parts.join("/"));
+    }
+    keys
+}
+
+/// Add `idx` to the notes under `key`, in the order
+/// [`LinkGraph::preferred`] ranks them: fewest folders first, then by path.
+fn insert_ranked(
+    graph: &StableDiGraph<PathBuf, Link>,
+    map: &mut HashMap<String, Vec<NodeIndex>>,
+    key: String,
+    idx: NodeIndex,
+) {
+    let rank = |node: NodeIndex| {
+        let path = &graph[node];
+        (path.components().count(), path)
+    };
+    let indices = map.entry(key).or_default();
+    let new = rank(idx);
+    let at = indices.partition_point(|&other| rank(other) < new);
+    indices.insert(at, idx);
 }
 
 /// Remove `idx` from the entry for `key`, and the entry once it is empty.

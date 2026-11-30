@@ -761,7 +761,7 @@ async fn add_vault_asks_before_it_gives_access_to_a_folder() {
         requests[0].1["message"]
             .as_str()
             .unwrap()
-            .contains(&*other.path().to_string_lossy())
+            .contains(&*dunce::canonicalize(other.path()).unwrap().to_string_lossy())
     );
 }
 

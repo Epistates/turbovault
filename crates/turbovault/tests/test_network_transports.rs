@@ -29,13 +29,23 @@ type Stopped = Arc<OnceLock<String>>;
 /// (a port taken between `free_port` and the bind, say) fails the test with
 /// its own error instead of a connect timeout.
 fn serve(transport: turbomcp::Transport) -> Stopped {
+    serve_with(
+        transport,
+        turbomcp::ServerConfig::builder()
+            .protocol(ProtocolConfig::multi_version())
+            .build(),
+    )
+}
+
+/// [`serve`] with `config`, as the CLI passes the WebSocket transport.
+fn serve_with(transport: turbomcp::Transport, config: turbomcp::ServerConfig) -> Stopped {
     let stopped: Stopped = Arc::default();
     let record = stopped.clone();
     let server = ObsidianMcpServer::new().expect("server");
     tokio::spawn(async move {
         let outcome = server
             .builder()
-            .with_protocol(ProtocolConfig::multi_version())
+            .with_config(config)
             .transport(transport)
             .serve()
             .await;
@@ -132,9 +142,25 @@ async fn http_serves_an_mcp_session() {
 #[cfg(feature = "tcp")]
 #[tokio::test]
 async fn tcp_serves_an_mcp_session() {
-    let (addr, stopped) =
-        start_on_free_port(|port| serve(turbomcp::Transport::tcp(format!("127.0.0.1:{port}"))))
-            .await;
+    // Served the way the CLI serves it, with TurboVault's own accept loop.
+    let (addr, stopped) = start_on_free_port(|port| {
+        let stopped: Stopped = Arc::default();
+        let record = stopped.clone();
+        let server = ObsidianMcpServer::new().expect("server");
+        tokio::spawn(async move {
+            let config = turbomcp::ServerConfig::builder()
+                .protocol(ProtocolConfig::multi_version())
+                .build();
+            let outcome =
+                turbovault::tcp::serve(server, &format!("127.0.0.1:{port}"), config).await;
+            let _ = record.set(match outcome {
+                Ok(()) => "serve() returned".to_string(),
+                Err(error) => format!("serve() failed: {error}"),
+            });
+        });
+        stopped
+    })
+    .await;
 
     let client = connect_when_ready(&stopped, || {
         let addr = addr.clone();
@@ -155,8 +181,13 @@ async fn websocket_serves_an_mcp_session() {
         WebSocketBidirectionalConfig, WebSocketBidirectionalTransport,
     };
 
+    // With the origin policy the CLI serves it with: a client that sends
+    // no Origin, as this one, is not a browser.
     let (addr, stopped) = start_on_free_port(|port| {
-        serve(turbomcp::Transport::websocket(format!("127.0.0.1:{port}")))
+        serve_with(
+            turbomcp::Transport::websocket(format!("127.0.0.1:{port}")),
+            turbovault::security::websocket_server_config(&Default::default()),
+        )
     })
     .await;
 
@@ -219,6 +250,12 @@ async fn http_bearer_auth_refuses_requests_without_the_token() {
     let dir = tempfile::TempDir::new().unwrap();
     let token_file = dir.path().join("tokens");
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
+    // A token file other users can open is refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let settings = SecuritySettings {
         auth: AuthSettings {
             mode: AuthMode::Bearer,

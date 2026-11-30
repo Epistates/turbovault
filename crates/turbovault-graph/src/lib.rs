@@ -123,7 +123,7 @@ pub mod graph;
 pub mod health;
 
 pub use centrality::{Centrality, EXACT_CENTRALITY_LIMIT, NoteCentrality};
-pub use graph::{GraphStats, LinkGraph};
+pub use graph::{GraphStats, LinkGraph, MAX_LINK_PATH_PARTS};
 pub use health::{AnalysisConfig, BrokenLink, HealthAnalyzer, HealthCounts, HealthReport};
 
 /// The graph types, for a glob import.

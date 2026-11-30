@@ -34,7 +34,7 @@ default = []
 # Individual transports - add what you need (STDIO is always built in)
 http = ["turbomcp/http", "turbomcp/auth"]    # Add HTTP server support, with bearer/JWT authorization
 websocket = ["turbomcp/websocket"]           # Add WebSocket support (~200 KB)
-tcp = ["turbomcp/tcp"]                       # Add TCP server support (~100 KB)
+tcp = ["turbomcp/tcp", "tokio/net"]          # Add TCP server support (~100 KB)
 unix = ["turbomcp/unix"]                     # Add Unix socket support (~100 KB) [Unix-only]
 
 # SQL frontmatter queries (GlueSQL)
@@ -88,6 +88,7 @@ turbomcp-types = { workspace = true }
 schemars = { workspace = true }
 chrono = { workspace = true }
 shellexpand = { workspace = true }
+dunce = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 serde = { workspace = true }

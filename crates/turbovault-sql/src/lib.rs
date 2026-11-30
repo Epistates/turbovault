@@ -32,5 +32,9 @@
 
 mod convert;
 mod engine;
+mod generators;
 
-pub use engine::{FrontmatterSqlEngine, MAX_RESULT_ROWS, QUERY_TIMEOUT, SqlSession};
+pub use engine::{
+    FrontmatterSqlEngine, MAX_RESULT_ROWS, MAX_SQL_EXPRESSION_DEPTH, QUERY_TIMEOUT, SqlSession,
+};
+pub use generators::{MAX_GENERATED_TEXT, MAX_SERIES_ROWS};

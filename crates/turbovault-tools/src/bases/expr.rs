@@ -167,11 +167,34 @@ pub(crate) fn property_id(id: &str) -> Expr {
     )
 }
 
+/// The deepest an expression may nest: parentheses, calls, indexes and
+/// unary operators inside one another, and the operands of a chain such as
+/// `a + b + c`, which nests one level per operator.
+///
+/// Parsing and evaluating an expression recurse once per level, and a
+/// `.base` file is vault content, so without a bound a few hundred
+/// parentheses overflowed the stack, and that ends the whole server.
+pub(crate) const MAX_EXPRESSION_DEPTH: usize = 64;
+
+fn too_deep(source: &str) -> String {
+    format!(
+        "{source:?} nests more than {MAX_EXPRESSION_DEPTH} levels deep, the limit for a Bases expression"
+    )
+}
+
 /// Parse `source` into an expression.
 pub(crate) fn parse(source: &str) -> Result<Expr, String> {
     let tokens = lex(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
-    let expr = parser.or()?;
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        nesting: 0,
+        depth: 0,
+    };
+    let expr = parser.or().map_err(|error| match error {
+        ParseError::TooDeep => too_deep(source),
+        ParseError::Invalid(message) => message,
+    })?;
     match parser.peek() {
         None => Ok(expr),
         Some(token) => Err(format!("unexpected {token} in {source:?}")),
@@ -331,9 +354,48 @@ fn lex(source: &str) -> Result<Vec<Token>, String> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// How many parse calls are open inside one another, for the stack.
+    nesting: usize,
+    /// The depth of the tree the last parse call returned.
+    depth: usize,
 }
 
+enum ParseError {
+    /// Past [`MAX_EXPRESSION_DEPTH`].
+    TooDeep,
+    Invalid(String),
+}
+
+impl From<String> for ParseError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+type Parsed<T> = Result<T, ParseError>;
+
 impl Parser {
+    /// Note that the tree about to be returned is `depth` deep.
+    fn reached(&mut self, depth: usize) -> Parsed<()> {
+        if depth > MAX_EXPRESSION_DEPTH {
+            return Err(ParseError::TooDeep);
+        }
+        self.depth = depth;
+        Ok(())
+    }
+
+    /// Parse with `parse` one level further in, refusing past the limit
+    /// before the stack grows any further.
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
+        if self.nesting >= MAX_EXPRESSION_DEPTH {
+            return Err(ParseError::TooDeep);
+        }
+        self.nesting += 1;
+        let parsed = parse(self);
+        self.nesting -= 1;
+        parsed
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -347,51 +409,55 @@ impl Parser {
         }
     }
 
-    fn expect(&mut self, op: &str) -> Result<(), String> {
+    fn expect(&mut self, op: &str) -> Parsed<()> {
         if self.eat(op) {
             Ok(())
         } else {
-            Err(match self.peek() {
+            Err(ParseError::Invalid(match self.peek() {
                 Some(token) => format!("expected {op:?} but found {token}"),
                 None => format!("expected {op:?} at the end"),
-            })
+            }))
         }
     }
 
     fn binary(
         &mut self,
         ops: &[(&str, BinaryOp)],
-        next: fn(&mut Self) -> Result<Expr, String>,
-    ) -> Result<Expr, String> {
+        next: fn(&mut Self) -> Parsed<Expr>,
+    ) -> Parsed<Expr> {
         let mut left = next(self)?;
+        let mut depth = self.depth;
         'outer: loop {
             for (text, op) in ops {
                 if self.eat(text) {
                     let right = next(self)?;
+                    depth = 1 + depth.max(self.depth);
+                    self.reached(depth)?;
                     left = Expr::Binary(*op, Box::new(left), Box::new(right));
                     continue 'outer;
                 }
             }
+            self.depth = depth;
             return Ok(left);
         }
     }
 
-    fn or(&mut self) -> Result<Expr, String> {
+    fn or(&mut self) -> Parsed<Expr> {
         self.binary(&[("||", BinaryOp::Or)], Self::and)
     }
 
-    fn and(&mut self) -> Result<Expr, String> {
+    fn and(&mut self) -> Parsed<Expr> {
         self.binary(&[("&&", BinaryOp::And)], Self::equality)
     }
 
-    fn equality(&mut self) -> Result<Expr, String> {
+    fn equality(&mut self) -> Parsed<Expr> {
         self.binary(
             &[("==", BinaryOp::Eq), ("!=", BinaryOp::Ne)],
             Self::comparison,
         )
     }
 
-    fn comparison(&mut self) -> Result<Expr, String> {
+    fn comparison(&mut self) -> Parsed<Expr> {
         self.binary(
             &[
                 ("<=", BinaryOp::Le),
@@ -403,14 +469,14 @@ impl Parser {
         )
     }
 
-    fn additive(&mut self) -> Result<Expr, String> {
+    fn additive(&mut self) -> Parsed<Expr> {
         self.binary(
             &[("+", BinaryOp::Add), ("-", BinaryOp::Sub)],
             Self::multiplicative,
         )
     }
 
-    fn multiplicative(&mut self) -> Result<Expr, String> {
+    fn multiplicative(&mut self) -> Parsed<Expr> {
         self.binary(
             &[
                 ("*", BinaryOp::Mul),
@@ -421,33 +487,39 @@ impl Parser {
         )
     }
 
-    fn unary(&mut self) -> Result<Expr, String> {
-        if self.eat("!") {
-            return Ok(Expr::Unary(UnaryOp::Not, Box::new(self.unary()?)));
-        }
-        if self.eat("-") {
-            return Ok(Expr::Unary(UnaryOp::Neg, Box::new(self.unary()?)));
+    fn unary(&mut self) -> Parsed<Expr> {
+        for (text, op) in [("!", UnaryOp::Not), ("-", UnaryOp::Neg)] {
+            if self.eat(text) {
+                let inner = self.nested(Self::unary)?;
+                self.reached(self.depth + 1)?;
+                return Ok(Expr::Unary(op, Box::new(inner)));
+            }
         }
         self.postfix()
     }
 
-    fn args(&mut self) -> Result<Vec<Expr>, String> {
+    /// A call's arguments, after its `(`; `self.depth` is the deepest one's.
+    fn args(&mut self) -> Parsed<Vec<Expr>> {
         let mut args = Vec::new();
-        if self.eat(")") {
-            return Ok(args);
-        }
-        loop {
-            args.push(self.or()?);
-            if self.eat(")") {
-                return Ok(args);
+        let mut depth = 0;
+        if !self.eat(")") {
+            loop {
+                args.push(self.nested(Self::or)?);
+                depth = depth.max(self.depth);
+                if self.eat(")") {
+                    break;
+                }
+                self.expect(",")?;
             }
-            self.expect(",")?;
         }
+        self.depth = depth;
+        Ok(args)
     }
 
-    fn postfix(&mut self) -> Result<Expr, String> {
+    fn postfix(&mut self) -> Parsed<Expr> {
         let mut expr = self.primary()?;
         loop {
+            let depth = self.depth;
             if self.eat(".") {
                 let name = match self.tokens.get(self.pos).cloned() {
                     Some(Token::Ident(name)) => {
@@ -455,47 +527,57 @@ impl Parser {
                         name
                     }
                     other => {
-                        return Err(match other {
+                        return Err(ParseError::Invalid(match other {
                             Some(token) => format!("expected a name after \".\" but found {token}"),
                             None => "expected a name after \".\"".to_string(),
-                        });
+                        }));
                     }
                 };
                 if self.eat("(") {
+                    let args = self.args()?;
+                    self.reached(1 + depth.max(self.depth))?;
                     expr = Expr::Call {
                         target: Some(Box::new(expr)),
                         name,
-                        args: self.args()?,
+                        args,
                     };
                 } else {
+                    self.reached(depth + 1)?;
                     expr = Expr::Member(Box::new(expr), name);
                 }
             } else if self.eat("[") {
-                let index = self.or()?;
+                let index = self.nested(Self::or)?;
                 self.expect("]")?;
+                self.reached(1 + depth.max(self.depth))?;
                 expr = Expr::Index(Box::new(expr), Box::new(index));
             } else if self.eat("(") {
                 let Expr::Ident(name) = expr else {
-                    return Err("only a function name can be called".to_string());
+                    return Err(ParseError::Invalid(
+                        "only a function name can be called".to_string(),
+                    ));
                 };
+                let args = self.args()?;
+                self.reached(1 + depth.max(self.depth))?;
                 expr = Expr::Call {
                     target: None,
                     name,
-                    args: self.args()?,
+                    args,
                 };
             } else {
+                self.depth = depth;
                 return Ok(expr);
             }
         }
     }
 
-    fn primary(&mut self) -> Result<Expr, String> {
+    fn primary(&mut self) -> Parsed<Expr> {
         let token = self
             .tokens
             .get(self.pos)
             .cloned()
             .ok_or_else(|| "the expression ends too soon".to_string())?;
         self.pos += 1;
+        self.depth = 1;
         match token {
             Token::Number(n) => Ok(Expr::Number(n)),
             Token::Str(s) => Ok(Expr::Str(s)),
@@ -506,7 +588,7 @@ impl Parser {
                 _ => Expr::Ident(name),
             }),
             Token::Op("(") => {
-                let inner = self.or()?;
+                let inner = self.nested(Self::or)?;
                 self.expect(")")?;
                 Ok(inner)
             }
@@ -521,7 +603,7 @@ impl Parser {
                 }
                 Ok(Expr::List(items))
             }
-            Token::Op(op) => Err(format!("unexpected {op:?}")),
+            Token::Op(op) => Err(ParseError::Invalid(format!("unexpected {op:?}"))),
         }
     }
 }

@@ -11,12 +11,19 @@
 //! 16k unclosed brackets take a quarter of a second to reject and 64k take
 //! several. Nothing a person writes in frontmatter comes close to either
 //! limit below, so a block past them is refused before a parser sees it.
-//! Alias expansion ("billion laughs") is already capped by the YAML parser.
+//!
+//! Aliases are the other cost. Each `*name` repeats the value its anchor
+//! names, so a few kilobytes of anchors and aliases can stand for millions
+//! of values, and the YAML parser's own repetition limit grows with the
+//! document. Frontmatter that holds an alias is counted first, value by
+//! value without building anything, and refused once it passes
+//! [`MAX_FRONTMATTER_VALUES`].
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned, DeserializeSeed, Visitor};
 
 /// The largest frontmatter block that is parsed, in bytes.
 pub const MAX_FRONTMATTER_BYTES: usize = 256 * 1024;
@@ -24,9 +31,14 @@ pub const MAX_FRONTMATTER_BYTES: usize = 256 * 1024;
 /// The deepest `[` / `{` nesting that is parsed.
 pub const MAX_FRONTMATTER_DEPTH: usize = 64;
 
+/// The most values (scalars, keys, lists and maps) YAML frontmatter may
+/// stand for once its aliases are expanded.
+pub const MAX_FRONTMATTER_VALUES: usize = 100_000;
+
 /// Parse a frontmatter block (the YAML between the `---` fences) into `T`,
 /// refusing one that exceeds [`MAX_FRONTMATTER_BYTES`] or
-/// [`MAX_FRONTMATTER_DEPTH`] before it reaches the YAML parser.
+/// [`MAX_FRONTMATTER_DEPTH`] before it reaches the YAML parser, and one whose
+/// aliases expand it past [`MAX_FRONTMATTER_VALUES`].
 ///
 /// Every place that parses frontmatter should come through here.
 pub fn parse_frontmatter_yaml<T: DeserializeOwned>(yaml: &str) -> Result<T, String> {
@@ -42,7 +54,130 @@ pub fn parse_frontmatter_yaml<T: DeserializeOwned>(yaml: &str) -> Result<T, Stri
             "frontmatter nests {depth} levels deep, over the limit of {MAX_FRONTMATTER_DEPTH}"
         ));
     }
+    // An alias is written `*name`; without a `*` there is nothing to expand,
+    // and the count would only repeat the parse.
+    if yaml.contains('*') {
+        let mut counted = 0;
+        ValueCount {
+            counted: &mut counted,
+        }
+        .deserialize(yaml_serde::Deserializer::from_str(yaml))
+        .map_err(|e| e.to_string())?;
+    }
     yaml_serde::from_str(yaml).map_err(|e| e.to_string())
+}
+
+/// Counts the values a YAML document stands for, aliases expanded, and
+/// fails once the count passes [`MAX_FRONTMATTER_VALUES`]. It keeps nothing,
+/// so the count costs time in proportion to the limit and no memory.
+struct ValueCount<'a> {
+    counted: &'a mut usize,
+}
+
+impl ValueCount<'_> {
+    fn add<E: de::Error>(&mut self) -> Result<(), E> {
+        *self.counted += 1;
+        if *self.counted > MAX_FRONTMATTER_VALUES {
+            return Err(E::custom(format!(
+                "frontmatter aliases expand it to more than {MAX_FRONTMATTER_VALUES} values"
+            )));
+        }
+        Ok(())
+    }
+
+    fn reborrow(&mut self) -> ValueCount<'_> {
+        ValueCount {
+            counted: self.counted,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ValueCount<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ValueCount<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: de::Error>(mut self, _: bool) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_i64<E: de::Error>(mut self, _: i64) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_i128<E: de::Error>(mut self, _: i128) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_u64<E: de::Error>(mut self, _: u64) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_u128<E: de::Error>(mut self, _: u128) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_f64<E: de::Error>(mut self, _: f64) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_str<E: de::Error>(mut self, _: &str) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_bytes<E: de::Error>(mut self, _: &[u8]) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_unit<E: de::Error>(mut self) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_none<E: de::Error>(mut self) -> Result<(), E> {
+        self.add()
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_newtype_struct<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(mut self, mut items: A) -> Result<(), A::Error> {
+        self.add()?;
+        while items.next_element_seed(self.reborrow())?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(mut self, mut entries: A) -> Result<(), A::Error> {
+        self.add()?;
+        while entries.next_key_seed(self.reborrow())?.is_some() {
+            entries.next_value_seed(self.reborrow())?;
+        }
+        Ok(())
+    }
+
+    /// A tagged value (`!tag value`): the tag is a name, the value counts.
+    fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
+        use de::VariantAccess;
+        let (_tag, variant) = data.variant::<de::IgnoredAny>()?;
+        variant.newtype_variant_seed(self)
+    }
 }
 
 /// Parse a TOML front matter block (the text between the `+++` fences) into

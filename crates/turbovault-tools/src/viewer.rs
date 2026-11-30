@@ -83,6 +83,22 @@ impl ViewerTools {
         Self { manager }
     }
 
+    /// Whether `content` is a page [`Self::generate`] wrote, and so may be
+    /// replaced by a newer one without losing anything a person wrote.
+    /// Pages carry a `generator` tag in their head; pages from before it
+    /// are known by their doctype and title.
+    pub fn is_visualization(content: &str) -> bool {
+        let mut cut = content.len().min(4096);
+        while !content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let head = &content[..cut];
+        head.contains("<meta name=\"generator\" content=\"TurboVault visualize\">")
+            || (head.starts_with("<!DOCTYPE html>")
+                && head.contains(" — TurboVault</title>")
+                && content.contains("cytoscape"))
+    }
+
     /// Build the visualization payload and render it to a self-contained HTML
     /// document. Returns `(html, summary)`.
     pub async fn generate(&self, name: Option<&str>) -> Result<(String, VisualizationResult)> {
@@ -189,11 +205,29 @@ impl ViewerTools {
 }
 
 /// Render the self-contained HTML document around the embedded JSON payload.
+///
+/// The placeholders are filled in one pass over the template, so text put in
+/// for one is never read again for the other: a name of `{{DATA}}` is a name.
 fn render_html(name: &str, json_data: &str) -> String {
     let safe_name = html_escape(name);
-    TEMPLATE
-        .replace("{{NAME}}", &safe_name)
-        .replace("{{DATA}}", json_data)
+    let mut html = String::with_capacity(TEMPLATE.len() + json_data.len() + 2 * safe_name.len());
+    let mut rest = TEMPLATE;
+    while let Some(at) = rest.find("{{") {
+        html.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(after) = tail.strip_prefix("{{NAME}}") {
+            html.push_str(&safe_name);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("{{DATA}}") {
+            html.push_str(json_data);
+            rest = after;
+        } else {
+            html.push_str("{{");
+            rest = &tail[2..];
+        }
+    }
+    html.push_str(rest);
+    html
 }
 
 /// Minimal HTML-escape for text interpolated into markup (not the JSON blob).
@@ -210,6 +244,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="TurboVault visualize">
 <title>{{NAME}} — TurboVault</title>
 <script src="https://cdn.jsdelivr.net/npm/cytoscape@3.30.2/dist/cytoscape.min.js" integrity="sha384-IWROdLKRsN1UuJywMlWl7/blXQ8GEooN2n7dzTxfEPd7ybYIKCUJ2Ol/1Gpf3YV4" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked@13.0.3/marked.min.js" integrity="sha384-YTBHtsL8yVTHcLakYNyrOfK3K+QQcXiECuaALJ+3j7Mo681Rtzadt8NR6WrZH+eQ" crossorigin="anonymous"></script>

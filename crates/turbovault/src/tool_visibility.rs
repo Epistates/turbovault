@@ -163,6 +163,23 @@ impl ToolVisibilitySettings {
         }
     }
 
+    /// Wrap `server` in a visibility layer with these rules, as
+    /// [`Self::apply_to_layer`] does, and stop serving notes as resources
+    /// when the rules keep clients from calling `read_note`: a resource read
+    /// is the same read by another name.
+    pub fn apply_to_server(
+        self,
+        server: crate::ObsidianMcpServer,
+    ) -> VisibilityLayer<crate::ObsidianMcpServer> {
+        let reads_notes = server
+            .list_tools()
+            .iter()
+            .find(|tool| tool.name == "read_note")
+            .is_some_and(|tool| self.permits_call(tool));
+        server.set_serve_note_resources(reads_notes);
+        self.apply_to_layer(VisibilityLayer::new(server))
+    }
+
     /// Convert name-based settings to TurboMCP's `VisibilityConfig`.
     ///
     /// Tag rules are not represented in `VisibilityConfig`; use `apply_to_layer`
@@ -196,6 +213,37 @@ impl ToolVisibilitySettings {
         }
 
         config
+    }
+
+    /// Whether a client may call `tool` under these rules, as the visibility
+    /// layer decides it: it is in `allowed` when that is set, not in
+    /// `disabled`, carries none of `disabled_tags`, and with
+    /// `require_read_only` is annotated read-only and not destructive. A
+    /// hidden tool is still callable.
+    pub fn permits_call(&self, tool: &turbomcp::Tool) -> bool {
+        if !self.allowed.is_empty() && !self.allowed.contains(&tool.name) {
+            return false;
+        }
+        if self.disabled.contains(&tool.name) {
+            return false;
+        }
+        if self.require_read_only
+            && !tool.annotations.as_ref().is_some_and(|annotations| {
+                annotations.read_only_hint == Some(true)
+                    && annotations.destructive_hint != Some(true)
+            })
+        {
+            return false;
+        }
+        let tags = tool
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("tags"))
+            .and_then(serde_json::Value::as_array);
+        !tags.into_iter().flatten().any(|tag| {
+            tag.as_str()
+                .is_some_and(|tag| self.disabled_tags.iter().any(|disabled| disabled == tag))
+        })
     }
 
     /// Whether an allow, hide, disable, tag or read-only rule is set; `show_advanced_tools` doesn't count.

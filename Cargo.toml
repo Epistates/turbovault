@@ -111,10 +111,13 @@ similar = { version = "3.2", features = ["inline"] }  # mitsuhiko's diff lib (us
 strsim = "0.11"           # Levenshtein distance for fuzzy matching (if similar insufficient)
 sha2 = "0.11"             # SHA-256 hashing for content validation
 unicode-normalization = "0.1.26"  # Unicode NFC normalization
+unicase = "2.10"                  # Unicode full case folding (protected folder names)
 
 # Path handling & Security
 shellexpand = "3.1"       # Shell-like expansions (tilde, env vars) - battle-tested
 soft-canonicalize = "0.5" # Follows symlinks through paths that do not exist yet
+dunce = "1.0"             # Canonical paths without the Windows \\?\ prefix, for showing to people
+libc = "0.2"              # O_NOFOLLOW and O_NONBLOCK for opens that must not follow a symlink (Unix)
 
 # Git write substrate (libgit2 bindings; vendored libgit2 -> needs cmake + cc at build)
 git2 = "0.21"             # in-memory index, blob/tree/commit plumbing, ref CAS via Transaction

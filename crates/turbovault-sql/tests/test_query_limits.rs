@@ -64,5 +64,11 @@ async fn results_are_capped() {
     let rows = result["result"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), MAX_RESULT_ROWS, "{}", result["result"]["count"]);
     assert_eq!(result["result"]["truncated"], true);
-    assert_eq!(result["result"]["total_rows"], 1600);
+    // The query is held to one row past the cap, so the full count of a
+    // result that reaches it is never built, and not reported.
+    assert!(
+        result["result"].get("total_rows").is_none(),
+        "{}",
+        result["result"]
+    );
 }

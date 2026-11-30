@@ -4,7 +4,7 @@
 No. A vault is a folder of Markdown files; TurboVault works on the folder directly. Obsidian can stay open on it at the same time, and TurboVault picks up its edits.
 
 **Will it change my notes without asking?**
-Only through write tools, and every write that replaces a note is held to the hash from the agent's last read, so it can't overwrite an edit you made since. Deleting a note, a move that replaces one, a forced rollback, a batch that does either, and adding a vault ask you to confirm when your client supports it. For no writes at all, run with `--profile read-only`, or set `allowed_operations: read` on a vault.
+Only through write tools, and every write that replaces a note is held to the hash from the agent's last read, so it can't overwrite an edit you made since. Deleting a note, replacing one (a move onto it, a blind write, a regenerated index), a rollback that deletes a note or discards later changes, a batch that does any of these, and adding a vault ask you to confirm when your client supports it. For no writes at all, run with `--profile read-only`, or set `allowed_operations: read` on a vault.
 
 **Can I undo a change?**
 Yes. `audit_log` lists the changes, newest first, and `rollback_note` undoes one: it puts a note back as it was before, moves a moved note back, or removes a note that was created. `rollback_preview` shows what it would do first. A batch, or a write that changed several notes (a move and the links it rewrote), is undone in one step by passing its `transaction_id` (batch_execute returns it, and every audit entry carries it). A rollback refuses when a note changed since, so it never quietly discards a later edit; pass `force` to roll back anyway. A rollback is recorded too, so it can be undone.

@@ -69,8 +69,8 @@ pub struct SecuritySettings {
     pub auth: AuthSettings,
     /// HTTP rate limit.
     pub rate_limit: Option<RateLimitSettings>,
-    /// Browser origins the HTTP transport accepts. A page served from
-    /// localhost is admitted only when its origin is listed.
+    /// Browser origins the HTTP and WebSocket transports accept. A page
+    /// served from localhost is admitted only when its origin is listed.
     pub allowed_origins: Vec<String>,
     /// Reverse proxies whose forwarded client address headers are trusted.
     pub trusted_proxies: Vec<String>,
@@ -247,9 +247,31 @@ pub fn expand_operator_path(path: &Path) -> Result<PathBuf, String> {
 /// Read static bearer tokens from `path`: one per line, blank lines and
 /// lines starting with `#` ignored. Each must be at least
 /// [`MIN_BEARER_TOKEN_LENGTH`] characters.
+///
+/// On Unix the file must be private to its owner: a file other users can
+/// read gives them a token, and one they can write lets them add their own,
+/// so a group- or world-accessible one is refused.
 pub fn read_bearer_tokens(path: &Path) -> Result<Vec<String>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read token file {}: {error}", path.display()))?;
+    use std::io::Read;
+
+    let cannot_read =
+        |error: std::io::Error| format!("cannot read token file {}: {error}", path.display());
+    let mut file = std::fs::File::open(path).map_err(cannot_read)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().map_err(cannot_read)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "token file {} can be opened by other users (mode {mode:03o}). \
+                 Make it private to the user the server runs as: chmod 600 {}",
+                path.display(),
+                path.display()
+            ));
+        }
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(cannot_read)?;
     parse_bearer_tokens(&text).map_err(|error| format!("token file {}: {error}", path.display()))
 }
 
@@ -497,6 +519,31 @@ pub fn http_server_config(
         ),
     }
     Ok(builder.build())
+}
+
+/// The server configuration the WebSocket transport is served with: the
+/// browser origins it admits.
+///
+/// A browser lets any page open a WebSocket to a local port and read what
+/// comes back, so unlike HTTP, which keeps a page from reading replies with
+/// CORS, a page served from another local port (a development server, an
+/// app's web interface) must not count as trusted for being on localhost.
+/// Only the origins in `allowed_origins` are admitted. A client that sends
+/// no `Origin` at all is not a browser; it is admitted from loopback, and
+/// from elsewhere only with `allow_unauthenticated_network`, since the
+/// WebSocket transport has no authorization of its own.
+#[cfg(feature = "websocket")]
+pub fn websocket_server_config(security: &SecuritySettings) -> turbomcp_server::ServerConfig {
+    turbomcp_server::ServerConfig::builder()
+        .protocol(turbomcp::ProtocolConfig::multi_version())
+        .origin_validation(turbomcp_server::OriginValidationConfig {
+            allowed_origins: security.allowed_origins.iter().cloned().collect(),
+            allow_localhost: false,
+            trusted_proxies: security.trusted_proxies.clone(),
+            allow_missing_origin: security.allow_unauthenticated_network,
+            ..turbomcp_server::OriginValidationConfig::default()
+        })
+        .build()
 }
 
 #[cfg(feature = "http")]

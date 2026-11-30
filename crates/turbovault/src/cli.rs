@@ -7,7 +7,7 @@ use crate::tool_visibility::{
 use clap::Parser;
 use std::path::PathBuf;
 use turbomcp::telemetry::TelemetryConfig;
-use turbomcp::{McpServerExt, ProtocolConfig, VisibilityLayer};
+use turbomcp::{McpServerExt, ProtocolConfig};
 use turbovault_core::ConfigProfile;
 use turbovault_core::config::{VaultGitConfig, WriteBackend};
 use turbovault_tools::{
@@ -127,8 +127,9 @@ pub struct Args {
     #[arg(long, env = "TURBOVAULT_RATE_LIMIT_WINDOW_SECS")]
     rate_limit_window_secs: Option<u64>,
 
-    /// Comma-separated browser origins the HTTP transport accepts. A page
-    /// served from localhost is admitted only when its origin is listed.
+    /// Comma-separated browser origins the HTTP and WebSocket transports
+    /// accept. A page served from localhost is admitted only when its origin
+    /// is listed.
     #[arg(long, value_delimiter = ',', env = "TURBOVAULT_ALLOWED_ORIGINS")]
     allowed_origins: Vec<String>,
 
@@ -418,7 +419,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let server = tool_visibility.apply_to_layer(VisibilityLayer::new(server));
+    let server = tool_visibility.apply_to_server(server);
     // Results suggest only tools the client is shown.
     shutdown_handle.set_listed_tools(
         turbomcp::McpHandler::list_tools(&server)
@@ -455,7 +456,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("Output format: {:?}", output_format);
             server
                 .builder()
-                .with_protocol(ProtocolConfig::multi_version())
+                .with_config(crate::security::websocket_server_config(&security))
                 .transport(turbomcp::Transport::websocket(&addr))
                 .serve()
                 .await?;
@@ -465,12 +466,12 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let addr = format!("{}:{}", args.host, args.port);
             tracing::info!("Running TCP server on {}", addr);
             tracing::info!("Output format: {:?}", output_format);
-            server
-                .builder()
-                .with_protocol(ProtocolConfig::multi_version())
-                .transport(turbomcp::Transport::tcp(&addr))
-                .serve()
-                .await?;
+            // TurboVault's own accept loop, which refuses a web page's
+            // request before any of it is read as a message.
+            let config = turbomcp_server::ServerConfig::builder()
+                .protocol(ProtocolConfig::multi_version())
+                .build();
+            crate::tcp::serve(server, &addr, config).await?;
         }
         #[cfg(feature = "unix")]
         "unix" => {

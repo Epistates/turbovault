@@ -419,7 +419,10 @@ async fn every_tool_result_matches_its_output_schema() {
             json!({"text": "Checked output schemas."}),
         )
         .await;
-    checked.call("visualize", json!({})).await;
+    // Into the vault, so the test writes nothing outside its temp folder.
+    checked
+        .call("visualize", json!({"output": "viz.html"}))
+        .await;
     for report in ["health", "broken_links", "stats", "analysis"] {
         checked
             .call("export", json!({"report": report, "format": "json"}))

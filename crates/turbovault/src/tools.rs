@@ -845,6 +845,11 @@ impl<'a> Stages<'a> {
     }
 }
 
+/// The most notes a confirmation prompt names. A call that would replace or
+/// remove more is refused when the user would be asked
+/// ([`CoreToolHandler::confirm_paths`]).
+pub(crate) const MAX_CONFIRMED_PATHS: usize = 50;
+
 /// Shared implementation handler used by the focused provider facade.
 #[derive(Clone)]
 pub(super) struct CoreToolHandler {
@@ -891,6 +896,9 @@ pub(super) struct CoreToolHandler {
     /// they are never saved to the registry, which keeps only the vaults
     /// added at runtime.
     configured_vaults: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    /// Notes are listed and served as resources. Off when the client may not
+    /// call read_note, since a resource read is the same read.
+    serve_note_resources: Arc<std::sync::atomic::AtomicBool>,
 }
 
 tokio::task_local! {
@@ -974,6 +982,7 @@ impl CoreToolHandler {
             subscription_sweep: Arc::default(),
             confirm_destructive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             configured_vaults: Arc::default(),
+            serve_note_resources: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 
@@ -991,6 +1000,19 @@ impl CoreToolHandler {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether notes are listed and served as resources. Turn it off when
+    /// tool visibility keeps clients from calling read_note.
+    pub(crate) fn set_serve_note_resources(&self, enabled: bool) {
+        self.serve_note_resources
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether notes are listed and served as resources.
+    pub(crate) fn serves_note_resources(&self) -> bool {
+        self.serve_note_resources
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether destructive calls ask the user first, through the client's
@@ -1011,24 +1033,7 @@ impl CoreToolHandler {
         ctx: &RequestContext,
         action: String,
     ) -> McpResult<()> {
-        if !self
-            .confirm_destructive
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        let Some(session) = ctx.session() else {
-            return Ok(());
-        };
-        let can_ask = matches!(
-            session.client_capabilities().await,
-            Ok(Some(capabilities))
-                if capabilities
-                    .elicitation
-                    .as_ref()
-                    .is_some_and(|elicitation| elicitation.supports_form())
-        );
-        if !can_ask {
+        if !self.asks_to_confirm(ctx).await {
             return Ok(());
         }
         let schema = serde_json::json!({
@@ -1114,6 +1119,58 @@ impl CoreToolHandler {
             ),
         )
         .await
+    }
+
+    /// Whether [`Self::confirm_destructive`] would ask the user: confirmation
+    /// is on and the client supports form elicitation.
+    pub(super) async fn asks_to_confirm(&self, ctx: &RequestContext) -> bool {
+        if !self
+            .confirm_destructive
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(session) = ctx.session() else {
+            return false;
+        };
+        matches!(
+            session.client_capabilities().await,
+            Ok(Some(capabilities))
+                if capabilities
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(|elicitation| elicitation.supports_form())
+        )
+    }
+
+    /// Ask the user to confirm a call that replaces or removes the notes at
+    /// `paths`, naming every one: `action` turns the named list into the
+    /// question. A prompt can't usefully name more than
+    /// [`MAX_CONFIRMED_PATHS`], and naming only some let the one that
+    /// mattered hide past the cut, so a call over that many is refused when
+    /// the user would be asked, with a request to split it.
+    pub(super) async fn confirm_paths(
+        &self,
+        ctx: &RequestContext,
+        paths: &[String],
+        action: impl FnOnce(String) -> String,
+    ) -> McpResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if paths.len() > MAX_CONFIRMED_PATHS && self.asks_to_confirm(ctx).await {
+            return Err(McpError::invalid_params(format!(
+                "This call would replace or remove {} notes, more than the {MAX_CONFIRMED_PATHS} \
+                 a user can be asked to check at once; split it into smaller calls",
+                paths.len()
+            )));
+        }
+        let named = paths
+            .iter()
+            .map(|path| format!("`{path}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.confirm_destructive(ctx, action(named)).await
     }
 
     /// Lifecycle tools that check paths against this server's root policy.
@@ -1398,6 +1455,12 @@ impl CoreToolHandler {
         let vault_path = manager.vault_path().clone();
         match AuditLog::new(&vault_path).await {
             Ok(audit_log) => {
+                // Kept under the cache root, out of the vault's reach, so a
+                // log cut short or replaced in the vault is reported.
+                let audit_log = match turbovault_audit::default_anchor_path(&vault_path) {
+                    Some(anchor) => audit_log.with_anchor(anchor),
+                    None => audit_log,
+                };
                 let audit_log = Arc::new(audit_log);
                 let retention = self
                     .multi_vault_mgr
@@ -1465,6 +1528,21 @@ impl CoreToolHandler {
         self.search_engines.remove(vault_name);
         self.similarity_engines.remove(vault_name);
         self.resource_hub.forget(vault_name);
+    }
+
+    /// `error` with every path under a registered vault written relative to
+    /// it, in its message and its `data.path`, as [`Self::polish_error_result`]
+    /// does for a tool result. For errors that leave the server some other
+    /// way, such as `resources/read`.
+    pub(super) async fn relativize_error(&self, mut error: McpError) -> McpError {
+        let roots = self.vault_roots().await;
+        error.message = relativize_paths(&error.message, &roots);
+        if let Some(data) = error.context.as_mut().and_then(|ctx| ctx.data.as_mut())
+            && let Some(path) = data.get("path").and_then(serde_json::Value::as_str)
+        {
+            data["path"] = serde_json::json!(relativize_paths(path, &roots));
+        }
+        error
     }
 
     /// Finish a failed tool result for the model that reads it. A path under

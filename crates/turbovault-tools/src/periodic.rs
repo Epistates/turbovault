@@ -126,13 +126,15 @@ pub struct PeriodicNote {
 }
 
 /// The settings for `period` in the vault at `root`.
+///
+/// This reads files, so it blocks; [`load_settings`] is the same for async
+/// code.
 pub fn settings(root: &Path, period: Period) -> Result<PeriodSettings> {
-    let config = root.join(".obsidian");
-    let plugin_enabled = read_json(&config.join("community-plugins.json"))?
+    let plugin_enabled = read_json(root, ".obsidian/community-plugins.json")?
         .and_then(|value| value.as_array().cloned())
         .is_some_and(|plugins| plugins.iter().any(|p| p == "periodic-notes"));
     if plugin_enabled
-        && let Some(data) = read_json(&config.join("plugins/periodic-notes/data.json"))?
+        && let Some(data) = read_json(root, ".obsidian/plugins/periodic-notes/data.json")?
         && let Some(entry) = data.get(period.key())
         && entry
             .get("enabled")
@@ -142,7 +144,7 @@ pub fn settings(root: &Path, period: Period) -> Result<PeriodSettings> {
         return Ok(from_entry(entry, period, "periodic-notes"));
     }
     if period == Period::Daily
-        && let Some(entry) = read_json(&config.join("daily-notes.json"))?
+        && let Some(entry) = read_json(root, ".obsidian/daily-notes.json")?
     {
         return Ok(from_entry(&entry, period, "daily-notes"));
     }
@@ -152,6 +154,15 @@ pub fn settings(root: &Path, period: Period) -> Result<PeriodSettings> {
         template: None,
         source: "default",
     })
+}
+
+/// [`settings`], read on the blocking pool so a slow disk doesn't hold up
+/// an async worker.
+pub async fn load_settings(root: &Path, period: Period) -> Result<PeriodSettings> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || settings(&root, period))
+        .await
+        .map_err(|error| Error::Other(format!("settings read task failed: {error}")))?
 }
 
 fn from_entry(entry: &Value, period: Period, source: &'static str) -> PeriodSettings {
@@ -180,41 +191,60 @@ fn from_entry(entry: &Value, period: Period, source: &'static str) -> PeriodSett
     }
 }
 
-/// A JSON settings file, or `None` when there is none. One that exists but
-/// isn't JSON is an error: guessing at defaults would put notes in the
-/// wrong place.
-pub(crate) fn read_json(path: &Path) -> Result<Option<Value>> {
+/// A JSON settings file at `relative` under the vault at `root`, or `None`
+/// when there is none. One that exists but isn't JSON is an error: guessing
+/// at defaults would put notes in the wrong place.
+///
+/// The vault may come from anyone, so only a regular file really inside it
+/// is read: a symlink on the way to it, or at it, is refused rather than
+/// followed, and so is a pipe or device. No more than the size limit (and
+/// one byte to tell) is ever read, whatever size the file reports.
+///
+/// This blocks.
+pub(crate) fn read_json(root: &Path, relative: &str) -> Result<Option<Value>> {
     const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Ok(None);
+    let shown = relative;
+    let refused = |why: &str| {
+        Error::config_error(format!(
+            "cannot read {shown}: {why}. Obsidian's settings are read only from regular \
+             files inside the vault's own .obsidian folder"
+        ))
     };
-    if metadata.len() > MAX_SETTINGS_BYTES {
-        return Err(Error::config_error(format!(
-            "{} is larger than a settings file should be",
-            display_settings(path)
-        )));
+    let mut path = root.to_path_buf();
+    for part in Path::new(relative).components() {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(refused("it is or is inside a symbolic link"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Error::config_error(format!("cannot read {shown}: {error}")));
+            }
+        }
     }
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        Error::config_error(format!("cannot read {}: {error}", display_settings(path)))
-    })?;
+    let bytes = match turbovault_core::safe_fs::read_regular_file(&path, MAX_SETTINGS_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            return Err(Error::config_error(format!(
+                "{shown} is larger than a settings file should be"
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(refused("it is not a regular file"));
+        }
+        Err(error) => return Err(Error::config_error(format!("cannot read {shown}: {error}"))),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::config_error(format!("{shown} is not valid UTF-8")))?;
     if text.trim().is_empty() {
         return Ok(None);
     }
-    serde_json::from_str(&text).map(Some).map_err(|error| {
-        Error::config_error(format!(
-            "{} is not valid JSON: {error}",
-            display_settings(path)
-        ))
-    })
-}
-
-/// A settings path from `.obsidian` on, never the absolute path.
-fn display_settings(path: &Path) -> String {
-    let rendered = turbovault_core::path_to_slash(path);
-    match rendered.find(".obsidian/") {
-        Some(start) => rendered[start..].to_string(),
-        None => rendered,
-    }
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|error| Error::config_error(format!("{shown} is not valid JSON: {error}")))
 }
 
 /// The week rules the vault's settings give moment: the Calendar plugin's
@@ -222,14 +252,13 @@ fn display_settings(path: &Path) -> String {
 /// otherwise moment's `en` rules. A locale this doesn't know the rules of
 /// keeps the `en` ones.
 pub fn week_rules(root: &Path) -> Result<WeekRules> {
-    let config = root.join(".obsidian");
-    let enabled = read_json(&config.join("community-plugins.json"))?
+    let enabled = read_json(root, ".obsidian/community-plugins.json")?
         .and_then(|value| value.as_array().cloned())
         .is_some_and(|plugins| plugins.iter().any(|p| p == "calendar"));
     if !enabled {
         return Ok(WeekRules::US);
     }
-    let Some(data) = read_json(&config.join("plugins/calendar/data.json"))? else {
+    let Some(data) = read_json(root, ".obsidian/plugins/calendar/data.json")? else {
         return Ok(WeekRules::US);
     };
     let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::trim);
@@ -312,8 +341,15 @@ pub async fn get_periodic_note(
     message: &str,
 ) -> Result<PeriodicNote> {
     let root = manager.vault_path().clone();
-    let settings = settings(&root, period)?;
-    let week = week_rules(&root)?;
+    let settings = load_settings(&root, period).await?;
+    // The week rules are read from the vault's settings files too, off the
+    // async workers.
+    let week = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || week_rules(&root))
+            .await
+            .map_err(|error| Error::Other(format!("settings read task failed: {error}")))??
+    };
     let start = period_start_in(period, date, &settings.format, week);
     let path = note_path_in(&settings, start, week)?;
 
@@ -347,13 +383,23 @@ pub async fn get_periodic_note(
                             other => other,
                         },
                     )?;
+                    // The settings are read off the async workers: they are
+                    // files in the vault, read with blocking calls.
+                    let formats = {
+                        let root = root.clone();
+                        tokio::task::spawn_blocking(move || template_formats(&root))
+                            .await
+                            .map_err(|error| {
+                                Error::Other(format!("settings read task failed: {error}"))
+                            })??
+                    };
                     let filling = Filling {
                         period,
                         start,
                         now,
                         path: &note.path,
                         note_format: &note.settings.format,
-                        formats: template_formats(&root)?,
+                        formats,
                         periodic_notes: note.settings.source == "periodic-notes",
                         week,
                     };
@@ -380,9 +426,9 @@ pub async fn get_periodic_note(
     Ok(note)
 }
 
-/// The Templates plugin's `{{date}}` and `{{time}}` formats.
+/// The Templates plugin's `{{date}}` and `{{time}}` formats. This blocks.
 fn template_formats(root: &Path) -> Result<(String, String)> {
-    let settings = read_json(&root.join(".obsidian/templates.json"))?;
+    let settings = read_json(root, ".obsidian/templates.json")?;
     let text = |key: &str, default: &str| {
         settings
             .as_ref()

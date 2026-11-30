@@ -31,7 +31,9 @@ impl Deref for AnalysisProvider {
 /// Response payload for `visualize`.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct VisualizePayload {
-    /// Vault-relative path of the HTML file written.
+    /// Where the page was written: the vault-relative path given as
+    /// `output`, or by default an absolute path under TurboVault's cache
+    /// folder, outside the vault.
     output: String,
     summary: VisualizationResult,
 }
@@ -511,7 +513,7 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
+        description = "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true, and then asks the user to confirm first when the client supports it. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
         title = "Generate OKF Index",
         tags = ["write", "okf"],
         read_only = false,
@@ -539,6 +541,7 @@ impl AnalysisProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the indexes written."
         )]
         commit_message: Option<String>,
+        ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let dry_run = dry_run.unwrap_or(false);
@@ -557,6 +560,28 @@ impl AnalysisProvider {
         request.dry_run = dry_run;
         request.replace_hand_written = replace.unwrap_or(false);
         request.commit_message = commit_message.as_deref();
+        // Replacing an index someone wrote by hand loses their page: a dry
+        // run without `replace` names each one, and the user is asked.
+        if request.replace_hand_written && !dry_run {
+            let mut preview = request;
+            preview.dry_run = true;
+            preview.replace_hand_written = false;
+            let hand_written: Vec<String> = tools
+                .refresh_indexes(&preview)
+                .await
+                .map_err(to_mcp_error)?
+                .indexes
+                .into_iter()
+                .filter(|index| index.status == turbovault_tools::IndexStatus::HandWritten)
+                .map(|index| index.path)
+                .collect();
+            self.confirm_paths(ctx, &hand_written, |named| {
+                format!(
+                    "Replace these hand-written index files in the vault `{vault_name}` with generated indexes: {named}? What they hold now will be lost."
+                )
+            })
+            .await?;
+        }
         let result = tools
             .refresh_indexes(&request)
             .await
@@ -644,7 +669,7 @@ impl AnalysisProvider {
     }
 
     #[tool(
-        description = "Write the vault's link graph as one self-contained HTML page into the vault: an interactive graph of every note, a panel showing each note's rendered text and backlinks, and filtering and search. It opens in any browser with no server; the graph and markdown libraries load from a CDN.",
+        description = "Write the vault's link graph as one self-contained HTML page: an interactive graph of every note, a panel showing each note's rendered text and backlinks, and filtering and search. It opens in any browser with no server; the graph and markdown libraries load from a CDN. By default the page goes under TurboVault's cache folder, outside the vault; give `output` to put it in the vault instead.",
         title = "Visualize Vault",
         tags = ["write", "export", "okf"],
         read_only = false,
@@ -656,7 +681,7 @@ impl AnalysisProvider {
     async fn visualize(
         &self,
         #[description(
-            "Vault-relative path to write the HTML to. Default `viz.html`; an existing file there is replaced."
+            "Vault-relative path to write the HTML to, such as `viz.html`. Omit to write it under TurboVault's cache folder instead. A file already there is replaced only if it is a page visualize wrote."
         )]
         output: Option<String>,
         #[description("Title shown in the page. Default the vault folder's name.")] name: Option<
@@ -675,19 +700,58 @@ impl AnalysisProvider {
             .await
             .map_err(to_mcp_error)?;
 
-        let out_rel = output.unwrap_or_else(|| "viz.html".to_string());
-        let message = self
-            .resolve_commit_message(commit_message, || format!("visualize {out_rel}"))
-            .await?;
-        manager
-            .write_file(
-                std::path::Path::new(&out_rel),
-                &html,
-                Precondition::for_replace(None, true),
-                &message,
-            )
-            .await
-            .map_err(to_mcp_error)?;
+        let output = match output {
+            Some(out_rel) => {
+                // A page visualize wrote is replaced, held to the version
+                // read here. Anything else there is somebody's file.
+                let target = std::path::Path::new(&out_rel);
+                let exists = manager.resolve_path(target).map_err(to_mcp_error)?.exists();
+                let precondition = if exists {
+                    let existing = manager.read_file(target).await.map_err(to_mcp_error)?;
+                    if !ViewerTools::is_visualization(&existing) {
+                        return Err(McpError::invalid_params(format!(
+                            "`{out_rel}` exists and isn't a page visualize wrote, so it was \
+                             left alone; give another output, or omit it to write the page \
+                             outside the vault"
+                        )));
+                    }
+                    Precondition::ExpectBlob(
+                        manager
+                            .hash_bytes(existing.as_bytes())
+                            .map_err(to_mcp_error)?,
+                    )
+                } else {
+                    Precondition::ExpectAbsent
+                };
+                let message = self
+                    .resolve_commit_message(commit_message, || format!("visualize {out_rel}"))
+                    .await?;
+                manager
+                    .write_file(target, &html, precondition, &message)
+                    .await
+                    .map_err(to_mcp_error)?;
+                out_rel
+            }
+            None => {
+                // Derived from the vault, so kept beside its search index
+                // rather than in it.
+                let root =
+                    turbovault_core::cache::VaultCache::cache_root().map_err(to_mcp_error)?;
+                let key = turbovault_core::compute_hash(&manager.vault_path().to_string_lossy());
+                let page = root.join("visualize").join(&key[..16]).join("viz.html");
+                let bytes = html.clone().into_bytes();
+                let written = page.clone();
+                tokio::task::spawn_blocking(move || {
+                    turbovault_core::write_atomic(&written, &bytes)
+                })
+                .await
+                .map_err(|e| McpError::internal(format!("visualize failed: {e}")))?
+                .map_err(|e| {
+                    McpError::internal(format!("couldn't write {}: {e}", page.display()))
+                })?;
+                page.to_string_lossy().into_owned()
+            }
+        };
 
         // Refresh the displayed byte count from the written content.
         summary.html_bytes = html.len();
@@ -696,7 +760,7 @@ impl AnalysisProvider {
             &vault_name,
             "visualize",
             VisualizePayload {
-                output: out_rel,
+                output,
                 summary: summary.clone(),
             },
         )
@@ -826,6 +890,12 @@ impl AnalysisProvider {
         ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
+        let threshold = threshold.unwrap_or(0.8);
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(McpError::invalid_params(format!(
+                "threshold is {threshold}; it must be from 0.0 to 1.0"
+            )));
+        }
         let mut stages = Stages::new(ctx, 2);
         let (vault_name, manager) = self.get_vault_pair().await?;
         stages.next("Building the similarity index").await?;
@@ -833,7 +903,7 @@ impl AnalysisProvider {
         stages.next("Comparing notes").await?;
         let result = DuplicateTools::new(manager).find_duplicates_with(
             &engine,
-            threshold.unwrap_or(0.8),
+            threshold,
             clamp_count(limit, 20, MAX_REPORT_ITEMS),
         );
         stages.finish().await;

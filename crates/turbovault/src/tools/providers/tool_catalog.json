@@ -725,7 +725,7 @@
       "readOnlyHint": false,
       "title": "Write Note"
     },
-    "description": "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash, so a change made since isn't lost; creating needs none. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
+    "description": "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. A blind replace (expected_hash `blind`) of an existing note asks the user to confirm when the client supports it. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -2822,7 +2822,7 @@
       "readOnlyHint": true,
       "title": "Query Frontmatter with SQL"
     },
-    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
+    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3380,7 +3380,7 @@
           ]
         },
         "create": {
-          "description": "Create the folder first; it must not exist yet. Default false: the folder must exist.",
+          "description": "Create the folder first; it must not exist yet, or be empty. Default false: the folder must exist.",
           "type": [
             "boolean",
             "null"
@@ -7310,7 +7310,7 @@
       "readOnlyHint": false,
       "title": "Generate OKF Index"
     },
-    "description": "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
+    "description": "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true, and then asks the user to confirm first when the client supports it. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7629,7 +7629,7 @@
       "readOnlyHint": false,
       "title": "Visualize Vault"
     },
-    "description": "Write the vault's link graph as one self-contained HTML page into the vault: an interactive graph of every note, a panel showing each note's rendered text and backlinks, and filtering and search. It opens in any browser with no server; the graph and markdown libraries load from a CDN.",
+    "description": "Write the vault's link graph as one self-contained HTML page: an interactive graph of every note, a panel showing each note's rendered text and backlinks, and filtering and search. It opens in any browser with no server; the graph and markdown libraries load from a CDN. By default the page goes under TurboVault's cache folder, outside the vault; give `output` to put it in the vault instead.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7649,7 +7649,7 @@
           ]
         },
         "output": {
-          "description": "Vault-relative path to write the HTML to. Default `viz.html`; an existing file there is replaced.",
+          "description": "Vault-relative path to write the HTML to, such as `viz.html`. Omit to write it under TurboVault's cache folder instead. A file already there is replaced only if it is a page visualize wrote.",
           "type": [
             "string",
             "null"
@@ -9184,6 +9184,16 @@
           ],
           "type": "object"
         },
+        "ChainStatus": {
+          "enum": [
+            "intact",
+            "unverifiable",
+            "broken",
+            "truncated",
+            "replaced"
+          ],
+          "type": "string"
+        },
         "ChainVerification": {
           "properties": {
             "broken_at": {
@@ -9194,6 +9204,9 @@
             },
             "entries": {
               "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/ChainStatus"
             },
             "unchained": {
               "type": "integer"
@@ -9579,7 +9592,7 @@
       "readOnlyHint": false,
       "title": "Roll Back Note"
     },
-    "description": "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
+    "description": "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway. A forced rollback, and one that deletes a note the operation created, ask the user to confirm when the client supports it. A rollback is itself recorded, so it can be rolled back.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

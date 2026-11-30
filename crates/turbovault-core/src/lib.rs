@@ -86,6 +86,7 @@ pub mod multi_vault;
 pub mod okf;
 pub mod precondition;
 pub mod profiles;
+pub mod safe_fs;
 pub mod task_parser;
 pub mod utils;
 pub mod validation;
@@ -103,8 +104,8 @@ pub use precondition::Precondition;
 pub use profiles::ConfigProfile;
 pub use utils::{
     PathValidator, ResolvedPath, bytes_to_lower_hex, compute_hash, compute_hash_bytes,
-    ensure_linkable_name, fold_link_name, is_external_target, is_note, panic_message,
-    path_to_slash, to_json_string, unlinkable_in_name,
+    ensure_linkable_name, fold_file_name, fold_link_name, is_external_target, is_note,
+    panic_message, path_to_slash, to_json_string, unlinkable_in_name,
 };
 pub use validation::{
     CompositeValidator, ContentValidator, FrontmatterValidator, LinkValidator, Severity,

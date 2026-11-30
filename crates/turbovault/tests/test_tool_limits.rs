@@ -107,3 +107,31 @@ async fn limits_mean_what_they_say() {
         "a huge limit returns every match: {capped}"
     );
 }
+
+/// A threshold outside 0.0 to 1.0 meant every pair of notes was a
+/// candidate: below zero, the fingerprint distance it allows is more than
+/// a fingerprint has bits.
+#[tokio::test]
+async fn a_duplicates_threshold_outside_zero_to_one_is_refused() {
+    let (_tmp, server) = setup().await;
+    for threshold in [-1.0, 1.5, 1e300] {
+        let result = server
+            .call_tool(
+                "find_duplicates",
+                json!({"threshold": threshold}),
+                &RequestContext::new(),
+            )
+            .await;
+        let refused = match result {
+            Ok(result) => {
+                assert!(result.is_error(), "threshold {threshold} was accepted");
+                result.first_text().unwrap_or_default().to_string()
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(refused.contains("0.0 to 1.0"), "{threshold}: {refused}");
+    }
+    for threshold in [0.0, 0.8, 1.0] {
+        call(&server, "find_duplicates", json!({"threshold": threshold})).await;
+    }
+}

@@ -257,7 +257,14 @@ impl FanoutProvider {
             builder =
                 builder.git(turbovault_core::config::VaultGitConfig::default().with_author(author));
         }
-        let config = builder.build().map_err(to_mcp_error)?;
+        let mut config = builder.build().map_err(to_mcp_error)?;
+        // The fanout is a checkout of the base vault, so it is held to the
+        // base vault's settings: what it may do, what it may not reach, and
+        // how large a file may be.
+        config.allowed_operations = base_config.allowed_operations.clone();
+        config.excluded_paths = base_config.excluded_paths.clone();
+        config.allowed_extensions = base_config.allowed_extensions.clone();
+        config.max_file_size = base_config.max_file_size;
         self.multi_vault_mgr
             .add_vault(config)
             .await
