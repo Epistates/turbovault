@@ -12,7 +12,7 @@
       "readOnlyHint": true,
       "title": "Get Vault Context"
     },
-    "description": "Start here. In one call: the active vault and every registered vault, the active vault's note and link counts and health score, the markdown dialect it uses, and the tools grouped by task. If no vault is active, it says how to add one.",
+    "description": "Start here. In one call: the active vault and every registered vault, the note and link counts and health score of the vault the call is about (the one named in `vault`, else the active one), the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
     "inputSchema": {
       "$defs": {
         "ResponseFormat": {
@@ -362,9 +362,13 @@
                   "type": "null"
                 }
               ]
+            },
+            "vault": {
+              "type": "string"
             }
           },
           "required": [
+            "vault",
             "active_vault",
             "all_vaults",
             "ready"
@@ -3483,8 +3487,7 @@
           },
           "required": [
             "name",
-            "path",
-            "is_default"
+            "path"
           ],
           "type": "object"
         },
@@ -3626,7 +3629,7 @@
       "readOnlyHint": false,
       "title": "Remove Vault"
     },
-    "description": "Unregister a vault from the server. Its files are left untouched.",
+    "description": "Unregister a vault from the server. Its files are left untouched. Removing the active vault makes another registered vault active, and the result says which.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3644,8 +3647,14 @@
     "name": "remove_vault",
     "outputSchema": {
       "$defs": {
-        "StatusPayload": {
+        "RemovedVaultPayload": {
           "properties": {
+            "active_vault": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "status": {
               "type": "string"
             }
@@ -3664,7 +3673,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/StatusPayload"
+          "$ref": "#/$defs/RemovedVaultPayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -3834,8 +3843,7 @@
           },
           "required": [
             "name",
-            "path",
-            "is_default"
+            "path"
           ],
           "type": "object"
         },

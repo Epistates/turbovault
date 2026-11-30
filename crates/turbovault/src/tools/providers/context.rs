@@ -26,9 +26,14 @@ impl Deref for ContextProvider {
 /// Response payload for `get_vault_context`.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct VaultContextPayload {
+    /// The vault this answer describes: the one the call named in `vault`,
+    /// or else the active vault. Empty when there is none.
+    vault: String,
+    /// The server's active vault, which calls naming no vault use. Empty
+    /// when none is active.
     active_vault: String,
     all_vaults: Vec<VaultSummary>,
-    /// The active vault's link health; `null` with no active vault.
+    /// The described vault's link health; `null` with no vault.
     current_stats: Option<HealthInfo>,
     /// How to read the vault when it is an OKF bundle; otherwise `null`.
     okf: Option<OkfContext>,
@@ -166,7 +171,7 @@ impl ContextProvider {
 
     /// Get comprehensive vault context in a single call (LLMX: replaces 4+ separate calls)
     #[tool(
-        description = "Start here. In one call: the active vault and every registered vault, the active vault's note and link counts and health score, the markdown dialect it uses, and the tools grouped by task. If no vault is active, it says how to add one.",
+        description = "Start here. In one call: the active vault and every registered vault, the note and link counts and health score of the vault the call is about (the one named in `vault`, else the active one), the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
         title = "Get Vault Context",
         tags = ["read"],
         read_only = true,
@@ -184,14 +189,15 @@ impl ContextProvider {
     ) -> McpResult<serde_json::Value> {
         // The vault the call named, or the active one; none is not an error
         // here, the context then says there's no vault yet.
-        let active_vault = self.get_active_vault_name().await.unwrap_or_default();
+        let described = self.get_active_vault_name().await.unwrap_or_default();
+        let active_vault = self.multi_vault_mgr.get_active_vault().await;
         let vaults = self
             .multi_vault_mgr
             .list_vaults()
             .await
             .map_err(|e| McpError::internal(format!("Failed to list vaults: {}", e)))?;
 
-        let (current_stats, okf_block) = if !active_vault.is_empty() {
+        let (current_stats, okf_block) = if !described.is_empty() {
             let manager = self.get_active_vault_manager().await?;
             let health = GraphTools::new(manager.clone())
                 .quick_health_check()
@@ -207,8 +213,9 @@ impl ContextProvider {
 
         let detailed = !ResponseFormat::is_concise(response_format);
         let context = VaultContextPayload {
-            ready: !active_vault.is_empty(),
-            active_vault: active_vault.clone(),
+            ready: !described.is_empty(),
+            vault: described.clone(),
+            active_vault,
             all_vaults: vaults
                 .iter()
                 .map(|v| VaultSummary {
@@ -223,12 +230,12 @@ impl ContextProvider {
             tools: detailed.then_some(TOOL_GROUPS),
         };
 
-        let is_empty = active_vault.is_empty();
+        let is_empty = described.is_empty();
         let response = StandardResponse::new(
             if is_empty {
                 "none".to_string()
             } else {
-                active_vault
+                described
             },
             "get_vault_context",
             context,

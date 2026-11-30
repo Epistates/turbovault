@@ -96,8 +96,7 @@ impl BatchProvider {
         )
         .await;
         let execution_mode = if self
-            .multi_vault_mgr
-            .get_active_vault_config()
+            .call_vault_config()
             .await
             .map(|config| config.write_backend == WriteBackend::Git)
             .unwrap_or(false)

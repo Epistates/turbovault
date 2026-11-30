@@ -120,6 +120,20 @@ impl VaultProvider {
             ));
         }
         let (write_backend, backend_opts) = parse_backend_selection(write_backend, backend_opts)?;
+        let tools = self.lifecycle_tools();
+        // Whatever would refuse the registration refuses it now, before the
+        // user is asked about a request that can't go ahead.
+        tools
+            .check_registration(
+                &name,
+                Path::new(&path),
+                create,
+                template.as_deref(),
+                write_backend,
+                backend_opts.as_ref(),
+            )
+            .await
+            .map_err(to_mcp_error)?;
         // Registering a folder gives the agent read and write access to it,
         // so the user is asked, as before a delete.
         let action = if create {
@@ -134,7 +148,6 @@ impl VaultProvider {
         self.confirm_destructive(ctx, action).await?;
         let mut stages = Stages::new(ctx, 2);
         stages.next("Registering the vault").await?;
-        let tools = self.lifecycle_tools();
         let vault_info = if create {
             tools
                 .create_vault(
@@ -178,14 +191,14 @@ impl VaultProvider {
 
     /// Remove a vault from registration
     #[tool(
-        description = "Unregister a vault from the server. Its files are left untouched.",
+        description = "Unregister a vault from the server. Its files are left untouched. Removing the active vault makes another registered vault active, and the result says which.",
         title = "Remove Vault",
         tags = ["write", "admin"],
         read_only = false,
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = StandardResponse<StatusPayload>,
+        output_schema = StandardResponse<RemovedVaultPayload>,
     )]
     async fn remove_vault(
         &self,
@@ -220,7 +233,15 @@ impl VaultProvider {
             .ok()
             .filter(|active| !active.is_empty());
         let config = match &name {
-            Some(name) => Some(tools.get_vault_config(name).await.map_err(to_mcp_error)?),
+            Some(name) => match tools.get_vault_config(name).await {
+                Ok(config) => Some(config),
+                Err(_) => {
+                    return Err(to_mcp_error(Error::not_found(format!(
+                        "Vault '{name}' not found. Registered vaults: {}",
+                        self.registered_vault_names().await
+                    ))));
+                }
+            },
             None => None,
         };
 

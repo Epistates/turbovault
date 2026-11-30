@@ -150,11 +150,26 @@ impl VaultManager {
         // Always read from disk to return raw content including frontmatter.
         // The VaultFile cache stores parsed content with frontmatter stripped,
         // which would silently lose frontmatter for callers.
-        let content = tokio::fs::read_to_string(&vault_path)
+        // A folder or a file that isn't text is a request for something
+        // that isn't a note, so it's bad input, said plainly, rather than an
+        // I/O failure inside the server.
+        let relative = self.relative_path(&vault_path);
+        if tokio::fs::metadata(&vault_path)
             .await
-            .map_err(|e| Error::io_at(self.relative_path(&vault_path), e))?;
-
-        Ok(content)
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(Error::validation_error(format!(
+                "'{relative}' is a folder, not a note. Give the path of a file inside it"
+            )));
+        }
+        let bytes = tokio::fs::read(&vault_path)
+            .await
+            .map_err(|e| Error::io_at(&relative, e))?;
+        String::from_utf8(bytes).map_err(|_| {
+            Error::validation_error(format!(
+                "'{relative}' isn't UTF-8 text, so it can't be read as a note"
+            ))
+        })
     }
 
     /// The version token this vault's active substrate would compute for

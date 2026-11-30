@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use turbomcp::telemetry::TelemetryConfig;
 use turbomcp::{McpServerExt, ProtocolConfig, VisibilityLayer};
 use turbovault_core::ConfigProfile;
-use turbovault_core::cache::VaultCache;
 use turbovault_core::config::{VaultGitConfig, WriteBackend};
 use turbovault_tools::{
     OutputFormat, VaultLifecycleTools, VaultRootPolicy, direct_over_git_repo_warning,
@@ -362,135 +361,27 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     server.set_vault_root_policy(root_policy.clone());
     server.set_confirm_destructive(!args.no_confirm_destructive);
 
-    // Initialize persistent cache in the server
+    // The registry of vaults added at runtime, kept per project, so a new
+    // process per conversation remembers them.
     if let Err(e) = server.init_cache().await {
         tracing::warn!(
-            "Failed to initialize server cache: {}. Cache persistence will be unavailable.",
+            "Failed to initialize the vault registry: {}. Vaults added at runtime won't be \
+             remembered.",
             e
         );
     }
-
-    // CACHE RECOVERY: Load previously registered vaults for this project
-    match VaultCache::init().await {
-        Ok(cache) => {
-            tracing::info!(
-                "Project cache initialized: {} | Cache dir: {}",
-                cache.project_id(),
-                cache.project_cache_dir().display()
-            );
-
-            // Load cached vaults
-            let cached_vaults = cache.load_vaults().await.unwrap_or_else(|e| {
-                tracing::warn!("Failed to load cached vaults: {}", e);
-                vec![]
-            });
-
-            if !cached_vaults.is_empty() {
-                tracing::info!(
-                    "Recovering {} cached vaults for project {}",
-                    cached_vaults.len(),
-                    cache.project_id()
-                );
-
-                // Add each cached vault to the multi-vault manager
-                for vault_config in cached_vaults {
-                    // A cached vault was most likely registered by a tool
-                    // call, so it is held to the same policy one is now.
-                    // Vaults from --vault and the config file are registered
-                    // again below whatever happens here.
-                    if let Err(reason) = restorable(&vault_config, &root_policy) {
-                        tracing::warn!(
-                            "Not restoring cached vault '{}': {reason}",
-                            vault_config.name
-                        );
-                        continue;
-                    }
-                    // turbovault-74p: a cached Direct vault over a git repo is
-                    // the same bypass, restored — warn on every recovery too.
-                    if let Some(warning) = direct_over_git_repo_warning(&vault_config) {
-                        tracing::warn!("{warning}");
-                    }
-                    match server.multi_vault().add_vault(vault_config.clone()).await {
-                        Ok(_) => {
-                            tracing::info!(
-                                "Restored vault from cache: '{}' -> {}",
-                                vault_config.name,
-                                vault_config.path.display()
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to restore vault '{}': {}. Skipping.",
-                                vault_config.name,
-                                e
-                            );
-                        }
-                    }
-                }
-
-                // Restore active vault
-                let metadata = cache.load_metadata().await.unwrap_or_else(|e| {
-                    tracing::warn!("Failed to load cache metadata: {}", e);
-                    turbovault_core::cache::CacheMetadata {
-                        active_vault: String::new(),
-                        last_updated: 0,
-                        version: 1,
-                        project_id: cache.project_id().to_string(),
-                        working_dir: cache.working_dir().to_string_lossy().to_string(),
-                    }
-                });
-
-                if !metadata.active_vault.is_empty() {
-                    match server
-                        .multi_vault()
-                        .set_active_vault(&metadata.active_vault)
-                        .await
-                    {
-                        Ok(_) => {
-                            tracing::info!(
-                                "Restored active vault from cache: '{}'",
-                                metadata.active_vault
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to restore active vault '{}': {}",
-                                metadata.active_vault,
-                                e
-                            );
-                        }
-                    }
-                }
-            } else {
-                tracing::info!("No cached vaults found for this project");
-            }
+    let configured = configured_vaults(&args).await?;
+    let (saved, remembered_active) = match server.load_saved_vaults().await {
+        Some(Ok(saved)) => saved,
+        Some(Err(error)) => {
+            tracing::warn!("Couldn't read the vault registry: {error}. Starting without it.");
+            (Vec::new(), String::new())
         }
-        Err(e) => {
-            tracing::warn!(
-                "Failed to initialize cache: {}. Continuing without cache recovery.",
-                e
-            );
-        }
-    }
-
-    register_configured_vaults(&server, &args).await?;
-
-    // Optionally add a vault at startup (for convenience)
-    if let Some(vault_path) = args.vault {
-        // Expand tilde and environment variables in the path
-        let vault_path = expand_vault_path(&vault_path)?;
-        let write_backend = args.vault_write_backend.unwrap_or_default();
-        let backend_opts = args
-            .vault_backend_opts
-            .as_deref()
-            .map(serde_json::from_str::<VaultGitConfig>)
-            .transpose()
-            .map_err(|error| format!("Invalid --vault-backend-opts JSON: {error}"))?;
-        tracing::info!("Adding vault from CLI argument: {:?}", vault_path);
-        register_default_vault(&server, &vault_path, write_backend, backend_opts).await?;
-    } else {
-        tracing::info!("No vault path provided. Use add_vault MCP tool to register a vault.");
-        tracing::info!("Available tools: add_vault, list_vaults, set_active_vault");
+        None => (Vec::new(), String::new()),
+    };
+    register_vaults(&server, configured, saved, &remembered_active, &root_policy).await?;
+    if server.multi_vault().vault_count().await == 0 {
+        tracing::info!("No vault is registered. Use the add_vault tool to register one.");
     }
 
     if args.init {
@@ -679,34 +570,133 @@ async fn load_tool_visibility(
     load_tool_visibility_with_default(args, default_path.as_deref()).await
 }
 
-async fn register_configured_vaults(
-    server: &ObsidianMcpServer,
-    args: &Args,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let configured_path = args
-        .config
+/// The config file `--config` names, or the default one when it exists.
+fn config_file_path(args: &Args) -> Option<PathBuf> {
+    args.config
         .clone()
-        .or_else(|| default_config_path().filter(|path| path.exists()));
-    let Some(path) = configured_path else {
-        return Ok(());
-    };
+        .or_else(|| default_config_path().filter(|path| path.exists()))
+}
 
-    let config = TurboVaultConfigFile::load(&path).await?;
-    for mut vault in config.vaults {
-        vault.path = expand_vault_path(&vault.path)?;
-        if server.multi_vault().vault_exists(&vault.name).await {
-            let existing = server.multi_vault().get_vault_config(&vault.name).await?;
-            if paths_refer_to_same_vault(&existing.path, &vault.path) {
-                continue;
+/// The vaults the operator configured: the config file's, in its order, then
+/// `--vault` as `default`, which takes the place of a config file vault of
+/// that name.
+async fn configured_vaults(
+    args: &Args,
+) -> Result<Vec<turbovault_core::VaultConfig>, Box<dyn std::error::Error>> {
+    let mut vaults: Vec<turbovault_core::VaultConfig> = Vec::new();
+    if let Some(path) = config_file_path(args) {
+        let config = TurboVaultConfigFile::load(&path).await?;
+        for mut vault in config.vaults {
+            if vaults.iter().any(|known| known.name == vault.name) {
+                return Err(format!(
+                    "the config file {} lists the vault '{}' more than once",
+                    path.display(),
+                    vault.name
+                )
+                .into());
             }
-            tracing::info!(
-                "Configured vault '{}' overrides cached path {}",
-                vault.name,
-                existing.path.display()
-            );
-            server.multi_vault().remove_vault(&vault.name).await?;
+            vault.path = expand_vault_path(&vault.path)?;
+            if !vault.path.is_dir() {
+                return Err(format!(
+                    "the config file {} gives vault '{}' a folder that {}: {}. Create the \
+                     folder or correct the path; to make a new vault, leave it out of the config \
+                     and call add_vault with create: true",
+                    path.display(),
+                    vault.name,
+                    if vault.path.exists() {
+                        "isn't a directory"
+                    } else {
+                        "does not exist"
+                    },
+                    vault.path.display()
+                )
+                .into());
+            }
+            // Every setting is checked now, not when the vault is first
+            // opened, so a misspelled allowed_operations name can't leave a
+            // vault meant to be locked down open until then.
+            vault.validate().map_err(|error| {
+                format!("the config file {} is invalid: {error}", path.display())
+            })?;
+            vaults.push(vault);
         }
-        if vault.write_backend == turbovault_core::WriteBackend::Git
+    }
+    if let Some(vault_path) = &args.vault {
+        let vault_path = expand_vault_path(vault_path)?;
+        if !vault_path.is_dir() {
+            return Err(format!(
+                "--vault names a folder that {}: {}. Create the folder or correct the path; to \
+                 make a new vault, start without --vault and call add_vault with create: true",
+                if vault_path.exists() {
+                    "isn't a directory"
+                } else {
+                    "does not exist"
+                },
+                vault_path.display()
+            )
+            .into());
+        }
+        let write_backend = args.vault_write_backend.unwrap_or_default();
+        let backend_opts = args
+            .vault_backend_opts
+            .as_deref()
+            .map(serde_json::from_str::<VaultGitConfig>)
+            .transpose()
+            .map_err(|error| format!("Invalid --vault-backend-opts JSON: {error}"))?;
+        // Through the same funnel the MCP tools use, so the shorthand cannot
+        // drift on the backend selection, including the warning about a
+        // direct vault over a Git repository and the refusal of backend
+        // options for a backend that has none.
+        let vault =
+            VaultLifecycleTools::build_config("default", &vault_path, write_backend, backend_opts)
+                .map_err(|error| format!("Failed to create vault config: {error}"))?;
+        if let Some(index) = vaults.iter().position(|known| known.name == vault.name) {
+            tracing::info!("--vault takes the place of the config file's vault 'default'");
+            vaults.remove(index);
+        }
+        vaults.push(vault);
+    }
+    let marked: Vec<&str> = vaults
+        .iter()
+        .filter(|vault| vault.is_default)
+        .map(|vault| vault.name.as_str())
+        .collect();
+    if marked.len() > 1 {
+        return Err(format!(
+            "only one vault may set is_default, but {} all do. Remove is_default from all but \
+             the vault that should be active at startup",
+            marked
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    }
+    Ok(vaults)
+}
+
+/// Register the configured vaults, then the saved ones they don't name, and
+/// choose the active vault: the one the registry remembers, if it's still
+/// registered, else the configured vault marked `is_default`, else the first
+/// registered.
+///
+/// A configured vault always takes the configured settings: a saved vault of
+/// the same name, left by an earlier session, is not registered, so a changed
+/// `--vault` folder or config file setting takes effect on the next start. A
+/// saved vault is held to the same root policy a runtime registration is,
+/// since a tool call most likely added it.
+async fn register_vaults(
+    server: &ObsidianMcpServer,
+    configured: Vec<turbovault_core::VaultConfig>,
+    saved: Vec<turbovault_core::VaultConfig>,
+    remembered_active: &str,
+    root_policy: &VaultRootPolicy,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vaults = server.multi_vault();
+    let mut registered: Vec<String> = Vec::new();
+    for vault in &configured {
+        if vault.write_backend == WriteBackend::Git
             && !turbovault_tools::VaultRepo::is_git_repo(&vault.path)
         {
             return Err(format!(
@@ -716,19 +706,83 @@ async fn register_configured_vaults(
             )
             .into());
         }
-        // turbovault-74p: the inverse mismatch — direct over a git repo — is a
-        // silent bypass rather than an error, so it warns and registers.
-        if let Some(warning) = direct_over_git_repo_warning(&vault) {
+        // The inverse mismatch, direct over a Git repository, bypasses Git
+        // silently rather than failing, so it warns and registers.
+        if let Some(warning) = direct_over_git_repo_warning(vault) {
             tracing::warn!("{warning}");
         }
         tracing::info!(
-            "Registering configured vault '{}' ({:?}) with write_backend={:?}",
+            "Registering configured vault '{}' at {} with write_backend={}",
             vault.name,
-            vault.path,
-            vault.write_backend
+            vault.path.display(),
+            vault.write_backend.name()
         );
-        server.multi_vault().add_vault(vault).await?;
+        vaults
+            .add_vault(vault.clone())
+            .await
+            .map_err(|error| format!("Failed to add vault '{}': {error}", vault.name))?;
+        registered.push(vault.name.clone());
     }
+
+    for vault in saved {
+        if let Some(configured) = configured.iter().find(|known| known.name == vault.name) {
+            if !paths_refer_to_same_vault(&vault.path, &configured.path) {
+                tracing::info!(
+                    "Configured vault '{}' at {} takes the place of the saved one at {}",
+                    vault.name,
+                    configured.path.display(),
+                    vault.path.display()
+                );
+            }
+            continue;
+        }
+        if let Err(reason) = restorable(&vault, root_policy) {
+            tracing::warn!("Not restoring saved vault '{}': {reason}", vault.name);
+            continue;
+        }
+        if let Some(warning) = direct_over_git_repo_warning(&vault) {
+            tracing::warn!("{warning}");
+        }
+        let (name, path) = (vault.name.clone(), vault.path.clone());
+        match vaults.add_vault(vault).await {
+            Ok(()) => {
+                tracing::info!("Restored vault '{name}' at {}", path.display());
+                registered.push(name);
+            }
+            Err(error) => tracing::warn!("Couldn't restore vault '{name}': {error}"),
+        }
+    }
+
+    let remembered = (!remembered_active.is_empty())
+        .then_some(remembered_active)
+        .filter(|name| registered.iter().any(|known| known == name));
+    if remembered.is_none() && !remembered_active.is_empty() {
+        tracing::info!(
+            "The vault active last time, '{remembered_active}', is no longer registered"
+        );
+    }
+    let marked = configured
+        .iter()
+        .find(|vault| vault.is_default)
+        .map(|vault| vault.name.as_str());
+    // Said with its reason, so a person whose startup vault changed (an
+    // is_default that was ignored before 4.2 now counts) can see why.
+    let chosen = remembered
+        .map(|name| (name, "it was active when the server last ran"))
+        .or(marked.map(|name| (name, "the config file marks it is_default")))
+        .or(registered.first().map(|name| {
+            let why = if registered.len() == 1 {
+                "it is the only vault registered"
+            } else {
+                "it was registered first, and no vault is marked is_default"
+            };
+            (name.as_str(), why)
+        }));
+    if let Some((active, why)) = chosen {
+        vaults.set_active_vault(active).await?;
+        tracing::info!("Active vault: '{active}', because {why}");
+    }
+    server.set_configured_vaults(configured.into_iter().map(|vault| vault.name));
     Ok(())
 }
 
@@ -806,11 +860,7 @@ fn validate_transport(transport: &str) -> Result<(), String> {
 async fn load_security_settings(
     args: &Args,
 ) -> Result<SecuritySettings, Box<dyn std::error::Error>> {
-    let configured_path = args
-        .config
-        .clone()
-        .or_else(|| default_config_path().filter(|path| path.exists()));
-    let file = match configured_path {
+    let file = match config_file_path(args) {
         Some(path) => SecuritySettings::load(&path).await?,
         None => SecuritySettings::default(),
     };
@@ -893,65 +943,6 @@ fn expand_vault_path(path: &std::path::Path) -> Result<PathBuf, String> {
     shellexpand::full(&path.to_string_lossy())
         .map(|expanded| PathBuf::from(expanded.into_owned()))
         .map_err(|error| format!("Failed to expand vault path: {error}"))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum DefaultVaultRegistration {
-    Added,
-    AlreadyRegistered,
-    KeptCached { existing_path: PathBuf },
-    CouldNotVerify,
-}
-
-async fn register_default_vault(
-    server: &ObsidianMcpServer,
-    vault_path: &std::path::Path,
-    write_backend: WriteBackend,
-    backend_opts: Option<VaultGitConfig>,
-) -> Result<DefaultVaultRegistration, Box<dyn std::error::Error>> {
-    if server.multi_vault().vault_exists("default").await {
-        return match server.multi_vault().get_vault_config("default").await {
-            Ok(existing_config) if paths_refer_to_same_vault(&existing_config.path, vault_path) => {
-                tracing::info!(
-                    "Vault 'default' already registered from cache with same path. Skipping CLI vault addition."
-                );
-                Ok(DefaultVaultRegistration::AlreadyRegistered)
-            }
-            Ok(existing_config) => {
-                tracing::warn!(
-                    "Vault 'default' already exists with different path. Cached: {:?}, CLI: {:?}. Using cached vault.",
-                    existing_config.path,
-                    vault_path
-                );
-                Ok(DefaultVaultRegistration::KeptCached {
-                    existing_path: existing_config.path,
-                })
-            }
-            Err(error) => {
-                tracing::warn!(
-                    "Could not verify existing vault config: {}. Skipping CLI vault addition.",
-                    error
-                );
-                Ok(DefaultVaultRegistration::CouldNotVerify)
-            }
-        };
-    }
-
-    // Through the same funnel the MCP tools use, so the shorthand cannot drift
-    // on the backend selection — including the turbovault-74p footgun warning,
-    // which --vault over an existing git repo is the live case of, and the
-    // refusal of backend options for a backend that has none.
-    let vault_config =
-        VaultLifecycleTools::build_config("default", vault_path, write_backend, backend_opts)
-            .map_err(|error| format!("Failed to create vault config: {error}"))?;
-    server
-        .multi_vault()
-        .add_vault(vault_config)
-        .await
-        .map_err(|error| format!("Failed to add vault: {error}"))?;
-    tracing::info!("Vault registered: default -> {:?}", vault_path);
-
-    Ok(DefaultVaultRegistration::Added)
 }
 
 #[cfg(test)]
@@ -1303,38 +1294,81 @@ mod tests {
         assert_eq!(expand_vault_path(temp.path()).unwrap(), temp.path());
     }
 
+    /// The active vault at startup: the one the registry remembers while it
+    /// is registered, else the configured vault marked `is_default`, else
+    /// the first registered.
     #[tokio::test]
-    async fn default_vault_registration_adds_skips_and_preserves_cached_path() {
-        let first = tempfile::TempDir::new().unwrap();
-        let second = tempfile::TempDir::new().unwrap();
-        let server = ObsidianMcpServer::new().unwrap();
-
-        assert_eq!(
-            register_default_vault(&server, first.path(), WriteBackend::Direct, None)
-                .await
-                .unwrap(),
-            DefaultVaultRegistration::Added
-        );
-        assert_eq!(
-            register_default_vault(&server, first.path(), WriteBackend::Direct, None)
-                .await
-                .unwrap(),
-            DefaultVaultRegistration::AlreadyRegistered
-        );
-        assert_eq!(
-            register_default_vault(&server, second.path(), WriteBackend::Direct, None)
-                .await
-                .unwrap(),
-            DefaultVaultRegistration::KeptCached {
-                existing_path: first.path().to_path_buf()
+    async fn the_active_vault_is_remembered_then_marked_then_first() {
+        let dirs: Vec<tempfile::TempDir> =
+            (0..3).map(|_| tempfile::TempDir::new().unwrap()).collect();
+        let vault = |name: &str, dir: usize, marked: bool| {
+            let mut builder = turbovault_core::VaultConfig::builder(name, dirs[dir].path());
+            if marked {
+                builder = builder.as_default();
             }
-        );
-
-        let config = server
-            .multi_vault()
-            .get_vault_config("default")
+            builder.build().unwrap()
+        };
+        let active_after = |configured, saved, remembered: &'static str| async move {
+            let server = ObsidianMcpServer::new().unwrap();
+            register_vaults(
+                &server,
+                configured,
+                saved,
+                remembered,
+                &VaultRootPolicy::anywhere(),
+            )
             .await
             .unwrap();
-        assert_eq!(config.path, first.path());
+            server.multi_vault().get_active_vault().await
+        };
+
+        let configured = || vec![vault("a", 0, false), vault("b", 1, true)];
+        let saved = || vec![vault("c", 2, false)];
+        assert_eq!(active_after(configured(), saved(), "c").await, "c");
+        assert_eq!(active_after(configured(), saved(), "gone").await, "b");
+        assert_eq!(active_after(configured(), saved(), "").await, "b");
+        let unmarked = vec![vault("a", 0, false), vault("b", 1, false)];
+        assert_eq!(active_after(unmarked, saved(), "").await, "a");
+        assert_eq!(active_after(Vec::new(), saved(), "").await, "c");
+    }
+
+    /// A configured vault takes the place of a saved one of the same name,
+    /// saved vaults it doesn't name are restored, and the remembered vault
+    /// becomes active.
+    #[tokio::test]
+    async fn configured_vaults_take_the_place_of_saved_ones() {
+        let saved_default = tempfile::TempDir::new().unwrap();
+        let configured_default = tempfile::TempDir::new().unwrap();
+        let extra = tempfile::TempDir::new().unwrap();
+        let server = ObsidianMcpServer::new().unwrap();
+        let vault = |name: &str, path: &std::path::Path| {
+            turbovault_core::VaultConfig::builder(name, path)
+                .build()
+                .unwrap()
+        };
+
+        register_vaults(
+            &server,
+            vec![vault("default", configured_default.path())],
+            vec![
+                vault("default", saved_default.path()),
+                vault("extra", extra.path()),
+            ],
+            "extra",
+            &VaultRootPolicy::anywhere(),
+        )
+        .await
+        .unwrap();
+
+        let vaults = server.multi_vault();
+        assert_eq!(
+            vaults.get_vault_config("default").await.unwrap().path,
+            configured_default.path()
+        );
+        assert_eq!(
+            vaults.get_vault_config("extra").await.unwrap().path,
+            extra.path()
+        );
+        assert_eq!(vaults.get_active_vault().await, "extra");
     }
 }

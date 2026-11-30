@@ -81,7 +81,7 @@ pub enum GitMergeStrategy {
 /// Commit identity for git-backed writes. Optional in the config — when
 /// absent, the substrate falls back to the repo's `user.name`/`user.email`
 /// and then to a built-in TurboVault default.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GitAuthor {
     /// Author and committer name.
@@ -92,7 +92,7 @@ pub struct GitAuthor {
 
 /// Per-vault git substrate configuration. Only meaningful when
 /// [`VaultConfig::write_backend`] is `Git`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct VaultGitConfig {
@@ -177,7 +177,7 @@ impl VaultGitConfig {
 }
 
 /// Configuration for a single vault
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct VaultConfig {
@@ -185,7 +185,10 @@ pub struct VaultConfig {
     pub name: String,
     /// Path to the vault directory
     pub path: PathBuf,
-    /// Whether this is the default vault
+    /// Whether this configured vault is the one active at startup when the
+    /// registry remembers no active vault that is still registered. Optional,
+    /// default `false`; at most one configured vault may set it.
+    #[serde(default)]
     pub is_default: bool,
 
     // Optional overrides of the server's settings, for this vault only (see
@@ -286,7 +289,9 @@ impl VaultConfig {
         )))
     }
 
-    /// Validate the vault configuration
+    /// Validate the vault configuration: a name, known `allowed_operations`,
+    /// and a folder that exists. A missing folder is refused rather than
+    /// created, so a mistyped path can't quietly serve an empty vault.
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
             return Err(Error::config_error("Vault name cannot be empty"));
@@ -294,13 +299,12 @@ impl VaultConfig {
         self.validate_operations()?;
 
         if !self.path.exists() {
-            std::fs::create_dir_all(&self.path).map_err(|e| {
-                Error::config_error(format!(
-                    "Vault path does not exist and could not be created: {} ({})",
-                    self.path.display(),
-                    e
-                ))
-            })?;
+            return Err(Error::config_error(format!(
+                "the folder of vault '{}' does not exist: {}. Create the folder or correct the \
+                 path; to make a new vault, call add_vault with create: true",
+                self.name,
+                self.path.display()
+            )));
         }
 
         if !self.path.is_dir() {
@@ -626,6 +630,30 @@ mod tests {
 
     fn vault_from_yaml(yaml: &str) -> VaultConfig {
         yaml_serde::from_str(yaml).unwrap()
+    }
+
+    /// A vault whose folder doesn't exist is refused, and the folder isn't
+    /// created.
+    #[test]
+    fn a_missing_folder_is_refused_not_created() {
+        let temp = TempDir::new().unwrap();
+        let missing = temp.path().join("Notse");
+        let error = VaultConfig::builder("notes", &missing)
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Notse") && error.contains("'notes'"),
+            "{error}"
+        );
+        assert!(!missing.exists());
+    }
+
+    /// `is_default` is optional, as the documented examples write vaults.
+    #[test]
+    fn is_default_is_optional() {
+        assert!(!vault_from_yaml("name: v\npath: /v\n").is_default);
+        assert!(vault_from_yaml("name: v\npath: /v\nis_default: true\n").is_default);
     }
 
     /// `allowed_operations` reads as one name or a list, as the example

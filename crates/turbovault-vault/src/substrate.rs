@@ -692,8 +692,9 @@ fn run_plan(
         for changed in plan.touched_paths() {
             if repo.is_path_ignored(&changed).map_err(git_err_to_core)? {
                 return Err(Error::config_error(format!(
-                    "path '{}' is gitignored and include_ignored=false (turbovault-lri); enable include_ignored or add an exclusion in .gitignore",
-                    changed
+                    "'{changed}' is matched by .gitignore, and this vault sets \
+                     git.include_ignored: false, so it isn't written. Set include_ignored to \
+                     true, or change .gitignore"
                 )));
             }
         }

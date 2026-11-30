@@ -213,7 +213,7 @@ impl EditEngine {
                     return Err(Error::ParseError {
                         reason: format!(
                             "SEARCH/REPLACE block contains {divider_count} `{eq}` divider lines but the divider must appear exactly once. \
-                             If the matched content has a literal `{eq}` line, widen ALL three fence markers to {}+ characters (e.g. `{}` / `{}` / `{}`) so a {width}-character `=` line in your content is treated as content, not the divider (turbovault-u9w / turbovault-74v).",
+                             If the matched content has a literal `{eq}` line, widen ALL three fence markers to {}+ characters (e.g. `{}` / `{}` / `{}`) so a {width}-character `=` line in your content is treated as content, not the divider.",
                             width + 1,
                             "<".repeat(width + 1),
                             "=".repeat(width + 1),
@@ -937,7 +937,7 @@ second new
         let err = engine.parse_blocks(input).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("`=======`") && msg.contains("turbovault-u9w"),
+            msg.contains("`=======`") && msg.contains("exactly once"),
             "expected u9w ambiguity error, got: {msg}"
         );
     }
@@ -952,7 +952,7 @@ second new
             "<<<<<<< SEARCH\nold\n=======\nnew with\n=======\nan extra divider\n>>>>>>> REPLACE";
         let err = engine.parse_blocks(input).unwrap_err();
         assert!(
-            err.to_string().contains("turbovault-u9w"),
+            err.to_string().contains("exactly once"),
             "expected u9w ambiguity error, got: {err}"
         );
     }
@@ -1031,7 +1031,7 @@ second new
         let input = "<<<<<<< SEARCH\nbefore\n=======\nmid\n=======\nafter\n>>>>>>> REPLACE";
         let err = engine.parse_blocks(input).unwrap_err().to_string();
         assert!(
-            err.contains("widen") && err.contains("turbovault-74v"),
+            err.contains("widen") && !err.contains("turbovault-"),
             "expected wider-fence suggestion, got: {err}"
         );
     }

@@ -253,7 +253,7 @@ impl BatchTools {
                 let key = self.manager.file_key(path);
                 if seen_paths.contains(&key) {
                     return Err(failed(Error::validation_error(format!(
-                        "intra-batch path collision (turbovault-0g4.5): operation {idx} writes '{path}', which an earlier operation in this batch already writes. A path may be mutated by at most one operation per batch, so split the conflicting writes across separate batches."
+                        "intra-batch path collision: operation {idx} writes '{path}', which an earlier operation in this batch already writes. A path may be changed by at most one operation per batch, so split the conflicting writes across separate batches."
                     ))));
                 }
                 own.push(key);
@@ -539,7 +539,7 @@ impl BatchTools {
                 let backlinks = self.list_inbound_backlinks(path).await?;
                 if !backlinks.is_empty() {
                     return Err(Error::validation_error(format!(
-                        "DeleteNote refused (turbovault-0g4.7): '{}' has {} inbound backlink(s) [{}]. Pass on_backlinks=\"rewrite-stale-callout\" to strikethrough every linker in the same commit, or \"force\" to delete and leave them broken.",
+                        "DeleteNote refused: '{}' has {} inbound backlink(s) [{}]. Pass on_backlinks=\"rewrite-stale-callout\" to strikethrough every linker in the same commit, or \"force\" to delete and leave them broken.",
                         path,
                         backlinks.len(),
                         backlinks.join(", ")
