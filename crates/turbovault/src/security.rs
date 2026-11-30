@@ -69,8 +69,8 @@ pub struct SecuritySettings {
     pub auth: AuthSettings,
     /// HTTP rate limit.
     pub rate_limit: Option<RateLimitSettings>,
-    /// Browser origins the HTTP transport accepts besides localhost, and the
-    /// only ones the WebSocket transport accepts.
+    /// Browser origins the HTTP and WebSocket transports accept. A page
+    /// served from localhost is admitted only when its origin is listed.
     pub allowed_origins: Vec<String>,
     /// Reverse proxies whose forwarded client address headers are trusted.
     pub trusted_proxies: Vec<String>,

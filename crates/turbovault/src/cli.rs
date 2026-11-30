@@ -128,8 +128,8 @@ pub struct Args {
     rate_limit_window_secs: Option<u64>,
 
     /// Comma-separated browser origins the HTTP and WebSocket transports
-    /// accept. HTTP also accepts any localhost origin; WebSocket, which a
-    /// page can read replies from, accepts only these.
+    /// accept. A page served from localhost is admitted only when its origin
+    /// is listed.
     #[arg(long, value_delimiter = ',', env = "TURBOVAULT_ALLOWED_ORIGINS")]
     allowed_origins: Vec<String>,
 
