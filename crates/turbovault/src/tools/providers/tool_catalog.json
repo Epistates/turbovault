@@ -6254,7 +6254,7 @@
           "type": "string"
         },
         "operation_id": {
-          "description": "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. Give this or right.",
+          "description": "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. An entry about another note is refused. Give this or right.",
           "type": [
             "string",
             "null"
