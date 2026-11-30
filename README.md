@@ -36,10 +36,8 @@ Other features: `http`, `websocket`, `tcp`, `full` (all cross-platform transport
 **Docker:** `ghcr.io/epistates/turbovault:<version>` (amd64 and arm64). Mount the vault at `/var/obsidian-vault`:
 
 ```bash
-docker run -i --rm -v "$HOME/Documents/Vault:/var/obsidian-vault" ghcr.io/epistates/turbovault:4.0.0
+docker run -i --rm -v "$HOME/Documents/Vault:/var/obsidian-vault" ghcr.io/epistates/turbovault:4
 ```
-
-**MCP Registry:** listed as `io.github.epistates/turbovault`, with cargo and OCI packages.
 
 ## Quick start
 
