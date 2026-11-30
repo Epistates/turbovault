@@ -237,7 +237,8 @@ pub use turbovault_batch::{
 };
 pub use turbovault_core::VaultRootPolicy;
 pub use turbovault_git::{
-    CommitLocks, FanoutInfo, MergeStrategy as GitMergeStrategy, Oid, OrphanFanout, VaultRepo,
+    CommitLocks, FanoutInfo, MergeStrategy as GitMergeStrategy, Oid, OrphanFanout,
+    PathChange as GitPathChange, VaultRepo,
 };
 pub use validation_tools::{ValidationReportInfo, ValidationTools};
 pub use vault_lifecycle::{VaultLifecycleTools, direct_over_git_repo_warning};

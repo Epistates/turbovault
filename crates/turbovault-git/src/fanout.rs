@@ -16,6 +16,7 @@
 //! different worktree key), so changesets inside the fan-out never contend
 //! with main's commit mutex.
 
+use crate::PathChange;
 use crate::error::{Error, Result};
 use crate::repo::VaultRepo;
 use git2::Oid;
@@ -285,6 +286,18 @@ impl VaultRepo {
             );
         }
         result
+    }
+
+    /// What the fanout changed since it began: each path its branch adds,
+    /// modifies or deletes against the commit it started from. Merging it
+    /// back makes these changes to the base vault, so they are what the base
+    /// vault's own rules are checked against first.
+    pub fn fanout_changes(&self, info: &FanoutInfo) -> Result<Vec<(String, PathChange)>> {
+        let wip_tip = self
+            .git()
+            .refname_to_id(&format!("refs/heads/{}", info.wip_branch))
+            .map_err(|e| Error::other(format!("wip branch {} missing: {e}", info.wip_branch)))?;
+        self.diff_path_changes(Some(info.parent_tip), wip_tip)
     }
 
     /// Whether main's branch holds the fan-out's commits, so deleting the wip

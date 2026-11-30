@@ -297,6 +297,18 @@ impl VaultManager {
         None
     }
 
+    /// Refuse `plan` if the vault's own rules wouldn't let it be written:
+    /// a protected path, a change to a file under an immutable folder, or
+    /// any change to the conventions note. For changes that reach the vault
+    /// another way than [`Self::apply_changes`], such as a fanout's commits
+    /// merged back, which are checked before they land.
+    pub fn check_under_rules(&self, plan: &ChangePlan) -> Result<()> {
+        for path in plan.touched_paths() {
+            self.resolve_path(Path::new(&path))?;
+        }
+        self.plan_under_policy(plan).map(|_| ())
+    }
+
     /// `plan` held to the vault's own rules, before any of it lands.
     ///
     /// The conventions note can't be written at all. Under an immutable
