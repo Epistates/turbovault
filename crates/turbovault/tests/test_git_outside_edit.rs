@@ -72,10 +72,13 @@ async fn an_agent_can_write_a_note_a_person_is_editing_once_it_has_read_it() {
         .unwrap();
     assert_eq!(read["data"]["content"], "# Plan\n\nShip on Friday.\n");
     let hash = read["data"]["hash"].as_str().unwrap().to_string();
+    // The refusal sends the agent to read the note. It doesn't hand over the
+    // hash, which would let a write go ahead over an edit nobody read.
     assert!(
-        refused.contains(&hash),
-        "the refusal names the hash to use: {refused}"
+        !refused.contains(&hash),
+        "the refusal must not name the hash: {refused}"
     );
+    assert!(refused.contains("read_note"), "{refused}");
 
     call(
         &server,

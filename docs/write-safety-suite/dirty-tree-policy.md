@@ -32,8 +32,9 @@ HEAD while nothing is staged:
   write was made knowing it.
 - **Anything else** (a token for HEAD's version, `ExpectExists`, `ExpectAbsent`,
   `Blind`) is refused as before, with an error that says a person has uncommitted
-  changes to the note, names the `expected_hash` that would let the write go ahead,
-  and says that reading the note again returns it. The working tree is untouched.
+  changes to the note and says to read it again and pass the hash `read_note`
+  returns. The error doesn't carry that hash itself, so a write over a person's
+  edit always follows a read of it. The working tree is untouched.
 - An untracked file a person created is handled the same way: its first commit is the
   outside edit.
 - A deleted working file (tracked in HEAD, gone from disk) is refused: there are no

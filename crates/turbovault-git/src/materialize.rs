@@ -266,9 +266,9 @@ impl VaultRepo {
             if !names_these_bytes && !carried.contains(&rel.as_str()) {
                 return Err(Error::concurrency(format!(
                     "'{rel}' has changes made outside TurboVault (a person editing it, say) that \
-                     aren't committed, so it wasn't written over. Read it again to see them: \
-                     read_note returns the hash {read}, and an expected_hash of {read} lets the \
-                     write go ahead, committing those changes first"
+                     aren't committed, so it wasn't written over. Read it again with read_note to \
+                     see them, and pass the hash it returns as expected_hash: the write then goes \
+                     ahead, committing those changes first"
                 )));
             }
             edits.push((rel.clone(), bytes));
