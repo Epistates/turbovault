@@ -88,6 +88,7 @@ turbomcp-types = { workspace = true }
 schemars = { workspace = true }
 chrono = { workspace = true }
 shellexpand = { workspace = true }
+dunce = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 serde = { workspace = true }

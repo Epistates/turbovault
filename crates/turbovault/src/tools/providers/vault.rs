@@ -302,13 +302,14 @@ impl VaultProvider {
 
 /// The folder `path` names, for the user to check: `~` expanded and every
 /// symlink followed. A path that doesn't exist yet (`create`) is shown with
-/// its nearest existing folder resolved, and the rest as given.
+/// its nearest existing folder resolved, and the rest as given. On Windows
+/// it is written as people write it, without the `\\?\` prefix.
 fn registered_folder(path: &str) -> String {
     let expanded = std::path::PathBuf::from(shellexpand::tilde(path).as_ref());
     let mut existing = expanded.as_path();
     let mut rest = Vec::new();
     loop {
-        if let Ok(resolved) = std::fs::canonicalize(existing) {
+        if let Ok(resolved) = dunce::canonicalize(existing) {
             let mut folder = resolved;
             folder.extend(rest.iter().rev());
             return folder.to_string_lossy().into_owned();
