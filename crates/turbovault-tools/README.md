@@ -18,7 +18,7 @@ The logic behind [TurboVault](https://github.com/epistates/turbovault)'s MCP too
 | `batch_tools` | Turns a `turbovault-batch` batch into one `ChangePlan`; link-aware move and delete |
 | `wikilink_rewriter` | Rewrites wikilinks, embeds, Markdown and reference links to a moved note, in the form each was written, and marks links to a deleted note stale |
 | `canvas_tools` | Reads and writes JSON Canvas files, and finds the canvases that reference a note |
-| `bases` | Parses `.base` files and evaluates their filters, formulas, sort and grouping over the vault |
+| `bases` | Parses `.base` files and evaluates their filters, formulas, sort, grouping and group order over the vault, typing properties the way `.obsidian/types.json` does |
 | `task_query` | Finds tasks by status, dates, tags, folder, priority and text |
 | `periodic`, `moment_format` | Daily to yearly notes, named by the vault's Daily notes or Periodic Notes settings |
 | `templates` | Built-in note templates (`doc`, `task`, `research`) with `{field}` placeholders |

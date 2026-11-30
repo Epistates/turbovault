@@ -269,7 +269,7 @@ impl ObsidianProvider {
 
     /// Evaluate a base
     #[tool(
-        description = "Run an Obsidian base (.base file): its filters, formulas, sort, grouping and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, file.hasTag, file.inFolder, file.hasLink, if, date arithmetic, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
+        description = "Run an Obsidian base (.base file): its filters, formulas, sort, grouping (with groupOrder) and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, ISO date properties as dates, file.hasTag, file.inFolder, file.hasLink, if, date and duration arithmetic, list literals, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
         title = "Query Base",
         tags = ["read", "bases"],
         read_only = true,

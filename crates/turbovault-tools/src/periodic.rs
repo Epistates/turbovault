@@ -169,7 +169,7 @@ fn from_entry(entry: &Value, period: Period, source: &'static str) -> PeriodSett
 /// A JSON settings file, or `None` when there is none. One that exists but
 /// isn't JSON is an error: guessing at defaults would put notes in the
 /// wrong place.
-fn read_json(path: &Path) -> Result<Option<Value>> {
+pub(crate) fn read_json(path: &Path) -> Result<Option<Value>> {
     const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
     let Ok(metadata) = std::fs::metadata(path) else {
         return Ok(None);

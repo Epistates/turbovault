@@ -148,7 +148,7 @@ Footnotes are read as footnotes. A reference and its definition are not links, a
 
 ### Canvases and Bases
 
-`.canvas` files are read and written as JSON Canvas 1.0 (`read_canvas`, `write_canvas`); a canvas's file cards and the links in its text cards count as backlinks of the notes they show. `.base` files are evaluated by `query_base`: filters, formulas, sort, `groupBy` and limit over the vault's notes. Functions TurboVault doesn't evaluate are refused by name.
+`.canvas` files are read and written as JSON Canvas 1.0 (`read_canvas`, `write_canvas`); a canvas's file cards and the links in its text cards count as backlinks of the notes they show. `.base` files are evaluated by `query_base`: filters, formulas, sort, `groupBy`, `groupOrder` and limit over the vault's notes. A view's `order`, `sort` and `groupBy` name properties, so `note.due-date` and `note.date created` are those properties. A property is a date when `.obsidian/types.json` types it `date` or `datetime`, or, with no type there, when its text is an ISO date or date-time; subtracting two dates gives a duration, and a duration can be multiplied or divided by a number. Text sorts alphabetically, ignoring case. Functions TurboVault doesn't evaluate are refused by name.
 
 ## Advanced Features
 
