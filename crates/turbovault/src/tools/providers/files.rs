@@ -201,7 +201,7 @@ impl FileProvider {
 
     /// Write or update a note with optional mode (overwrite, append, prepend)
     #[tool(
-        description = "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash, so a change made since isn't lost; creating needs none. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
+        description = "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. A blind replace (expected_hash `blind`) of an existing note asks the user to confirm when the client supports it. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
         title = "Write Note",
         tags = ["write"],
         read_only = false,
@@ -230,6 +230,7 @@ impl FileProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
         )]
         commit_message: Option<String>,
+        ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
         let write_mode = WriteMode::from_str_opt(mode.as_deref()).map_err(to_mcp_error)?;
         // A file with no extension isn't a note: nothing indexes it, and no
@@ -284,6 +285,22 @@ impl FileProvider {
                     "'{path}' exists — pass expected_hash to overwrite, or expected_hash=\"blind\" for a blind overwrite."
                 ),
             )));
+        }
+        // A blind replace discards whatever the note holds, unseen: the
+        // user is asked, as before a delete.
+        if precondition == turbovault_core::Precondition::Blind
+            && write_mode == WriteMode::Overwrite
+            && manager
+                .resolve_path(std::path::Path::new(&path))
+                .is_ok_and(|resolved| resolved.is_file())
+        {
+            self.confirm_destructive(
+                ctx,
+                format!(
+                    "Replace everything in the note `{path}` in the vault `{vault_name}`? What it holds now will be lost."
+                ),
+            )
+            .await?;
         }
         let written = files
             .write_note(&path, &content, write_mode, precondition, &message)

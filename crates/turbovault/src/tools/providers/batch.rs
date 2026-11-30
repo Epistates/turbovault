@@ -59,11 +59,16 @@ impl BatchProvider {
             ));
         }
 
-        // A batch asks before it deletes or replaces a note, as delete_note
-        // and move_note do on their own.
-        if let Some(action) = destructive_action(&operations, &manager, &vault_name) {
-            self.confirm_destructive(ctx, action).await?;
-        }
+        // A batch asks before it deletes or replaces a note, as delete_note,
+        // move_note and a blind write_note do on their own.
+        let (paths, doing) = destructive_paths(&operations, &manager);
+        self.confirm_paths(ctx, &paths, |named| {
+            format!(
+                "Run a batch in the vault `{vault_name}` that will {doing} these notes: {named}? \
+                 What they hold now will be lost."
+            )
+        })
+        .await?;
 
         let op_count = operations.len();
         let message = self
@@ -125,20 +130,26 @@ impl BatchProvider {
     }
 }
 
-/// The question to ask before a batch that deletes notes or moves one onto a
-/// note that's there, naming them; `None` when it does neither. A move
-/// replaces a note on the same terms as move_note: its destination guard
-/// allows it and something is at the destination.
-fn destructive_action(
+/// The notes a batch would remove or replace, each once, in the order the
+/// batch names them, and what it does to them in words: deletes, moves a
+/// note onto, or writes over without checking what is there.
+fn destructive_paths(
     operations: &[BatchOperation],
     manager: &VaultManager,
-    vault_name: &str,
-) -> Option<String> {
-    let mut deleted = Vec::new();
-    let mut replaced = Vec::new();
+) -> (Vec<String>, String) {
+    let exists = |path: &str| {
+        manager
+            .resolve_path(Path::new(path))
+            .is_ok_and(|resolved| resolved.exists())
+    };
+    let mut paths: Vec<String> = Vec::new();
+    let (mut deletes, mut moves_onto, mut writes_over) = (false, false, false);
     for operation in operations {
-        match operation {
-            BatchOperation::DeleteNote { path, .. } => deleted.push(path.as_str()),
+        let path = match operation {
+            BatchOperation::DeleteNote { path, .. } => {
+                deletes = true;
+                path
+            }
             BatchOperation::MoveNote {
                 to,
                 dest_expected_hash,
@@ -146,46 +157,56 @@ fn destructive_action(
             } if dest_expected_hash
                 .as_deref()
                 .is_some_and(|token| token != "absent")
-                && manager
-                    .resolve_path(Path::new(to))
-                    .is_ok_and(|resolved| resolved.exists()) =>
+                && exists(to) =>
             {
-                replaced.push(to.as_str())
+                moves_onto = true;
+                to
             }
-            _ => {}
+            // Both write whatever is there: a create with `force`, and a
+            // write with no hash of what the caller read, or `blind`.
+            BatchOperation::CreateNote {
+                path,
+                force: Some(true),
+                ..
+            } if exists(path) => {
+                writes_over = true;
+                path
+            }
+            BatchOperation::WriteNote {
+                path,
+                expected_hash: None,
+                ..
+            } if exists(path) => {
+                writes_over = true;
+                path
+            }
+            BatchOperation::WriteNote {
+                path,
+                expected_hash: Some(token),
+                ..
+            } if token == "blind" && exists(path) => {
+                writes_over = true;
+                path
+            }
+            _ => continue,
+        };
+        if !paths.contains(path) {
+            paths.push(path.clone());
         }
     }
-
-    let mut parts = Vec::new();
-    if !deleted.is_empty() {
-        parts.push(format!("delete {}", name_paths(&deleted)));
-    }
-    if !replaced.is_empty() {
-        parts.push(format!(
-            "replace {} by moving notes onto them",
-            name_paths(&replaced)
-        ));
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "Run a batch that will {} in the vault `{vault_name}`?",
-        parts.join(" and ")
-    ))
-}
-
-/// Up to ten paths in backticks, then how many more there are.
-fn name_paths(paths: &[&str]) -> String {
-    const SHOWN: usize = 10;
-    let mut named = paths
-        .iter()
-        .take(SHOWN)
-        .map(|path| format!("`{path}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if paths.len() > SHOWN {
-        named.push_str(&format!(" and {} more", paths.len() - SHOWN));
-    }
-    named
+    let doing: Vec<&str> = [
+        (deletes, "delete"),
+        (moves_onto, "move notes onto"),
+        (writes_over, "write over"),
+    ]
+    .into_iter()
+    .filter_map(|(does, words)| does.then_some(words))
+    .collect();
+    let doing = match doing.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} or {second}"),
+        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+    };
+    (paths, doing)
 }

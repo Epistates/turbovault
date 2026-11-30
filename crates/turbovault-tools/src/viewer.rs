@@ -83,6 +83,22 @@ impl ViewerTools {
         Self { manager }
     }
 
+    /// Whether `content` is a page [`Self::generate`] wrote, and so may be
+    /// replaced by a newer one without losing anything a person wrote.
+    /// Pages carry a `generator` tag in their head; pages from before it
+    /// are known by their doctype and title.
+    pub fn is_visualization(content: &str) -> bool {
+        let mut cut = content.len().min(4096);
+        while !content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let head = &content[..cut];
+        head.contains("<meta name=\"generator\" content=\"TurboVault visualize\">")
+            || (head.starts_with("<!DOCTYPE html>")
+                && head.contains(" — TurboVault</title>")
+                && content.contains("cytoscape"))
+    }
+
     /// Build the visualization payload and render it to a self-contained HTML
     /// document. Returns `(html, summary)`.
     pub async fn generate(&self, name: Option<&str>) -> Result<(String, VisualizationResult)> {
@@ -228,6 +244,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="TurboVault visualize">
 <title>{{NAME}} — TurboVault</title>
 <script src="https://cdn.jsdelivr.net/npm/cytoscape@3.30.2/dist/cytoscape.min.js" integrity="sha384-IWROdLKRsN1UuJywMlWl7/blXQ8GEooN2n7dzTxfEPd7ybYIKCUJ2Ol/1Gpf3YV4" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked@13.0.3/marked.min.js" integrity="sha384-YTBHtsL8yVTHcLakYNyrOfK3K+QQcXiECuaALJ+3j7Mo681Rtzadt8NR6WrZH+eQ" crossorigin="anonymous"></script>

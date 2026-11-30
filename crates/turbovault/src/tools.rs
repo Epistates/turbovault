@@ -846,6 +846,12 @@ impl<'a> Stages<'a> {
 }
 
 /// Shared implementation handler used by the focused provider facade.
+
+/// The most notes a confirmation prompt names. A call that would replace or
+/// remove more is refused when the user would be asked
+/// ([`CoreToolHandler::confirm_paths`]).
+pub(crate) const MAX_CONFIRMED_PATHS: usize = 50;
+
 #[derive(Clone)]
 pub(super) struct CoreToolHandler {
     multi_vault_mgr: Arc<MultiVaultManager>,
@@ -1028,24 +1034,7 @@ impl CoreToolHandler {
         ctx: &RequestContext,
         action: String,
     ) -> McpResult<()> {
-        if !self
-            .confirm_destructive
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        let Some(session) = ctx.session() else {
-            return Ok(());
-        };
-        let can_ask = matches!(
-            session.client_capabilities().await,
-            Ok(Some(capabilities))
-                if capabilities
-                    .elicitation
-                    .as_ref()
-                    .is_some_and(|elicitation| elicitation.supports_form())
-        );
-        if !can_ask {
+        if !self.asks_to_confirm(ctx).await {
             return Ok(());
         }
         let schema = serde_json::json!({
@@ -1131,6 +1120,58 @@ impl CoreToolHandler {
             ),
         )
         .await
+    }
+
+    /// Whether [`Self::confirm_destructive`] would ask the user: confirmation
+    /// is on and the client supports form elicitation.
+    pub(super) async fn asks_to_confirm(&self, ctx: &RequestContext) -> bool {
+        if !self
+            .confirm_destructive
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(session) = ctx.session() else {
+            return false;
+        };
+        matches!(
+            session.client_capabilities().await,
+            Ok(Some(capabilities))
+                if capabilities
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(|elicitation| elicitation.supports_form())
+        )
+    }
+
+    /// Ask the user to confirm a call that replaces or removes the notes at
+    /// `paths`, naming every one: `action` turns the named list into the
+    /// question. A prompt can't usefully name more than
+    /// [`MAX_CONFIRMED_PATHS`], and naming only some let the one that
+    /// mattered hide past the cut, so a call over that many is refused when
+    /// the user would be asked, with a request to split it.
+    pub(super) async fn confirm_paths(
+        &self,
+        ctx: &RequestContext,
+        paths: &[String],
+        action: impl FnOnce(String) -> String,
+    ) -> McpResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if paths.len() > MAX_CONFIRMED_PATHS && self.asks_to_confirm(ctx).await {
+            return Err(McpError::invalid_params(format!(
+                "This call would replace or remove {} notes, more than the {MAX_CONFIRMED_PATHS} \
+                 a user can be asked to check at once; split it into smaller calls",
+                paths.len()
+            )));
+        }
+        let named = paths
+            .iter()
+            .map(|path| format!("`{path}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.confirm_destructive(ctx, action(named)).await
     }
 
     /// Lifecycle tools that check paths against this server's root policy.

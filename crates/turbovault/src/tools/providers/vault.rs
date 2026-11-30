@@ -135,14 +135,17 @@ impl VaultProvider {
             .await
             .map_err(to_mcp_error)?;
         // Registering a folder gives the agent read and write access to it,
-        // so the user is asked, as before a delete.
+        // so the user is asked, as before a delete. The prompt names the
+        // folder the path leads to: a symlink inside a vault can lead
+        // anywhere, and the name as typed would hide that.
+        let folder = registered_folder(&path);
         let action = if create {
             format!(
-                "Create the folder `{path}` and give the agent read and write access to it as the vault `{name}`?"
+                "Create the folder `{folder}` and give the agent read and write access to it as the vault `{name}`?"
             )
         } else {
             format!(
-                "Give the agent read and write access to the folder `{path}` as the vault `{name}`?"
+                "Give the agent read and write access to the folder `{folder}` as the vault `{name}`?"
             )
         };
         self.confirm_destructive(ctx, action).await?;
@@ -294,5 +297,28 @@ impl VaultProvider {
         }
 
         response.to_json()
+    }
+}
+
+/// The folder `path` names, for the user to check: `~` expanded and every
+/// symlink followed. A path that doesn't exist yet (`create`) is shown with
+/// its nearest existing folder resolved, and the rest as given.
+fn registered_folder(path: &str) -> String {
+    let expanded = std::path::PathBuf::from(shellexpand::tilde(path).as_ref());
+    let mut existing = expanded.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(existing) {
+            let mut folder = resolved;
+            folder.extend(rest.iter().rev());
+            return folder.to_string_lossy().into_owned();
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return expanded.to_string_lossy().into_owned(),
+        }
     }
 }
