@@ -273,7 +273,7 @@ impl VaultManager {
     ///
     /// This is the vault owner telling whoever works here how the vault is
     /// organized and written. Because every agent is sent to it, no agent
-    /// can write it (see [`Self::plan_under_policy`]): it is the owner's.
+    /// can write it (see `plan_under_policy`): it is the owner's.
     pub async fn conventions_note(&self) -> Option<(String, String)> {
         let candidates: Vec<String> = self
             .policy()
