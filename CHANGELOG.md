@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`BatchTools::batch_execute_report`** returns the new `BatchReport`, with `OperationReport` and `OperationStatus` in `turbovault-batch`. `VaultManager::apply_changes_with_moves` lets a caller name the source and destination of a move built as a write and a remove.
 - **`search` takes `paths`**, keeping only notes under the given folders. Each result now carries the passage that best matches the query, its line in the file and the heading above it.
 - **`SimilarityEngine::similar_to`** answers `FileNotFound` for a path with no note behind it. `find_similar_notes` keeps its shape and answers an empty list.
+- **`get_vault_context` returns `vault`**, the vault its counts and health describe: the one the call named, or else the active vault.
+- **`VaultConfig`, `VaultGitConfig` and `GitAuthor` implement `PartialEq` and `Eq`.**
 
 ### Fixed
 
@@ -100,6 +102,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`find_similar` keeps short words and splits words as search does.** `AI`, `ML`, `UX` and `Go` were dropped, and a Chinese or Japanese clause was one word.
 - **`find_similar` and `compare_notes` resolve paths as `read_note` does.** `./rust.md` or `sub/../rust.md` matched nothing. `compare_notes` on one note twice now scores 1.0.
 - **Similarity scores stay between 0 and 1, and in order.** A query could read the corpus while a re-index moved documents, ranking one note by another's norm and reporting scores above 1.0.
+- **Configured vaults take their configured settings on every start.** A vault from `--vault` or the config file was skipped when the saved registry already held one of that name, so a changed folder, `allowed_operations`, `write_backend` or `excluded_paths` was ignored and every session used the old folder. Only vaults added at runtime are saved now.
+- **A call that names its vault follows that vault's settings.** `read_note`'s hash format, the commit message requirement, `batch_execute`'s execution mode and the fanout backend check read the active vault's settings instead.
+- **A call keeps one vault from start to finish.** A confirmed `delete_note` read the vault before asking and again after, so a `set_active_vault` landing while the question was open deleted the note of the same path in the other vault.
+- **A vault removed in one process stays removed.** A conversation that started earlier wrote it back on its next `add_vault` or `set_active_vault`, and every later process registered it again. A save now writes only what that process changed.
+- **A vault removed while its first call was opening it leaves nothing behind.** Registering another folder under the same name served the removed one.
+- **`is_default` chooses the active vault, and is optional.** It was a required key, though the examples leave it out, and it was ignored: the first vault registered became active. At startup the active vault is the one the registry remembers, else the one marked `is_default`, else the first. Marking two is a configuration error.
+- **Every configured vault's settings are checked at startup.** An `allowed_operations` name TurboVault doesn't know left the server running with the vault unchecked; it now stops the server, naming the vault and the value.
+- **The default config file is found on Windows.** Its path came from `HOME`, which Windows usually leaves unset.
+- **`add_vault` checks a registration before asking about it.** The user could be asked to confirm a registration that was then refused. The missing-folder error pointed at a `create_vault` tool that doesn't exist; it now says to pass `create: true`. A name over 64 characters is refused for an existing folder too. `remove_vault` of the active vault says which vault is active afterwards.
+- **Error messages give the right next step.** Every conflict said to read the note again and retry with its hash, which is wrong for a note that already exists and for uncommitted Git changes. Internal ticket ids, Rust type names and `Some(...)` are gone from messages, and a missing template, audit entry or vault is no longer "Not found in graph". `read_note` on a folder or a file that isn't UTF-8 is bad input, not an internal error.
+- **`config.example.yaml` lists `tool_visibility.hidden_tags`**, and a test starts the server from the example.
 
 ### Changed
 
@@ -116,6 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`find_similar` and `compare_notes` answer not found for a path with no note.** They returned a successful empty answer, and `compare_notes` reported two different notes.
 - **An offset past 1000 on a ranked list is refused.** `search`, `find_similar`, `suggest_links`, `find_stale_notes` and `analyze_grounding` lowered it to 1000 without a word and offered the same `next_offset` again, so a caller following it looped. The refusal names the furthest offset; narrow the request to see further. A page that ends past 1000 offers no `next_offset` and keeps `truncated: true`.
 - **`find_similar` is described as matching words, not meaning.** It is TF-IDF over the words notes use; the description said "by meaning rather than exact words".
+- **A missing vault folder stops startup instead of being created.** `VaultConfig::validate` made a folder that didn't exist, so a mistyped `--vault` or config path served an empty vault. The server now refuses to start, naming the folder. To make a new vault, create the folder first, or use `add_vault` with `create: true`.
+- **`get_vault_context` with a `vault` argument reports the server's active vault as `active_vault`.** It reported the named vault there. The named vault is now in the new `vault` field.
+- **An unknown `vault` argument is a tool error listing the registered vaults.** It was a JSON-RPC error, so a client that showed only tool errors to the agent hid it.
 
 ### Deprecated
 
