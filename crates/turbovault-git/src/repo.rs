@@ -45,6 +45,9 @@ pub struct VaultRepo {
     /// The branch commits must land on (its short name), when the vault's
     /// configuration names one.
     pub(crate) branch: Option<String>,
+    /// Whether a write based on a person's uncommitted edit commits that edit
+    /// first (a vault's `git.commit_outside_edits`), rather than refusing.
+    pub(crate) commit_outside_edits: bool,
 }
 
 impl VaultRepo {
@@ -69,6 +72,7 @@ impl VaultRepo {
                 commit_hook: None,
                 author: None,
                 branch: None,
+                commit_outside_edits: true,
             }),
             Err(e) if e.code() == git2::ErrorCode::NotFound => {
                 Err(Error::NotARepo(vault_root.to_path_buf()))
@@ -99,6 +103,14 @@ impl VaultRepo {
     /// of `TurboVault <turbovault@localhost>`.
     pub fn with_author(mut self, name: impl Into<String>, email: impl Into<String>) -> Self {
         self.author = Some((name.into(), email.into()));
+        self
+    }
+
+    /// Whether a write based on a person's uncommitted edit may commit that
+    /// edit first (`true`, the default), or is refused (a vault's
+    /// `git.commit_outside_edits: false`).
+    pub fn with_commit_outside_edits(mut self, allowed: bool) -> Self {
+        self.commit_outside_edits = allowed;
         self
     }
 

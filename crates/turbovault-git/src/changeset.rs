@@ -76,7 +76,10 @@ impl VaultRepo {
             many => format!("Outside edits to {}", many.join(", ")),
         };
         let parents: Vec<Oid> = tip.into_iter().collect();
-        self.commit_tree(tree, &parents, &message)
+        // The content is the person's, so they are its author; TurboVault,
+        // which made the commit, is its committer.
+        let author = self.person_signature()?;
+        self.commit_tree_by(tree, &parents, &message, &author)
     }
 
     /// Fold a plan's [`Change`]s into [`TreeChange`]s the object-DB plumbing
@@ -506,11 +509,17 @@ mod tests {
     }
 
     /// A person edited the note and the caller read their edit: the edit is
-    /// committed on its own, as the configured author, and the write lands
-    /// on top of it.
+    /// committed on its own, authored as the repository's own identity (the
+    /// content is the person's) and committed by the vault's, and the write
+    /// lands on top of it.
     #[test]
     fn a_write_holding_the_hash_of_an_outside_edit_commits_the_edit_first() {
         let (tmp, vr) = open_unborn();
+        {
+            let mut config = vr.git().config().unwrap();
+            config.set_str("user.name", "A Person").unwrap();
+            config.set_str("user.email", "person@example.com").unwrap();
+        }
         drop(vr);
         let vr = VaultRepo::open(tmp.path())
             .unwrap()
@@ -535,7 +544,10 @@ mod tests {
         let outside = write.parent(0).unwrap();
         assert_eq!(outside.parent_id(0).unwrap(), seed);
         assert_eq!(outside.message().ok(), Some("Outside edit to note.md"));
-        assert_eq!(outside.author().name().ok(), Some("Vault Bot"));
+        assert_eq!(outside.author().name().ok(), Some("A Person"));
+        assert_eq!(outside.author().email().ok(), Some("person@example.com"));
+        assert_eq!(outside.committer().name().ok(), Some("Vault Bot"));
+        assert_eq!(write.author().name().ok(), Some("Vault Bot"));
         assert_eq!(
             vr.read_at(outside.id(), "note.md").unwrap().as_deref(),
             Some(b"v1 and a person's edit".as_slice())
@@ -574,6 +586,32 @@ mod tests {
 
     /// Without the hash of the person's edit the write is refused, and the
     /// refusal says which hash would let it go ahead.
+    /// With git.commit_outside_edits off, 4.1's rule holds: a write based on
+    /// a person's uncommitted edit is refused, and the person is told to
+    /// commit or discard it. Nothing is committed and the edit stays.
+    #[test]
+    fn with_outside_edits_off_a_write_over_one_is_refused() {
+        let (tmp, vr) = open_unborn();
+        drop(vr);
+        let vr = VaultRepo::open(tmp.path())
+            .unwrap()
+            .with_commit_outside_edits(false);
+        vr.commit_changeset(&ChangePlan::new("seed").create("note.md", "v1"))
+            .unwrap();
+        let head = vr.head_oid();
+        std::fs::write(workfile(&vr, "note.md"), "a person's edit").unwrap();
+        let read = VaultRepo::blob_oid_of(b"a person's edit").unwrap();
+
+        let error = vr
+            .commit_changeset(&ChangePlan::new("agent").update("note.md", "v2", read.to_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("commit or discard"), "{error}");
+        assert!(error.contains("git.commit_outside_edits"), "{error}");
+        assert_eq!(vr.head_oid(), head);
+        assert_eq!(read_wt(&vr, "note.md"), "a person's edit");
+    }
+
     #[test]
     fn a_write_over_an_unread_outside_edit_sends_the_agent_to_read_it() {
         let (_tmp, vr) = open_unborn();

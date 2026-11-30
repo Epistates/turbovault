@@ -40,6 +40,9 @@ vaults:
       merge_strategy: merge-commit   # merge-commit (default) or fast-forward
       include_ignored: false    # refuse writes to paths .gitignore matches (default true)
       require_commit_message: false
+      # A write based on a person's uncommitted edit to a note commits that
+      # edit first, as the repository's user.name. false refuses it instead.
+      commit_outside_edits: true
       # author:                 # default: TurboVault <turbovault@localhost>
       #   name: Vault Bot
       #   email: bot@example.com

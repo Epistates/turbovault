@@ -263,6 +263,16 @@ impl VaultRepo {
                     && matches!(precondition, Precondition::ExpectBlob(hex)
                         if Oid::from_str(hex).is_ok_and(|token| token == read || Some(token) == actual))
             });
+            // The vault's git.commit_outside_edits: false keeps 4.1's rule:
+            // a person's uncommitted change is theirs to commit or discard.
+            if !self.commit_outside_edits {
+                return Err(Error::concurrency(format!(
+                    "'{rel}' has changes made outside TurboVault (a person editing it, say) that \
+                     aren't committed, so it wasn't written over. This vault doesn't commit them \
+                     for you (git.commit_outside_edits: false): commit or discard them in the \
+                     vault's folder, then write again"
+                )));
+            }
             if !names_these_bytes && !carried.contains(&rel.as_str()) {
                 return Err(Error::concurrency(format!(
                     "'{rel}' has changes made outside TurboVault (a person editing it, say) that \

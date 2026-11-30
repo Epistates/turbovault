@@ -49,6 +49,8 @@ commit that edit and go ahead, as they would on the direct backend. A one-op bat
 edit holds its write to `ExpectExists` instead, so it still refuses without a hash.
 Its cells are pending in the matrix for that reason (`pending-baseline`).
 
+The outside edit's commit is authored as the repository's own `user.name` and `user.email`, since the content is the person's, with TurboVault as committer; with no identity configured, `git.author`, then TurboVault's. A vault that sets `git.commit_outside_edits: false` keeps the strict rule: every such write is refused, and the refusal says to commit or discard the edit.
+
 This reverses Option 2's rejection below for one case only, the case where the caller
 has demonstrably seen the person's change: then the commit records what was on disk
 when the agent read it, rather than fabricating a decision the person didn't make.

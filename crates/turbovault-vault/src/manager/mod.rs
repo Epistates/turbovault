@@ -282,6 +282,7 @@ impl VaultManager {
                     if let Some(author) = &git.author {
                         repo = repo.with_author(&author.name, &author.email);
                     }
+                    repo = repo.with_commit_outside_edits(git.commit_outside_edits);
                     if let Some(branch) = &git.branch {
                         repo = repo.with_branch(branch);
                     }

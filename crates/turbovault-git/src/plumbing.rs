@@ -156,6 +156,19 @@ impl VaultRepo {
         name = "git_commit_tree"
     )]
     pub fn commit_tree(&self, tree: Oid, parents: &[Oid], message: &str) -> Result<Oid> {
+        let sig = self.author_signature()?;
+        self.commit_tree_by(tree, parents, message, &sig)
+    }
+
+    /// [`Self::commit_tree`] with `author` as the commit's author, and
+    /// TurboVault ([`Self::author_signature`]) as its committer.
+    pub(crate) fn commit_tree_by(
+        &self,
+        tree: Oid,
+        parents: &[Oid],
+        message: &str,
+        author: &Signature<'_>,
+    ) -> Result<Oid> {
         let repo = self.git();
         let sig = self.author_signature()?;
         let tree = repo.find_tree(tree)?;
@@ -164,7 +177,7 @@ impl VaultRepo {
             .map(|oid| repo.find_commit(*oid))
             .collect::<std::result::Result<_, _>>()?;
         let parent_refs: Vec<&Commit> = parent_commits.iter().collect();
-        Ok(repo.commit(None, &sig, &sig, message, &tree, &parent_refs)?)
+        Ok(repo.commit(None, author, &sig, message, &tree, &parent_refs)?)
     }
 
     /// The blob oid at `path` in `tree`, or `None` if absent. This is the value
@@ -195,6 +208,16 @@ impl VaultRepo {
             None => ("TurboVault", "turbovault@localhost"),
         };
         Ok(Signature::now(name, email)?)
+    }
+
+    /// The signature of a person's own change: the repository's `user.name`
+    /// and `user.email`, as `git commit` would use, since the content is
+    /// theirs. Without them, the vault's `git.author`, then TurboVault's.
+    pub(crate) fn person_signature(&self) -> Result<Signature<'static>> {
+        match self.git().signature() {
+            Ok(signature) => Ok(signature.to_owned()),
+            Err(_) => self.author_signature(),
+        }
     }
 }
 

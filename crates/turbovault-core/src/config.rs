@@ -125,9 +125,21 @@ pub struct VaultGitConfig {
     /// (the direct backend produces no commits, so a message is moot).
     #[serde(default)]
     pub require_commit_message: bool,
+    /// Whether a write may commit a person's uncommitted edit to the note it
+    /// writes, when the write's `expected_hash` names that edit (the hash
+    /// `read_note` returned for it), so the write lands on top of it. The
+    /// edit is committed on its own first, authored as the repository's
+    /// `user.name` and `user.email`. `false` keeps 4.1's refusal: such a
+    /// write is refused, and the person commits or discards the edit.
+    #[serde(default = "default_commit_outside_edits")]
+    pub commit_outside_edits: bool,
 }
 
 fn default_include_ignored() -> bool {
+    true
+}
+
+fn default_commit_outside_edits() -> bool {
     true
 }
 
@@ -142,6 +154,7 @@ impl Default for VaultGitConfig {
             merge_strategy: GitMergeStrategy::default(),
             include_ignored: default_include_ignored(),
             require_commit_message: false,
+            commit_outside_edits: default_commit_outside_edits(),
         }
     }
 }
@@ -168,6 +181,13 @@ impl VaultGitConfig {
     /// Whether gitignored paths may be written. See the field.
     pub fn with_include_ignored(mut self, include_ignored: bool) -> Self {
         self.include_ignored = include_ignored;
+        self
+    }
+
+    /// Whether a write may commit a person's uncommitted edit it was based on.
+    /// See the field.
+    pub fn with_commit_outside_edits(mut self, allowed: bool) -> Self {
+        self.commit_outside_edits = allowed;
         self
     }
 
@@ -737,6 +757,7 @@ mod tests {
                 merge_strategy: GitMergeStrategy::FastForward,
                 include_ignored: false,
                 require_commit_message: false,
+                commit_outside_edits: true,
             })
             .build()
             .unwrap();

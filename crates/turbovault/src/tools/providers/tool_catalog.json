@@ -3509,6 +3509,9 @@
                 "null"
               ]
             },
+            "commit_outside_edits": {
+              "type": "boolean"
+            },
             "include_ignored": {
               "type": "boolean"
             },
@@ -3864,6 +3867,9 @@
                 "string",
                 "null"
               ]
+            },
+            "commit_outside_edits": {
+              "type": "boolean"
             },
             "include_ignored": {
               "type": "boolean"
