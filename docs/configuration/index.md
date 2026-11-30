@@ -131,7 +131,7 @@ Each vault's search index persists under TurboVault's cache directory (`$XDG_CAC
 | `--auth-authorization-servers <URLS>` | `TURBOVAULT_AUTH_AUTHORIZATION_SERVERS` | the issuer | Advertised in the resource metadata |
 | `--rate-limit <N>` | `TURBOVAULT_RATE_LIMIT` | off on loopback, else 600 | Requests per client per window |
 | `--rate-limit-window-secs <S>` | `TURBOVAULT_RATE_LIMIT_WINDOW_SECS` | `60` | Rate limit window |
-| `--allowed-origins <ORIGINS>` | `TURBOVAULT_ALLOWED_ORIGINS` | | Browser origins accepted besides localhost |
+| `--allowed-origins <ORIGINS>` | `TURBOVAULT_ALLOWED_ORIGINS` | | Browser origins accepted, localhost included only when listed |
 | `--trusted-proxies <CIDRS>` | `TURBOVAULT_TRUSTED_PROXIES` | | Proxies whose forwarded headers are trusted |
 | `--allow-unauthenticated-network` | `TURBOVAULT_ALLOW_UNAUTHENTICATED_NETWORK` | off | Listen beyond loopback without auth |
 | `--otlp-endpoint <URL>` | `OTEL_EXPORTER_OTLP_ENDPOINT` | | Export traces over OTLP |
