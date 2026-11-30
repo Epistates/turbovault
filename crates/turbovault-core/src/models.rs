@@ -448,8 +448,6 @@ fn parse_date_opt(value: Option<&str>) -> Option<NaiveDate> {
 pub enum CalloutType {
     /// `[!note]`, and any type TurboVault doesn't know.
     Note,
-    /// `[!abstract]`, also `summary` and `tldr`.
-    Abstract,
     /// `[!tip]`, also `hint`.
     Tip,
     /// `[!info]`
@@ -474,6 +472,9 @@ pub enum CalloutType {
     Example,
     /// `[!quote]`, also `cite`.
     Quote,
+    /// `[!abstract]`, also `summary` and `tldr`. Last, so the variants 4.1
+    /// had keep their discriminants.
+    Abstract,
 }
 
 /// A callout block in vault content
