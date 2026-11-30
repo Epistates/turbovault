@@ -260,14 +260,43 @@ impl<'a> HealthAnalyzer<'a> {
     /// The counts a health score is made of. Unlike [`Self::analyze`] it
     /// lists nothing and suggests nothing, so it costs a pass over the graph.
     pub fn counts(&self) -> Result<HealthCounts> {
+        // Counted, not listed: a quick check runs on every vault overview,
+        // and listing cloned every note's path to count them.
+        let (mut orphaned_notes, mut dead_end_notes) = (0, 0);
+        for (_, incoming, outgoing) in self.graph.degrees() {
+            if outgoing == 0 {
+                if incoming == 0 {
+                    orphaned_notes += 1;
+                } else {
+                    dead_end_notes += 1;
+                }
+            }
+        }
         Ok(HealthCounts {
             total_notes: self.graph.node_count(),
             total_links: self.graph.edge_count(),
             broken_links: self.broken_link_count(),
-            orphaned_notes: self.graph.orphaned_notes().len(),
-            isolated_clusters: self.find_isolated_clusters()?.len(),
-            dead_end_notes: self.dead_end_notes().len(),
+            orphaned_notes,
+            isolated_clusters: self.isolated_cluster_count(),
+            dead_end_notes,
         })
+    }
+
+    /// [`Self::find_isolated_clusters`], counted: every component of more
+    /// than one note but the largest.
+    fn isolated_cluster_count(&self) -> usize {
+        let mut sizes = self.graph.component_sizes();
+        if sizes.len() <= 1 {
+            return 0;
+        }
+        let largest = sizes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, size)| **size)
+            .map(|(at, _)| at)
+            .unwrap_or(0);
+        sizes.swap_remove(largest);
+        sizes.into_iter().filter(|size| *size > 1).count()
     }
 
     /// Where broken links are read from: the files' own links when given,
@@ -975,8 +1004,20 @@ mod tests {
             graph.update_links(&f).unwrap();
         }
 
+        // A lone note: an orphan, and not a cluster.
+        graph.add_file(&create_test_file("alone.md")).unwrap();
+
         let analyzer = HealthAnalyzer::new(&graph);
         let isolated = analyzer.find_isolated_clusters().unwrap();
+
+        // The counts the quick check reports agree with the lists they
+        // stand for.
+        let counts = analyzer.counts().unwrap();
+        assert_eq!(counts.isolated_clusters, isolated.len());
+        assert_eq!(counts.orphaned_notes, graph.orphaned_notes().len());
+        assert_eq!(counts.dead_end_notes, analyzer.dead_end_notes().len());
+        assert_eq!(counts.orphaned_notes, 1);
+        assert_eq!(counts.dead_end_notes, 3);
 
         // Should have exactly 2 non-main clusters (medium and small)
         assert_eq!(

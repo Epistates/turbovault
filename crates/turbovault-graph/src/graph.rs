@@ -993,6 +993,21 @@ impl LinkGraph {
         &self.unresolved_links
     }
 
+    /// How many notes each connected component holds, links read in both
+    /// directions: [`Self::connected_components`] without a path cloned, for
+    /// a caller that only counts.
+    pub(crate) fn component_sizes(&self) -> Vec<usize> {
+        let mut uf = UnionFind::new(self.graph.node_bound());
+        for edge in self.graph.edge_references() {
+            uf.union(edge.source().index(), edge.target().index());
+        }
+        let mut sizes: HashMap<usize, usize> = HashMap::new();
+        for idx in self.graph.node_indices() {
+            *sizes.entry(uf.find(idx.index())).or_insert(0) += 1;
+        }
+        sizes.into_values().collect()
+    }
+
     /// Find weakly connected components in the graph (treating edges as undirected).
     /// Uses UnionFind for O(V + E * alpha(V)) performance.
     pub fn connected_components(&self) -> Result<Vec<Vec<PathBuf>>> {

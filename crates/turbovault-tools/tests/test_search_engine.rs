@@ -934,3 +934,51 @@ async fn equal_scores_are_in_path_order_whatever_is_reindexed() {
     assert!(none.matches.is_empty());
     assert_eq!(none.total, 12);
 }
+
+/// Matching a phrase reads word positions, so it reorders only the best
+/// notes by their words (`PHRASE_RESCORE_WINDOW`), not every note that has
+/// them. With far more matches than that, the note with the phrase still
+/// comes first, the total is still every match, and the pages agree.
+#[tokio::test]
+async fn a_phrase_lifts_its_note_among_many_matches_and_pages_agree() {
+    let mut notes: Vec<(String, String)> = (0..400)
+        .map(|i| {
+            note(
+                &format!("log/n{i:03}.md"),
+                &format!("# Entry {i}\n\nThe roadmap moved, and the decision about it waits.\n"),
+            )
+        })
+        .collect();
+    notes.push(note(
+        "plans/Plan.md",
+        "# Plan\n\nThe roadmap decision is made.\n",
+    ));
+    let (_temp, engine) = engine(&notes).await;
+
+    let first = engine
+        .search_page(SearchQuery::new("roadmap decision").limit(10))
+        .await
+        .unwrap();
+    assert_eq!(first.total, 401);
+    assert_eq!(first.matches[0].result.path, "plans/Plan.md");
+
+    let mut seen = Vec::new();
+    for offset in (0..401).step_by(25) {
+        let page = engine
+            .search_page(
+                SearchQuery::new("roadmap decision")
+                    .limit(25)
+                    .offset(offset),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 401);
+        seen.extend(page.matches.into_iter().map(|m| m.result.path));
+    }
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(seen.len(), 401, "every match once across the pages");
+    assert_eq!(unique.len(), 401, "no match on two pages");
+    assert_eq!(seen[0], "plans/Plan.md");
+}
