@@ -149,7 +149,7 @@ impl ValidationTools {
         &self,
         vault_file: &turbovault_core::VaultFile,
     ) -> Option<ValidationIssue> {
-        let reason = unreadable_frontmatter_reason(&self.manager, vault_file).await?;
+        let (reason, line) = unreadable_frontmatter_at(&self.manager, vault_file).await?;
         let mut issue = ValidationIssue::new(
             Severity::Error,
             "frontmatter",
@@ -157,7 +157,7 @@ impl ValidationTools {
                 "The frontmatter can't be read, so the note has no properties or tags: {reason}"
             ),
         )
-        .with_line(1)
+        .with_line(line)
         .with_suggestion("Fix the YAML between the `---` lines; edit_note can change it in place");
         issue.path = Some(vault_file.path.clone());
         Some(issue)
@@ -258,6 +258,18 @@ pub(crate) async fn unreadable_frontmatter_reason(
     manager: &VaultManager,
     vault_file: &turbovault_core::VaultFile,
 ) -> Option<String> {
+    unreadable_frontmatter_at(manager, vault_file)
+        .await
+        .map(|(reason, _)| reason)
+}
+
+/// [`unreadable_frontmatter_reason`], with the line of the note the parser
+/// stopped at: where in the file its error points, or the block's first
+/// line when it points nowhere.
+async fn unreadable_frontmatter_at(
+    manager: &VaultManager,
+    vault_file: &turbovault_core::VaultFile,
+) -> Option<(String, usize)> {
     use turbovault_parser::FrontmatterFormat;
 
     // The note's content is its body. Unless more than a byte order mark
@@ -277,12 +289,23 @@ pub(crate) async fn unreadable_frontmatter_reason(
     if written.trim().is_empty() {
         return None;
     }
-    match block.format {
+    // The line of the file the block's text starts on, counting the fence.
+    let first = text[..block.content.start].matches('\n').count() + 1;
+    let reason = match block.format {
         FrontmatterFormat::Toml => turbovault_parser::parse_frontmatter_toml(written).err(),
         _ => match turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(written) {
             Ok(serde_json::Value::Object(_)) => None,
             Ok(_) => Some("it is not a list of `key: value` properties".to_string()),
             Err(reason) => Some(reason),
         },
-    }
+    }?;
+    // Where the YAML parser stopped, as a line of the note.
+    let line = match block.format {
+        FrontmatterFormat::Toml => None,
+        _ => yaml_serde::from_str::<serde_json::Value>(written)
+            .err()
+            .and_then(|error| error.location())
+            .map(|location| first + location.line().saturating_sub(1)),
+    };
+    Some((reason, line.unwrap_or(first)))
 }
