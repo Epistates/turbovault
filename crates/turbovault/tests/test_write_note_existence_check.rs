@@ -32,8 +32,8 @@ async fn a_path_outside_the_vault_gets_the_same_answer_whether_or_not_it_exists(
     let root = TempDir::new().unwrap();
     let vault = root.path().join("vault");
     write(&vault, "A.md", "# A\n");
-    write(root.path(), "outside/id_ed25519", "FAKE\n");
-    write(&vault, ".git/config", "[core]\n");
+    write(root.path(), "outside/private.md", "FAKE\n");
+    write(&vault, ".git/notes.md", "[core]\n");
     let server = ObsidianMcpServer::new().unwrap();
     server
         .multi_vault()
@@ -45,14 +45,14 @@ async fn a_path_outside_the_vault_gets_the_same_answer_whether_or_not_it_exists(
     let there = call(
         &server,
         "write_note",
-        json!({"path": "../outside/id_ed25519", "content": "x"}),
+        json!({"path": "../outside/private.md", "content": "x"}),
     )
     .await
     .unwrap_err();
     let absent = call(
         &server,
         "write_note",
-        json!({"path": "../outside/id_rsa", "content": "x"}),
+        json!({"path": "../outside/absent.md", "content": "x"}),
     )
     .await
     .unwrap_err();
@@ -63,19 +63,19 @@ async fn a_path_outside_the_vault_gets_the_same_answer_whether_or_not_it_exists(
     let protected = call(
         &server,
         "write_note",
-        json!({"path": ".git/config", "content": "x"}),
+        json!({"path": ".git/notes.md", "content": "x"}),
     )
     .await
     .unwrap_err();
     assert!(protected.contains("Protected path"), "{protected}");
 
     assert_eq!(
-        std::fs::read_to_string(root.path().join("outside/id_ed25519")).unwrap(),
+        std::fs::read_to_string(root.path().join("outside/private.md")).unwrap(),
         "FAKE\n"
     );
-    assert!(!root.path().join("outside/id_rsa").exists());
+    assert!(!root.path().join("outside/absent.md").exists());
     assert_eq!(
-        std::fs::read_to_string(vault.join(".git/config")).unwrap(),
+        std::fs::read_to_string(vault.join(".git/notes.md")).unwrap(),
         "[core]\n"
     );
 
