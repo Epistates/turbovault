@@ -18,10 +18,20 @@ commit, and the branch ref is moved by compare-and-swap. Only after the ref
 moves is the working tree materialized to match.
 
 A write touches only the index entries it changes, so it costs the same however
-large the vault is, and it refuses to overwrite a file with uncommitted changes.
-If writing out a commit fails after the ref moved (another git process holding
-`index.lock`, a full disk), a resync marker records what's left, and the next
-write, or `VaultRepo::recover_interrupted_write` at startup, finishes it.
+large the vault is. It reads `.git/index` afresh each time, so a `git commit` or
+`git add` from another process is seen. It compares each file with HEAD through
+Git's line-ending and `ident` filters, as `git status` does, and stores what
+`git add` would. It never overwrites uncommitted work: a staged change anywhere
+refuses the write, and so does an unstaged change to a path it touches, unless
+the write's precondition names that file's bytes as they are now (the caller
+read the person's edit) or the path is a rename's source; then the edit is
+committed first, on its own (`Outside edit to <path>`), and the write lands on
+top in the same ref move. A write inside a submodule is refused. Commits are
+authored as `VaultRepo::with_author` says, and `with_branch` refuses a write
+while another branch is checked out. If writing out a commit fails after the
+ref moved (another git process holding `index.lock`, a full disk), a resync
+marker records what's left, and the next write, or
+`VaultRepo::recover_interrupted_write` at startup, finishes it.
 
 The CAS on the ref is the part that matters. Two writers racing the same vault
 both build their commits, and the loser's ref update fails rather than
@@ -36,8 +46,12 @@ the loser's change is never silently dropped.
   handles cross-process races and the lock registry handles the cheap local
   case.
 - **`FanoutWorktree`** runs a multi-note operation on an isolated branch and
-  merges it back (`MergeStrategy`, `MergeBackResult`). `OrphanFanout` finds
-  worktrees a crashed session left behind.
+  merges it back (`MergeStrategy`, `MergeBackResult`) through the same guards
+  as a write. A merge that doesn't land keeps the branch and worktree, to
+  retry or abandon. `OrphanFanout` finds worktrees a session left behind.
+- **`HistoryEntry`** and `VaultRepo::history`, `resolve_operation`,
+  `changed_since` and `build_revert_changeset` read the branch as an undo
+  log: an operation is a commit, and undoing it is a new commit.
 - **`ChangesetResult`**, **`TreeChange`** and **`PathChange`** describe what a
   commit did, which is what the caller needs to update its indexes.
 
