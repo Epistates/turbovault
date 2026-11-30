@@ -1039,7 +1039,7 @@ mod tests {
         assert_eq!(count_words("日本語のテキスト"), 8);
         assert_eq!(count_words("Rust 很快"), 3);
         assert_eq!(count_words("a-b, c."), 2);
-        assert_eq!(count_words("— 🙂"), 2);
+        assert_eq!(count_words("→ 🙂"), 2);
         assert_eq!(count_words("한국어 문장"), 2);
     }
 

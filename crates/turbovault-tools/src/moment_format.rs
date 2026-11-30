@@ -5,7 +5,7 @@
 //! in its default `en` locale: English names, and the long date formats
 //! (`L`, `LL`, `LLL`, `LLLL`, `LT`, `LTS` and the lowercase `l` forms) as
 //! `en` spells them. Locale weeks (`gggg`, `ww`, `e`) follow [`WeekRules`]:
-//! [`format`] uses moment's `en` rules, where a week starts on Sunday and
+//! [`format()`] uses moment's `en` rules, where a week starts on Sunday and
 //! week 1 is the week holding January 1, and [`format_in`] takes another
 //! locale's. Text in `[brackets]` is literal, and characters that start no
 //! token are copied. A moment token this module doesn't implement (ordinals
