@@ -131,9 +131,30 @@ impl RollbackEngine {
                     current_exists && entry.before_snapshot_id.is_some(),
                 )
             }
-            OperationType::Move => {
-                warnings.push("Move rollback not yet supported".to_string());
+            OperationType::Move if entry.new_path.is_none() => {
+                warnings.push(
+                    "This MOVE was recorded without where the note went, so it can't be moved back"
+                        .to_string(),
+                );
                 (false, false, false)
+            }
+            OperationType::Move => {
+                // Moved back: the note leaves its new path and reappears at
+                // the one it came from.
+                let new_path = entry.new_path.as_deref().unwrap_or_default();
+                let at_new = read_in_vault(vault_path, new_path).await?;
+                if at_new.is_none() {
+                    warnings.push(format!(
+                        "Nothing is at {new_path} now, where the note was moved; nothing to move back"
+                    ));
+                }
+                if current_exists {
+                    warnings.push(format!(
+                        "A note is at {} again; moving back would replace it, so it needs force",
+                        entry.path
+                    ));
+                }
+                (at_new.is_some(), at_new.is_some(), false)
             }
             OperationType::Rollback => match target_state(&entry) {
                 Ok(Target::Absent) => (false, current_exists, false),
@@ -239,6 +260,104 @@ impl RollbackEngine {
             restore,
             restore_snapshot_id,
             current,
+        })
+    }
+
+    /// Work out what undoing the entry `operation_id` does, every operation
+    /// type included: [`Self::plan_entry`].
+    pub async fn plan_undo(
+        &self,
+        operation_id: &str,
+        vault_path: &Path,
+        force: bool,
+    ) -> Result<UndoPlan> {
+        let entry = self
+            .audit_log
+            .get_entry(operation_id)
+            .await?
+            .ok_or_else(|| Error::not_found(format!("Audit entry not found: {}", operation_id)))?;
+        self.plan_entry(entry, vault_path, force).await
+    }
+
+    /// Work out what undoing `entry` does, checked against the vault as it
+    /// is now. A create is undone by removing the note, an update or delete
+    /// by putting its earlier content back, a move by moving the note back,
+    /// a rollback by putting back what it replaced. Unless `force` is set, a
+    /// note that no longer holds what the operation left is refused, since
+    /// undoing would discard whatever changed it since; for a move, so is a
+    /// note at the path it came from. The content put back is checked
+    /// against its snapshot id ([`SnapshotStore::retrieve_bytes`]).
+    pub async fn plan_entry(
+        &self,
+        entry: AuditEntry,
+        vault_path: &Path,
+        force: bool,
+    ) -> Result<UndoPlan> {
+        let current = read_in_vault(vault_path, &entry.path).await?;
+        if let Some(new_path) = moved_to(&entry) {
+            let new_path = new_path.to_string();
+            let Some(moved) = read_in_vault(vault_path, &new_path).await? else {
+                return Err(Error::concurrency_error(format!(
+                    "'{new_path}' is gone, so the move of '{}' to it can't be undone",
+                    entry.path
+                )));
+            };
+            if !force {
+                if entry
+                    .after_hash
+                    .as_deref()
+                    .is_some_and(|after| after != turbovault_core::compute_hash_bytes(&moved))
+                {
+                    return Err(Error::concurrency_error(format!(
+                        "'{new_path}' has changed since operation {}, so moving it back would \
+                         carry that change along. Check rollback_preview, then roll back with \
+                         force to move it back anyway.",
+                        entry.id
+                    )));
+                }
+                if current.is_some() {
+                    return Err(Error::concurrency_error(format!(
+                        "A note is at '{}' again since operation {}, so moving '{new_path}' back \
+                         would replace it. Check rollback_preview, then roll back with force to \
+                         replace it anyway.",
+                        entry.path, entry.id
+                    )));
+                }
+            }
+            let step = UndoStep::MoveBack {
+                from: new_path,
+                to: entry.path.clone(),
+                moved,
+                at_destination: current,
+            };
+            return Ok(UndoPlan {
+                entry,
+                steps: vec![step],
+            });
+        }
+
+        if !force && let Some(change) = changed_since(&entry, current.as_deref()) {
+            return Err(Error::concurrency_error(format!(
+                "'{}' {change} since operation {}, so rolling it back would discard that. \
+                 Check rollback_preview, then roll back with force to discard it anyway.",
+                entry.path, entry.id
+            )));
+        }
+        let step = match target_state(&entry)? {
+            Target::Absent => current.map(|current| UndoStep::Remove {
+                path: entry.path.clone(),
+                current,
+            }),
+            Target::Snapshot(snapshot_id) => Some(UndoStep::Restore {
+                path: entry.path.clone(),
+                content: self.snapshot_store.retrieve_bytes(&snapshot_id).await?,
+                snapshot_id,
+                current,
+            }),
+        };
+        Ok(UndoPlan {
+            entry,
+            steps: step.into_iter().collect(),
         })
     }
 
@@ -356,6 +475,92 @@ impl RollbackPlan {
     }
 }
 
+/// What undoing one audit entry does, checked against the vault as it was
+/// when the plan was made ([`RollbackEngine::plan_entry`]). A writer applying
+/// it should hold each step to the bytes it names, so a change racing the
+/// undo is refused rather than lost.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct UndoPlan {
+    /// The operation being undone.
+    pub entry: AuditEntry,
+    /// What to change, in order. Empty when the vault already holds what the
+    /// undo would leave.
+    pub steps: Vec<UndoStep>,
+}
+
+/// One change an [`UndoPlan`] makes.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum UndoStep {
+    /// Put `content`, from snapshot `snapshot_id`, at `path`, which holds
+    /// `current` now (`None`: nothing).
+    Restore {
+        /// Vault-relative path.
+        path: String,
+        /// The content to put back.
+        content: Vec<u8>,
+        /// The snapshot it comes from.
+        snapshot_id: String,
+        /// What the path holds now.
+        current: Option<Vec<u8>>,
+    },
+    /// Remove `path`, which holds `current` now.
+    Remove {
+        /// Vault-relative path.
+        path: String,
+        /// What it holds now.
+        current: Vec<u8>,
+    },
+    /// Move the note at `from`, which holds `moved`, back to `to`, which
+    /// holds `at_destination` now (normally nothing).
+    MoveBack {
+        /// Where the note is now.
+        from: String,
+        /// Where it goes back to.
+        to: String,
+        /// What it holds.
+        moved: Vec<u8>,
+        /// What the path it goes back to holds now.
+        at_destination: Option<Vec<u8>>,
+    },
+}
+
+impl UndoPlan {
+    /// A description of what applying the plan does.
+    pub fn action(&self) -> String {
+        let undoing = self.entry.operation.to_string().to_lowercase();
+        match self.steps.first() {
+            None => "File already in that state, no action taken".to_string(),
+            Some(UndoStep::Remove { .. }) => format!("Deleted file (undoing {undoing})"),
+            Some(UndoStep::Restore { snapshot_id, .. }) => {
+                format!("Restored content from snapshot {snapshot_id} (undoing {undoing})")
+            }
+            Some(UndoStep::MoveBack { from, to, .. }) => {
+                format!("Moved {from} back to {to} (undoing {undoing})")
+            }
+        }
+    }
+}
+
+/// The path a move entry, or a rollback that was a move, took its note to.
+fn moved_to(entry: &AuditEntry) -> Option<&str> {
+    match entry.operation {
+        OperationType::Move | OperationType::Rollback => entry.new_path.as_deref(),
+        _ => None,
+    }
+}
+
+/// The bytes at the vault-relative `path`, or `None` when nothing is there.
+async fn read_in_vault(vault_path: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    let file_path = PathValidator::validate_path_in_vault(vault_path, Path::new(path))?;
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io_at(path.to_string(), error)),
+    }
+}
+
 /// The state rolling back an entry returns its path to.
 enum Target {
     Absent,
@@ -380,7 +585,8 @@ fn target_state(entry: &AuditEntry) -> Result<Target> {
                 .to_string(),
         )),
         (OperationType::Move, _) => Err(Error::Other(
-            "Rollback of MOVE operations is not supported".to_string(),
+            "A MOVE is undone by moving the note back, which RollbackEngine::plan_undo plans"
+                .to_string(),
         )),
     }
 }
@@ -388,8 +594,9 @@ fn target_state(entry: &AuditEntry) -> Result<Target> {
 /// How the file differs from what `entry` left behind, if it does and the
 /// entry recorded enough to tell.
 fn changed_since(entry: &AuditEntry, current: Option<&[u8]>) -> Option<&'static str> {
-    // A move's path is where the note came from; it can't be rolled back.
-    if entry.operation == OperationType::Move {
+    // A move's path is where the note came from; plan_entry checks a move
+    // against both of its paths.
+    if moved_to(entry).is_some() {
         return None;
     }
     let after_absent = entry.metadata.get("after_absent") == Some(&serde_json::Value::Bool(true));
@@ -669,7 +876,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             move_preview.warnings,
-            vec!["Move rollback not yet supported"]
+            vec!["This MOVE was recorded without where the note went, so it can't be moved back"]
         );
         let rollback_preview = engine
             .preview(&rollback_entry.id, temp_dir.path())
@@ -753,7 +960,11 @@ mod tests {
             .execute(&move_entry.id, temp_dir.path())
             .await
             .unwrap_err();
-        assert!(unsupported_move.to_string().contains("MOVE operations"));
+        assert!(
+            unsupported_move
+                .to_string()
+                .contains("moving the note back")
+        );
         let unsupported_rollback = engine
             .execute(&rollback_entry.id, temp_dir.path())
             .await

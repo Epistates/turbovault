@@ -493,7 +493,8 @@ pub struct BatchResult {
     pub errors: Vec<String>,
     /// Execution records for each operation
     pub records: Vec<OperationRecord>,
-    /// Unique transaction ID
+    /// The batch's id. `audit_log` and `rollback_note` take it as
+    /// `transaction_id` to show or undo the whole batch in one step.
     pub transaction_id: String,
     /// Execution duration in milliseconds
     pub duration_ms: u64,

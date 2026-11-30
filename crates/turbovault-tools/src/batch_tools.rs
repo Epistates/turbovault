@@ -109,6 +109,9 @@ impl BatchTools {
             }
         };
         plan.message = message.to_string();
+        // Its entries carry the batch's id, which audit_log and rollback_note
+        // take to show or undo the whole batch.
+        let plan = plan.with_transaction_id(ran.report.transaction_id.clone());
         let outcome = match self.manager.apply_changes_with_moves(&plan, &moves).await {
             Ok(outcome) => outcome,
             Err(error) => {

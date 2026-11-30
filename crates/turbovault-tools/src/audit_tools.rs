@@ -1,11 +1,78 @@
 //! Audit trail tools for querying operation history and managing rollbacks
 
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use turbovault_audit::{AuditEntry, AuditFilter, AuditLog, AuditStats};
-use turbovault_audit::{RollbackEngine, RollbackPreview, RollbackResult, SnapshotStore};
-use turbovault_core::ChangePlan;
+use turbovault_audit::{RollbackEngine, RollbackPreview, RollbackResult, SnapshotStore, UndoStep};
 use turbovault_core::prelude::*;
+use turbovault_core::{Change, ChangePlan};
 use turbovault_vault::VaultManager;
+
+/// What [`AuditTools::rollback_transaction`] did.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TransactionRollbackResult {
+    /// The transaction undone.
+    pub transaction_id: String,
+    /// The audit entries it undid, oldest first.
+    pub operations: Vec<String>,
+    /// The notes it changed.
+    pub paths: Vec<String>,
+    /// What it did, in words.
+    pub action_taken: String,
+    /// The transaction the undo itself was recorded as, which
+    /// `rollback_note` takes to undo it in turn; `null` when nothing needed
+    /// changing.
+    pub rollback_transaction_id: Option<String>,
+}
+
+/// `change` with `step` added, held to what the step found on disk.
+fn with_step(change: ChangePlan, step: &UndoStep, manager: &VaultManager) -> Result<ChangePlan> {
+    let hold = |change: ChangePlan, path: &str, bytes: Option<&[u8]>| -> Result<ChangePlan> {
+        Ok(match bytes {
+            Some(bytes) => change.expect_blob(path.to_string(), manager.hash_bytes(bytes)?),
+            None => change.expect_absent(path.to_string()),
+        })
+    };
+    match step {
+        UndoStep::Restore {
+            path,
+            content,
+            current,
+            ..
+        } => hold(
+            change.upsert(path.clone(), content.clone()),
+            path,
+            current.as_deref(),
+        ),
+        UndoStep::Remove { path, current } => {
+            hold(change.remove(path.clone()), path, Some(current))
+        }
+        UndoStep::MoveBack {
+            from,
+            to,
+            moved,
+            at_destination,
+        } => {
+            let change = change.with_change(Change::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            });
+            let change = hold(change, from, Some(moved))?;
+            hold(change, to, at_destination.as_deref())
+        }
+        _ => Err(Error::other("an undo step this version can't apply")),
+    }
+}
+
+/// The notes `step` changes.
+fn step_paths(step: &UndoStep) -> Vec<String> {
+    match step {
+        UndoStep::Restore { path, .. } | UndoStep::Remove { path, .. } => vec![path.clone()],
+        UndoStep::MoveBack { from, to, .. } => vec![from.clone(), to.clone()],
+        _ => Vec::new(),
+    }
+}
 
 /// Audit tools for querying and managing the operation audit trail
 pub struct AuditTools {
@@ -54,9 +121,10 @@ impl AuditTools {
 
     /// Roll back `operation_id` through `manager`'s write path, like any
     /// other write: the vault's write lock, its protected-path policy, and a
-    /// precondition that the file still holds what the plan was checked
+    /// precondition that each file still holds what the plan was checked
     /// against, so a change racing the rollback is refused rather than lost.
     /// Unless `force` is set, a file changed since the operation is refused.
+    /// A move is undone by moving the note back.
     ///
     /// The write path records it as a ROLLBACK entry carrying
     /// `rolled_back_operation` and the content it replaced, so it can be
@@ -69,7 +137,7 @@ impl AuditTools {
     ) -> Result<RollbackResult> {
         let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone());
         let plan = engine
-            .plan(operation_id, manager.vault_path(), force)
+            .plan_undo(operation_id, manager.vault_path(), force)
             .await?;
         let path = plan.entry.path.clone();
         let result = |audit_entry_id: String| RollbackResult {
@@ -79,41 +147,112 @@ impl AuditTools {
             action_taken: plan.action(),
             audit_entry_id,
         };
-        if plan.restore.is_none() && plan.current.is_none() {
+        if plan.steps.is_empty() {
             return Ok(result(String::new()));
         }
 
         let metadata = serde_json::json!({
             "rolled_back_operation": operation_id,
             "rolled_back_type": plan.entry.operation.to_string(),
-            "before_absent": plan.current.is_none(),
-            "after_absent": plan.restore.is_none(),
         });
         let mut change = ChangePlan::new(format!("Roll back {} of {}", plan.entry.operation, path))
             .with_metadata(metadata);
-        change = match &plan.restore {
-            Some(content) => change.upsert(path.clone(), content.clone().into_bytes()),
-            None => change.remove(path.clone()),
-        };
-        change = match &plan.current {
-            Some(bytes) => change.expect_blob(path.clone(), manager.hash_bytes(bytes)?),
-            None => change.expect_absent(path.clone()),
-        };
+        for step in &plan.steps {
+            change = with_step(change, step, manager)?;
+        }
         manager.apply_changes(&change).await?.into_result()?;
 
         let recorded = self
             .audit_log
-            .query(&AuditFilter::new().with_path(path.clone()).with_limit(20))
+            .query(&AuditFilter::new().with_limit(20))
             .await?
             .into_iter()
             .find(|entry| {
-                entry.path == path
-                    && entry.metadata.get("rolled_back_operation")
-                        == Some(&serde_json::Value::String(operation_id.to_string()))
+                entry.metadata.get("rolled_back_operation")
+                    == Some(&serde_json::Value::String(operation_id.to_string()))
             })
             .map(|entry| entry.id)
             .unwrap_or_default();
         Ok(result(recorded))
+    }
+
+    /// The entries of the transaction `transaction_id` (one write, batch or
+    /// rollback) that `filter` keeps, newest first, up to its limit.
+    pub async fn transaction_entries(
+        &self,
+        transaction_id: &str,
+        filter: &AuditFilter,
+    ) -> Result<Vec<AuditEntry>> {
+        let mut entries = self.audit_log.transaction(transaction_id).await?;
+        entries.reverse();
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                filter
+                    .path
+                    .as_deref()
+                    .is_none_or(|path| entry.path.contains(path))
+                    && filter
+                        .operation
+                        .as_ref()
+                        .is_none_or(|operation| &entry.operation == operation)
+            })
+            .take(filter.limit)
+            .collect())
+    }
+
+    /// Undo every operation of the transaction `transaction_id` (a batch, or
+    /// every change one write made) as one plan, newest first, through
+    /// `manager`'s write path. Each is checked as [`Self::rollback`] checks
+    /// one: unless `force` is set, a note changed since refuses the whole
+    /// undo, and nothing is written. The ROLLBACK entries it records share a
+    /// transaction of their own, so the undo can be undone the same way.
+    pub async fn rollback_transaction(
+        &self,
+        manager: &VaultManager,
+        transaction_id: &str,
+        force: bool,
+    ) -> Result<TransactionRollbackResult> {
+        let entries = self.audit_log.transaction(transaction_id).await?;
+        if entries.is_empty() {
+            return Err(Error::not_found(format!(
+                "no audit entries for transaction {transaction_id}. Use audit_log to find one"
+            )));
+        }
+        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone());
+        let undone: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        let rollback_id = ChangePlan::new_transaction_id();
+        let mut change = ChangePlan::new(format!("Roll back transaction {transaction_id}"))
+            .with_metadata(serde_json::json!({
+                "rolled_back_transaction": transaction_id,
+                "rolled_back_operations": undone,
+            }))
+            .with_transaction_id(rollback_id.clone());
+        let mut paths = Vec::new();
+        for entry in entries.into_iter().rev() {
+            let plan = engine
+                .plan_entry(entry, manager.vault_path(), force)
+                .await?;
+            for step in &plan.steps {
+                paths.extend(step_paths(step));
+                change = with_step(change, step, manager)?;
+            }
+        }
+        paths.dedup();
+        if !change.changes.is_empty() {
+            manager.apply_changes(&change).await?.into_result()?;
+        }
+        Ok(TransactionRollbackResult {
+            action_taken: format!(
+                "Rolled back {} operation{} of transaction {transaction_id}",
+                undone.len(),
+                if undone.len() == 1 { "" } else { "s" }
+            ),
+            transaction_id: transaction_id.to_string(),
+            operations: undone,
+            paths,
+            rollback_transaction_id: (!change.changes.is_empty()).then_some(rollback_id),
+        })
     }
 
     /// Get the snapshot store (for diff_note_version integration)

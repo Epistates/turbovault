@@ -5,8 +5,9 @@
 
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use turbovault_core::bytes_to_lower_hex;
 use turbovault_core::error::Error;
 use turbovault_core::{Result, SnapshotRetention};
@@ -14,11 +15,19 @@ use turbovault_core::{Result, SnapshotRetention};
 /// How many new snapshots a store writes between retention passes.
 const PRUNE_EVERY: usize = 32;
 
+/// The longest a store that keeps writing goes without a retention pass.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 /// Content-addressed snapshot store
 pub struct SnapshotStore {
     snapshot_dir: PathBuf,
     retention: SnapshotRetention,
     written: AtomicUsize,
+    /// When this store last applied its retention limits; `None` until its
+    /// first new snapshot, which applies them. A server runs one process per
+    /// conversation, so a store that waited for its 32nd snapshot never
+    /// pruned at all.
+    last_prune: Mutex<Option<Instant>>,
 }
 
 impl SnapshotStore {
@@ -29,11 +38,14 @@ impl SnapshotStore {
             snapshot_dir,
             retention: SnapshotRetention::default(),
             written: AtomicUsize::new(0),
+            last_prune: Mutex::new(None),
         }
     }
 
-    /// Delete snapshots past `retention`'s limits, checked every few new
-    /// snapshots and whenever [`Self::prune`] is called.
+    /// Delete snapshots past `retention`'s limits: when the store writes its
+    /// first new snapshot, then every few new snapshots or once an hour,
+    /// and whenever [`Self::prune`] is called (a server calls it when it
+    /// opens a vault).
     pub fn with_retention(mut self, retention: SnapshotRetention) -> Self {
         self.retention = retention;
         self
@@ -42,26 +54,60 @@ impl SnapshotStore {
     /// Store content and return the snapshot ID (SHA-256 hash)
     /// Naturally deduplicates: identical content produces the same hash/filename
     pub async fn store(&self, content: &str) -> Result<String> {
+        self.store_bytes(content.as_bytes()).await
+    }
+
+    /// Store `content`, any bytes, and return its snapshot id: the SHA-256 of
+    /// the bytes. Content stored before is stored once.
+    ///
+    /// The file is written to a temporary name, synced and renamed into
+    /// place, so a crash or a full disk never leaves a snapshot cut short
+    /// under its id. One already there is checked against its id before it
+    /// is trusted, and written again if it doesn't match.
+    pub async fn store_bytes(&self, content: &[u8]) -> Result<String> {
         let id = content_address(content);
         let path = self.snapshot_dir.join(&id);
-
-        // Skip if already stored (content-addressed dedup), marking it used
-        // now so retention keeps it as long as it keeps being recorded.
-        if path.exists() {
-            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
-                let _ = file.set_modified(SystemTime::now());
+        let bytes = content.to_vec();
+        let expected = id.clone();
+        let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            if std::fs::read(&path).is_ok_and(|held| content_address(&held) == expected) {
+                // Mark it used now, so retention keeps it as long as it keeps
+                // being recorded.
+                if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                    let _ = file.set_modified(SystemTime::now());
+                }
+                return Ok(false);
             }
-            return Ok(id);
-        }
+            turbovault_core::write_atomic(&path, &bytes)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("snapshot write task failed: {e}")))?
+        .map_err(Error::io)?;
 
-        tokio::fs::write(&path, content).await.map_err(Error::io)?;
-        if self.retention.is_limited()
-            && (self.written.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(PRUNE_EVERY)
+        if wrote
+            && self.prune_due()
             && let Err(error) = self.prune().await
         {
             tracing::warn!("Snapshot retention pass failed: {}", error);
         }
         Ok(id)
+    }
+
+    /// Whether the store's next new snapshot should be followed by a
+    /// retention pass, counting this one.
+    fn prune_due(&self) -> bool {
+        if !self.retention.is_limited() {
+            return false;
+        }
+        let written = self.written.fetch_add(1, Ordering::Relaxed) + 1;
+        let last = *self
+            .last_prune
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.is_none_or(|last| {
+            written.is_multiple_of(PRUNE_EVERY) || last.elapsed() >= PRUNE_INTERVAL
+        })
     }
 
     /// Delete the snapshots past the store's retention limits: those not
@@ -72,6 +118,10 @@ impl SnapshotStore {
         if !self.retention.is_limited() {
             return Ok(0);
         }
+        *self
+            .last_prune
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         let dir = self.snapshot_dir.clone();
         let retention = self.retention.clone();
         tokio::task::spawn_blocking(move || {
@@ -104,13 +154,32 @@ impl SnapshotStore {
         .map_err(|e| Error::Other(format!("snapshot retention task failed: {e}")))?
     }
 
-    /// Retrieve content by snapshot ID
+    /// Retrieve content by snapshot ID. Errors when the snapshot isn't text;
+    /// see [`Self::retrieve_bytes`].
     pub async fn retrieve(&self, id: &str) -> Result<String> {
+        String::from_utf8(self.retrieve_bytes(id).await?).map_err(|_| {
+            Error::Other(format!(
+                "Snapshot {id} isn't UTF-8 text; read it with retrieve_bytes"
+            ))
+        })
+    }
+
+    /// The bytes of snapshot `id`, checked against the id: a snapshot whose
+    /// bytes don't hash to it (cut short by a crash, or changed on disk) is
+    /// refused rather than handed to a rollback as the note's content.
+    pub async fn retrieve_bytes(&self, id: &str) -> Result<Vec<u8>> {
         let path = self.snapshot_dir.join(id);
         if !path.exists() {
             return Err(Error::not_found(format!("Snapshot not found: {}", id)));
         }
-        tokio::fs::read_to_string(&path).await.map_err(Error::io)
+        let bytes = tokio::fs::read(&path).await.map_err(Error::io)?;
+        if content_address(&bytes) != id {
+            return Err(Error::Other(format!(
+                "Snapshot {id} doesn't hold the content its id names (it was cut short or \
+                 changed on disk), so it can't be restored"
+            )));
+        }
+        Ok(bytes)
     }
 
     /// Check if a snapshot exists
@@ -131,8 +200,8 @@ impl SnapshotStore {
 /// address rather than a comparison: two notes that differ only in Unicode
 /// normalization are different bytes, and a rollback has to restore the ones
 /// that were there.
-fn content_address(content: &str) -> String {
-    bytes_to_lower_hex(Sha256::digest(content.as_bytes()))
+fn content_address(content: &[u8]) -> String {
+    bytes_to_lower_hex(Sha256::digest(content))
 }
 
 #[cfg(test)]
@@ -250,6 +319,46 @@ mod tests {
         age(&store, &id, 3650);
         assert_eq!(store.prune().await.unwrap(), 0);
         assert!(store.exists(&id));
+    }
+
+    /// A snapshot cut short under its id is refused, and storing the content
+    /// again repairs it.
+    #[tokio::test]
+    async fn a_snapshot_that_doesnt_match_its_id_is_refused_and_rewritten() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let store = SnapshotStore::new(temp_dir.path().to_path_buf());
+        let id = store.store("the whole note\n").await.unwrap();
+        std::fs::write(temp_dir.path().join(&id), "the who").unwrap();
+
+        assert!(store.retrieve(&id).await.is_err());
+        assert_eq!(store.store("the whole note\n").await.unwrap(), id);
+        assert_eq!(store.retrieve(&id).await.unwrap(), "the whole note\n");
+    }
+
+    /// Bytes that aren't text are stored and read back as they are.
+    #[tokio::test]
+    async fn bytes_that_arent_text_are_kept() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let store = SnapshotStore::new(temp_dir.path().to_path_buf());
+        let latin1: &[u8] = b"caf\xe9";
+        let id = store.store_bytes(latin1).await.unwrap();
+        assert_eq!(store.retrieve_bytes(&id).await.unwrap(), latin1);
+        assert!(store.retrieve(&id).await.is_err());
+    }
+
+    /// The first new snapshot a store writes applies the limits, so a
+    /// short-lived process prunes too.
+    #[tokio::test]
+    async fn the_first_new_snapshot_applies_the_limits() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let old = SnapshotStore::new(temp_dir.path().to_path_buf());
+        for n in 0..10 {
+            old.store(&format!("old {n}")).await.unwrap();
+        }
+        let store = SnapshotStore::new(temp_dir.path().to_path_buf())
+            .with_retention(SnapshotRetention::default().with_max_count(3));
+        store.store("new").await.unwrap();
+        assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 3);
     }
 
     #[tokio::test]

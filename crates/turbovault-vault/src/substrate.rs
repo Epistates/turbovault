@@ -289,13 +289,21 @@ impl DirectSubstrate {
         // plan is one logical mutation, so its entries share one origin. A
         // partially-applied plan still stamps the entries that landed, which
         // is what lets a consumer attribute the prefix it can see.
-        let metadata = plan.metadata.as_ref();
+        // The same goes for its transaction id: the one the plan names, or a
+        // fresh one, so every entry of one write, batch or rollback can be
+        // found and undone together.
+        let recorded = Recorded {
+            metadata: plan.metadata.as_ref(),
+            transaction_id: plan
+                .transaction_id()
+                .map_or_else(ChangePlan::new_transaction_id, str::to_string),
+        };
 
         for (idx, change) in plan.changes.iter().enumerate() {
             let applied = match change {
-                Change::Upsert { path, content } => self.upsert(path, content, metadata).await,
-                Change::Remove { path } => self.remove(path, metadata).await,
-                Change::Rename { from, to } => self.rename(from, to, metadata).await,
+                Change::Upsert { path, content } => self.upsert(path, content, &recorded).await,
+                Change::Remove { path } => self.remove(path, &recorded).await,
+                Change::Rename { from, to } => self.rename(from, to, &recorded).await,
             };
             if let Err(e) = applied {
                 // Report what landed instead of discarding it with `?` —
@@ -370,12 +378,7 @@ impl DirectSubstrate {
 
     /// Write `content` to `path` via temp+rename — the pre-M3a
     /// `VaultManager::write_file` body.
-    async fn upsert(
-        &self,
-        path: &str,
-        content: &[u8],
-        metadata: Option<&serde_json::Value>,
-    ) -> Result<()> {
+    async fn upsert(&self, path: &str, content: &[u8], recorded: &Recorded<'_>) -> Result<()> {
         let full = self.full_path(path);
         let before = read_if_present(&full).await?;
 
@@ -398,14 +401,14 @@ impl DirectSubstrate {
             before.as_deref(),
             Some(content),
             None,
-            metadata,
+            recorded,
         )
         .await;
         Ok(())
     }
 
     /// The pre-M3a `VaultManager::delete_file` body.
-    async fn remove(&self, path: &str, metadata: Option<&serde_json::Value>) -> Result<()> {
+    async fn remove(&self, path: &str, recorded: &Recorded<'_>) -> Result<()> {
         let full = self.full_path(path);
         let before = read_if_present(&full).await?;
         // A caller that registered an `ExpectExists`/`ExpectBlob` precondition
@@ -425,7 +428,7 @@ impl DirectSubstrate {
             before.as_deref(),
             None,
             None,
-            metadata,
+            recorded,
         )
         .await;
         Ok(())
@@ -433,12 +436,7 @@ impl DirectSubstrate {
 
     /// The pre-M3a `VaultManager::move_file` body (rename with cross-device
     /// fallback; raw bytes preserved for non-UTF-8 attachments).
-    async fn rename(
-        &self,
-        from: &str,
-        to: &str,
-        metadata: Option<&serde_json::Value>,
-    ) -> Result<()> {
+    async fn rename(&self, from: &str, to: &str, recorded: &Recorded<'_>) -> Result<()> {
         let from_full = self.full_path(from);
         let to_full = self.full_path(to);
         // Same NotFound translation as `remove`, and the same caveat: only a
@@ -477,7 +475,7 @@ impl DirectSubstrate {
             Some(&bytes),
             Some(&bytes),
             Some(to),
-            metadata,
+            recorded,
         )
         .await;
         Ok(())
@@ -495,28 +493,40 @@ impl DirectSubstrate {
         before: Option<&[u8]>,
         after: Option<&[u8]>,
         new_path: Option<&str>,
-        metadata: Option<&serde_json::Value>,
+        recorded: &Recorded<'_>,
     ) {
         let (Some(audit_log), Some(snapshot_store)) = (&self.audit_log, &self.snapshot_store)
         else {
             return;
         };
+        let metadata = recorded.metadata;
 
         // A rollback applied through the write path is recorded as the
         // rollback it is, with the content it replaced as its before-state,
         // so it can be rolled back in turn.
-        let operation = if metadata.is_some_and(|m| m.get("rolled_back_operation").is_some()) {
+        let is_rollback = metadata.is_some_and(|m| {
+            m.get("rolled_back_operation").is_some() || m.get("rolled_back_transaction").is_some()
+        });
+        let operation = if is_rollback {
             OperationType::Rollback
         } else {
             operation
         };
-        let mut entry = AuditEntry::new(operation, rel_path);
+        let mut entry = AuditEntry::new(operation, rel_path)
+            .with_transaction_id(recorded.transaction_id.clone());
         if let Some(new_path) = new_path {
             entry = entry.with_new_path(new_path);
         }
-        // Verbatim: the caller's metadata is not interpreted here, only carried.
+        // Verbatim: the caller's metadata is not interpreted here, only
+        // carried. A rollback's also says whether its path was absent before
+        // and after it, which is what undoing it in turn needs.
         if let Some(metadata) = metadata {
-            entry = entry.with_metadata(metadata.clone());
+            let mut metadata = metadata.clone();
+            if is_rollback && let Some(object) = metadata.as_object_mut() {
+                object.insert("before_absent".into(), before.is_none().into());
+                object.insert("after_absent".into(), after.is_none().into());
+            }
+            entry = entry.with_metadata(metadata);
         }
 
         if let Some(before) = before.and_then(|b| std::str::from_utf8(b).ok()) {
@@ -540,6 +550,14 @@ impl DirectSubstrate {
             tracing::warn!("Failed to record audit entry: {}", e);
         }
     }
+}
+
+/// What every audit entry of one plan is recorded with.
+struct Recorded<'a> {
+    /// The plan's metadata, carried verbatim.
+    metadata: Option<&'a serde_json::Value>,
+    /// The plan's transaction id.
+    transaction_id: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -613,7 +631,12 @@ impl GitSubstrate {
 
     /// Apply `plan` as one commit: all of it lands or none of it does.
     pub async fn apply(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
-        let plan_owned = plan.clone();
+        let mut plan_owned = plan.clone();
+        // A plan that names its transaction says so in a trailer, so
+        // `audit_log` and `rollback_note` can find its commit by that id.
+        if let Some(id) = plan.transaction_id() {
+            plan_owned.message = format!("{}\n\nTurboVault-Transaction: {id}", plan.message);
+        }
         let include_ignored = self.include_ignored;
         // `VaultRepo` is `Send` but `!Sync`; the substrate work is blocking
         // libgit2, so it moves to the blocking pool (mirrors `apply_txn`).

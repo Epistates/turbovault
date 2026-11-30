@@ -53,6 +53,22 @@ enum RollbackPayload {
     Entry(turbovault_audit::RollbackResult),
     /// On a Git-backed vault: a commit rolled back.
     Commit(turbovault_tools::GitRollbackResult),
+    /// A whole transaction rolled back (`transaction_id`).
+    Transaction(turbovault_tools::TransactionRollbackResult),
+}
+
+/// What `rollback_note` was asked to undo.
+enum RollbackTarget {
+    Operation(String),
+    Transaction(String),
+}
+
+impl RollbackTarget {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Operation(id) | Self::Transaction(id) => id,
+        }
+    }
 }
 
 /// `operation` as an operation type.
@@ -106,6 +122,10 @@ impl AuditProvider {
         )]
         operation: Option<String>,
         #[description(
+            "Only the operations of one batch or one write: the `transaction_id` from batch_execute, or of an audit_log entry. On a Git vault, a batch's commit."
+        )]
+        transaction_id: Option<String>,
+        #[description(
             "Return statistics instead of entries. Default false; the filters and paging don't apply to it."
         )]
         summary: Option<bool>,
@@ -139,7 +159,7 @@ impl AuditProvider {
                 .to_json();
             }
             let commits = history
-                .log(path, operation, None, fetch)
+                .log(path, operation, transaction_id, fetch)
                 .await
                 .map_err(to_mcp_error)?;
             let (commits, page) = request.slice_ranked(commits);
@@ -174,7 +194,11 @@ impl AuditProvider {
         if let Some(op_type) = operation {
             filter = filter.with_operation(op_type);
         }
-        let entries = audit_tools.query_log(&filter).await.map_err(to_mcp_error)?;
+        let entries = match transaction_id {
+            Some(id) => audit_tools.transaction_entries(&id, &filter).await,
+            None => audit_tools.query_log(&filter).await,
+        }
+        .map_err(to_mcp_error)?;
         let (entries, page) = request.slice_ranked(entries);
         StandardResponse::new(&vault_name, "audit_log", AuditLogPayload::Entries(entries))
             .with_page(page)
@@ -229,7 +253,7 @@ impl AuditProvider {
     }
 
     #[tool(
-        description = "Undo one operation from the audit trail: restore the note to its content before it, or remove a note it created. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
+        description = "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
         title = "Roll Back Note",
         tags = ["write", "audit"],
         read_only = false,
@@ -240,8 +264,14 @@ impl AuditProvider {
     )]
     async fn rollback_note(
         &self,
-        #[description("The `id` of the audit_log entry to undo; on a Git vault, a commit id.")]
-        operation_id: String,
+        #[description(
+            "The `id` of the audit_log entry to undo; on a Git vault, a commit id. Give this or transaction_id."
+        )]
+        operation_id: Option<String>,
+        #[description(
+            "Undo every operation of one batch or one write together: the `transaction_id` from batch_execute, or of an audit_log entry. Give this or operation_id."
+        )]
+        transaction_id: Option<String>,
         #[description(
             "Roll back even though a note changed since that operation, discarding the later change. Default false."
         )]
@@ -250,11 +280,22 @@ impl AuditProvider {
     ) -> McpResult<serde_json::Value> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
+        let target = match (operation_id, transaction_id) {
+            (Some(id), None) => RollbackTarget::Operation(id),
+            (None, Some(id)) => RollbackTarget::Transaction(id),
+            _ => {
+                return Err(McpError::invalid_params(
+                    "give exactly one of `operation_id` (an audit_log entry) or `transaction_id` (a batch or write)"
+                        .to_string(),
+                ));
+            }
+        };
         if force == Some(true) {
             self.confirm_destructive(
                 ctx,
                 format!(
-                    "Roll back operation `{operation_id}` in the vault `{vault_name}` even though the note changed since? The later changes will be lost."
+                    "Roll back `{}` in the vault `{vault_name}` even though notes changed since? The later changes will be lost.",
+                    target.as_str()
                 ),
             )
             .await?;
@@ -263,19 +304,37 @@ impl AuditProvider {
 
         let (payload, paths) = if manager.is_git_backed() {
             let result = GitHistoryTools::new(Arc::clone(&manager))
-                .rollback(&operation_id, force)
+                .rollback(target.as_str(), force)
                 .await
                 .map_err(rollback_error)?;
             let paths = result.paths.clone();
             (RollbackPayload::Commit(result), paths)
         } else {
             let audit_tools = self.get_audit_tools().await?;
-            let result = audit_tools
-                .rollback(&manager, &operation_id, force)
-                .await
-                .map_err(rollback_error)?;
-            let paths = vec![result.path.clone()];
-            (RollbackPayload::Entry(result), paths)
+            match &target {
+                RollbackTarget::Operation(id) => {
+                    let result = audit_tools
+                        .rollback(&manager, id, force)
+                        .await
+                        .map_err(rollback_error)?;
+                    // A move back changes the path it left as well.
+                    let mut paths = vec![result.path.clone()];
+                    if let Ok(Some(entry)) = audit_tools.audit_log().get_entry(id).await
+                        && let Some(new_path) = entry.new_path
+                    {
+                        paths.push(new_path);
+                    }
+                    (RollbackPayload::Entry(result), paths)
+                }
+                RollbackTarget::Transaction(id) => {
+                    let result = audit_tools
+                        .rollback_transaction(&manager, id, force)
+                        .await
+                        .map_err(rollback_error)?;
+                    let paths = result.paths.clone();
+                    (RollbackPayload::Transaction(result), paths)
+                }
+            }
         };
 
         // A rollback restores prior content or removes a created note; either

@@ -198,7 +198,7 @@ pub mod wikilink_rewriter;
 pub mod sql_engine;
 
 pub use analysis_tools::{AnalysisTools, VaultStats};
-pub use audit_tools::AuditTools;
+pub use audit_tools::{AuditTools, TransactionRollbackResult};
 pub use batch_tools::BatchTools;
 pub use canvas_tools::CanvasTools;
 pub use diff_tools::{DiffResult, DiffSummary, DiffTools};

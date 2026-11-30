@@ -8833,6 +8833,13 @@
             "null"
           ]
         },
+        "transaction_id": {
+          "description": "Only the operations of one batch or one write: the `transaction_id` from batch_execute, or of an audit_log entry. On a Git vault, a batch's commit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "vault": {
           "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
           "type": "string"
@@ -8938,6 +8945,12 @@
             },
             "timestamp": {
               "type": "string"
+            },
+            "transaction_id": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -9403,7 +9416,7 @@
       "readOnlyHint": false,
       "title": "Roll Back Note"
     },
-    "description": "Undo one operation from the audit trail: restore the note to its content before it, or remove a note it created. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
+    "description": "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -9416,17 +9429,24 @@
           ]
         },
         "operation_id": {
-          "description": "The `id` of the audit_log entry to undo; on a Git vault, a commit id.",
-          "type": "string"
+          "description": "The `id` of the audit_log entry to undo; on a Git vault, a commit id. Give this or transaction_id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transaction_id": {
+          "description": "Undo every operation of one batch or one write together: the `transaction_id` from batch_execute, or of an audit_log entry. Give this or operation_id.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "vault": {
           "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
           "type": "string"
         }
       },
-      "required": [
-        "operation_id"
-      ],
       "type": "object"
     },
     "name": "rollback_note",
@@ -9467,6 +9487,9 @@
             },
             {
               "$ref": "#/$defs/GitRollbackResult"
+            },
+            {
+              "$ref": "#/$defs/TransactionRollbackResult"
             }
           ]
         },
@@ -9494,6 +9517,41 @@
             "success",
             "action_taken",
             "audit_entry_id"
+          ],
+          "type": "object"
+        },
+        "TransactionRollbackResult": {
+          "properties": {
+            "action_taken": {
+              "type": "string"
+            },
+            "operations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "rollback_transaction_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "transaction_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "transaction_id",
+            "operations",
+            "paths",
+            "action_taken"
           ],
           "type": "object"
         }

@@ -1405,6 +1405,14 @@ impl CoreToolHandler {
                         .with_retention(retention),
                 );
                 manager.set_audit_log(audit_log.clone(), snapshot_store.clone());
+                // Apply the retention limits when the vault opens, so a
+                // process that never writes a snapshot still prunes.
+                let pruning = Arc::clone(&snapshot_store);
+                tokio::spawn(async move {
+                    if let Err(error) = pruning.prune().await {
+                        tracing::warn!("Snapshot retention pass failed: {error}");
+                    }
+                });
                 Some((audit_log, snapshot_store))
             }
             Err(error) => {

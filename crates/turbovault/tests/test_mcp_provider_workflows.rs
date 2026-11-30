@@ -1785,7 +1785,7 @@ async fn rollback_guards_later_edits_and_can_be_undone() {
 }
 
 #[tokio::test]
-async fn audit_create_delete_and_unsupported_rollbacks_keep_public_state_consistent() {
+async fn audit_create_delete_and_move_rollbacks_keep_public_state_consistent() {
     let (_temp, server) = registered_server("audit-operation-matrix").await;
     write_note(&server, "target.md", "# Target\n").await;
     write_note(&server, "created.md", "# Created\n\n[[target]]\n").await;
@@ -1900,21 +1900,25 @@ async fn audit_create_delete_and_unsupported_rollbacks_keep_public_state_consist
     )
     .await;
     assert_eq!(move_preview["data"]["would_modify"], false);
+    assert_eq!(move_preview["data"]["would_create"], true);
+    assert_eq!(move_preview["data"]["would_delete"], true);
+    assert!(move_preview.get("warnings").is_none());
+    call(&server, "rollback_note", json!({"operation_id": move_id})).await;
+    let moved_back = call(&server, "read_note", json!({"path": "move.md"})).await;
     assert_eq!(
-        move_preview["warnings"],
-        json!(["Move rollback not yet supported"])
+        moved_back["data"]["content"],
+        "# Move
+"
     );
-    let unsupported_move =
-        call_error(&server, "rollback_note", json!({"operation_id": move_id})).await;
-    assert!(unsupported_move.contains("MOVE operations is not supported"));
+    call_error(&server, "read_note", json!({"path": "moved.md"})).await;
 
     let rollback_entries = call(
         &server,
         "audit_log",
-        json!({"operation": "ROLLBACK", "limit": 5}),
+        json!({"operation": "ROLLBACK", "path": "deleted.md", "limit": 5}),
     )
     .await;
-    assert_eq!(rollback_entries["count"], 2);
+    assert_eq!(rollback_entries["count"], 1);
     // The newest rollback recreated deleted.md; rolling it back deletes it
     // again, and nothing has changed it since.
     let rollback_id = rollback_entries["data"][0]["id"]
@@ -1938,11 +1942,11 @@ async fn audit_create_delete_and_unsupported_rollbacks_keep_public_state_consist
     }
 
     let stats = call(&server, "audit_log", json!({"summary": true})).await;
-    assert_eq!(stats["data"]["total_operations"], 8);
+    assert_eq!(stats["data"]["total_operations"], 9);
     assert_eq!(stats["data"]["operations_by_type"]["CREATE"], 4);
     assert_eq!(stats["data"]["operations_by_type"]["DELETE"], 1);
     assert_eq!(stats["data"]["operations_by_type"]["MOVE"], 1);
-    assert_eq!(stats["data"]["operations_by_type"]["ROLLBACK"], 2);
+    assert_eq!(stats["data"]["operations_by_type"]["ROLLBACK"], 3);
 }
 
 const PARTIAL_LOG: &str = r#"---
