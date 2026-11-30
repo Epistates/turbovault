@@ -5332,9 +5332,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "489214e9326eb2748d9686a92227ac2c72265bebf09599098f62c4025b9571da"
+checksum = "a9bdf56e90125d4a0b1f292a20e5df0b79818e8f9514f81d00f76153ce8a13c5"
 dependencies = [
  "axum",
  "schemars 1.2.3",
@@ -5356,9 +5356,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-auth"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7900b692142bb417146bef068d1c1c67f9e0007db72c6da525398029721b3145"
+checksum = "bdd983e1716962f6e5ba0e9712d6ec985e65591f7aaaca58538463eb09fc4991"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -5386,9 +5386,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-client"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9359df8e36d44c4fadfc0762ce560d9b339fe49bd341fc0efcf58a9ef4826f80"
+checksum = "faddb678ea45d47e07b32c80aa25a2b1bcbc71a80936cc204e6aa6aab9dd41ce"
 dependencies = [
  "futures",
  "futures-util",
@@ -5407,9 +5407,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-core"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928018daf3808d69ff5566fcc46fd86dc3d86c23c09b774faba0cf9d9f7f7db"
+checksum = "08d213aa78b3307b3239fb593775128ee1f8076e1a3b46fc279b32d986aa19f5"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5424,9 +5424,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-http"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53e5a15e749b5d7f2d79691554e77996203ee16ec9a12e438009927f19220946"
+checksum = "063de806600e0e5c10e4ec1503c377c520230b23d8adc56a572b36c0d5d08aa0"
 dependencies = [
  "bytes",
  "fastrand",
@@ -5443,9 +5443,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-macros"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2d48ee3ddb1eed8c89ac84c9f444320b812f1208277646610914f072b65dc14"
+checksum = "b6c6c6eb98cb91c70adaa1ade6574aa3c97867dd121a657210ee1aa1d1ac3f18"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5455,9 +5455,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d5a0ab4e65462f7719774580009f78b30c23e28721a82521a3d61cefefa5efc"
+checksum = "3755d23d6b93d4de58e615f0d263885500651d15851ed0ca7c1fa8b1a7571206"
 dependencies = [
  "bytes",
  "chrono",
@@ -5486,9 +5486,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-server"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac5e4cd1ec8e148db7c28d62cd092f39086f631cf1fe58696c134832bbeb3854"
+checksum = "1397209e4a6292bbdce24a2cd4ac66e59a422051281ec5775718131351eb7f4f"
 dependencies = [
  "async-stream",
  "axum",
@@ -5518,9 +5518,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-stdio"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccc9669faa67876c3224467b5da29183f1e670bad9a7b5dd0c9bf893620ac0fb"
+checksum = "de90576bf53e05c1357c0083e89000d8ae1a2d813ac2abba20ccdca799f149c4"
 dependencies = [
  "bytes",
  "futures",
@@ -5536,9 +5536,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-tcp"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "055752009622e2624563464600ca60f80cc7ccefe7721a82fc8a537b29f70543"
+checksum = "c904ed00caf8f1b226d534c221327306cca18d364d8d8f1dd91f1efc9ca6f953"
 dependencies = [
  "bytes",
  "futures",
@@ -5554,9 +5554,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-telemetry"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c820cf488e4cd51731f1d8ba1ca3d7362a70a76b80c066712d58c10c7bc3f45"
+checksum = "253a48af3a5fbf75f7aff423ea36b21c87567a1a74a50e54a8208f55434ccb49"
 dependencies = [
  "futures-util",
  "http",
@@ -5577,9 +5577,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-transport"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a58154588afa7833b69222d5959b33e13c697980282f1b97f2e622e8faf7a7b6"
+checksum = "02a246e65c5016d5013bf4e9f5861eb67ec084d0b3f1dc27dc4cad5a2726db91"
 dependencies = [
  "bytes",
  "chrono",
@@ -5609,9 +5609,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-transport-traits"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6ff70b48c6507bc6fc1158fa647db8a86eecec80cbab6fcbf7add1db110d697"
+checksum = "75cb7d44b96246fee179ca5f531fb657a95af2cfeec62a67d85a87faa7deea2d"
 dependencies = [
  "bytes",
  "serde",
@@ -5624,9 +5624,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-types"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "194e8966c15abd2e44f1ac099a1a8482e2910ff15f6cb2a5d2e14cc576481e96"
+checksum = "b3d811dcd1c96163bd64a3fd66d2b558517d1fcc6525f8c1de0b3f471ecc9e88"
 dependencies = [
  "serde",
  "serde_json",
@@ -5634,9 +5634,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-unix"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7f2b071a5d53008f6d463ec075d727594cb17b4a5c979dc2cb5f6fb7aff8c19"
+checksum = "d809b8874483f52c8d9abda5d79693fdfc342e7443bb6d0e755522ce854db1d9"
 dependencies = [
  "bytes",
  "futures",
@@ -5652,9 +5652,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-websocket"
-version = "3.7.1"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "251744131fc5361ae8f44b23290e903acad72244ebcca5f8a1081bccbd47214e"
+checksum = "2fc2ff5f9af9a40c1c1497f700fdf9b0e02d057a73bdac17ea573d75e44d1095"
 dependencies = [
  "backon",
  "bytes",

@@ -127,8 +127,8 @@ pub struct Args {
     #[arg(long, env = "TURBOVAULT_RATE_LIMIT_WINDOW_SECS")]
     rate_limit_window_secs: Option<u64>,
 
-    /// Comma-separated browser origins the HTTP transport accepts, besides
-    /// localhost.
+    /// Comma-separated browser origins the HTTP transport accepts. A page
+    /// served from localhost is admitted only when its origin is listed.
     #[arg(long, value_delimiter = ',', env = "TURBOVAULT_ALLOWED_ORIGINS")]
     allowed_origins: Vec<String>,
 
