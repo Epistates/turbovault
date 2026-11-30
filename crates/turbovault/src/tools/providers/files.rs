@@ -453,7 +453,7 @@ impl FileProvider {
         let backlinks = inbound_backlinks(&manager, &path).await?;
         if mode == "refuse" && !backlinks.is_empty() {
             return Err(McpError::invalid_params(format!(
-                "delete_note refused: '{path}' has {} inbound backlink(s): {}. Pass on_backlinks='rewrite-stale-callout' to strike them through, or on_backlinks='force' to leave them broken.",
+                "delete_note refused: '{path}' has {} inbound backlink(s): {}. Pass on_backlinks='rewrite-stale-callout' to strike them through, or force: true (the same as on_backlinks='force') to delete it and leave them broken.",
                 backlinks.len(),
                 backlinks
                     .iter()
