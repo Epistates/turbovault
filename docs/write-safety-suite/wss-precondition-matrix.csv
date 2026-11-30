@@ -16,12 +16,12 @@ git,delete_note,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N
 git,delete_note,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
 git,delete_note,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,delete_note,Wrong,NoFile,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
-git,update_frontmatter,Exists,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,update_frontmatter,Exists,NoFile,Ok,ConcurrencyError,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,Ok
 git,update_frontmatter,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,update_frontmatter,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
 git,update_frontmatter,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,update_frontmatter,Wrong,NoFile,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
-git,manage_tags,Exists,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,manage_tags,Exists,NoFile,Ok,ConcurrencyError,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,Ok
 git,manage_tags,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,manage_tags,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
 git,manage_tags,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok

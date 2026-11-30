@@ -89,28 +89,20 @@ impl Op<WireWorld> for UpdateFrontmatter {
 
 /// The **full** `update_frontmatter` matrix. In-place op → precondition axis
 /// {Exists, Head, Index, Workdir, Wrong}; desired outcomes are identical to
-/// `edit_note`'s, except `Exists` on an outside edit, which refuses here: the
-/// update holds its write to `ExpectExists`, not to the bytes it read. The
-/// `e---u`/Untracked `Exists` cells split the two backends with DIFFERENT
-/// `expected`: on git a dirty untracked tree refuses, on direct the file is merely
-/// present so `ExpectExists` is satisfied. Both values come from the CSV's
-/// `backend` column and `just wss-audit` enforces them.
+/// `edit_note`'s. With no hash the change is held to the bytes it read, so on
+/// an outside edit (`etc-u`, `e---u`) it commits that edit first and goes
+/// ahead, as `docs/write-safety-suite/dirty-tree-policy.md` says.
 const CASES: &[Case] = &[
     // ── ExpectExists (in-place default, dirty-gated) ─────────────────────────
     Case::new(P::Exists, S::Absent, O::NoFile),
     Case::new(P::Exists, S::CleanCommitted, O::Ok),
     Case::new(P::Exists, S::CommittedStaged, O::ConcurrencyError),
-    Case::new(P::Exists, S::CommittedUnstaged, O::ConcurrencyError),
+    Case::new(P::Exists, S::CommittedUnstaged, O::Ok),
     Case::new(P::Exists, S::CommittedStagedUnstaged, O::ConcurrencyError),
     Case::new(P::Exists, S::NewStaged, O::ConcurrencyError),
     Case::new(P::Exists, S::IntentToAdd, O::ConcurrencyError),
     Case::new(P::Exists, S::NewStagedUnstaged, O::ConcurrencyError),
-    // DIFFERENT `expected` per backend, straight from the CSV's `backend` column:
-    // on git `e---u` is a dirty untracked tree, so the update refuses; on direct it
-    // is merely a present file (direct is git-blind), so `ExpectExists` is satisfied
-    // and the update proceeds. Not a backend lag — do not unify them.
-    Case::new(P::Exists, S::Untracked, O::ConcurrencyError).on(Backend::Git),
-    Case::new(P::Exists, S::Untracked, O::Ok).on(Backend::Direct),
+    Case::new(P::Exists, S::Untracked, O::Ok),
     // ── ExpectBlob(HEAD) — defined iff committed ─────────────────────────────
     Case::new(P::Head, S::CleanCommitted, O::Ok),
     Case::new(P::Head, S::CommittedStaged, O::ConcurrencyError),

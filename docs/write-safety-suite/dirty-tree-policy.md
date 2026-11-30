@@ -43,11 +43,11 @@ HEAD while nothing is staged:
   and committing it would consume the commit the person was about to make.
 
 Tools that read the note themselves and hold their write to what they read count as
-based on the bytes on disk: `edit_note` with no `expected_hash` applies its edit to the
-person's text, so on an outside edit it commits that edit and goes ahead, as it would
-on the direct backend. `update_frontmatter`, `manage_tags` and a one-op batch edit hold
-their write to `ExpectExists` instead, so they still refuse without a hash. The batch
-edit's cells are pending in the matrix for that reason (`pending-baseline`).
+based on the bytes on disk: `edit_note`, `update_frontmatter` and `manage_tags` with no
+`expected_hash` apply their change to the person's text, so on an outside edit they
+commit that edit and go ahead, as they would on the direct backend. A one-op batch
+edit holds its write to `ExpectExists` instead, so it still refuses without a hash.
+Its cells are pending in the matrix for that reason (`pending-baseline`).
 
 This reverses Option 2's rejection below for one case only, the case where the caller
 has demonstrably seen the person's change: then the commit records what was on disk

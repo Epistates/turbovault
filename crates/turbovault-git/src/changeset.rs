@@ -575,7 +575,7 @@ mod tests {
     /// Without the hash of the person's edit the write is refused, and the
     /// refusal says which hash would let it go ahead.
     #[test]
-    fn a_write_over_an_unread_outside_edit_names_the_hash_to_use() {
+    fn a_write_over_an_unread_outside_edit_sends_the_agent_to_read_it() {
         let (_tmp, vr) = open_unborn();
         vr.commit_changeset(&ChangePlan::new("seed").create("note.md", "v1"))
             .unwrap();
@@ -589,7 +589,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("outside TurboVault"), "{error}");
-        assert!(error.contains(&read.to_string()), "{error}");
+        // Handing over the hash would let a write go ahead over an edit
+        // nobody read, so the refusal sends the agent to read the note.
+        assert!(!error.contains(&read.to_string()), "{error}");
         assert!(error.contains("read_note"), "{error}");
         assert_eq!(vr.head_oid(), head);
         assert_eq!(read_wt(&vr, "note.md"), "a person's edit");
