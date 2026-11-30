@@ -14,6 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A fanout follows its base vault's settings.** Its vault takes the base vault's `allowed_operations`, `excluded_paths`, `allowed_extensions` and `max_file_size`, and its merge back is held to the base vault's `allowed_operations` as well as its rules.
 - **A Git-backed vault's repository has to be its own folder's.** A repository whose working tree is set elsewhere (`core.worktree`), or whose `.git` names another repository, is refused when the vault opens. A fanout's linked worktree still opens.
 - **Finishing an interrupted Git write writes only inside the working tree.** A path that isn't plain and relative, or lies under a symlinked folder, is refused.
+- **Snapshots and the audit log are read and written only inside the vault.** A snapshot id has to be a SHA-256 digest before it names a file, and an audit folder, log or snapshot that is a symbolic link is refused.
+- **The audit log is anchored outside the vault.** The server keeps each log's entry count and last hash under its cache folder, so `audit_log` with `summary: true` reports a log cut short as `truncated`, one rewritten as `replaced`, and entries with no chain as `unverifiable`, in a new `status` field and in `broken_at`.
+- **Token files, the vault registry and audit state are private to their owner.** A bearer token file other users can open is refused, with a note to `chmod 600` it. The registry folders are created 0700 and its files 0600, and the audit folders 0700 with the log and snapshots 0600; older ones are tightened when the vault opens.
+- **`add_vault` refuses a folder that overlaps a registered vault**, compared by real path: the same folder, one inside it, or one holding it. It also refuses a `.git`, `.obsidian`, `.turbovault` or `node_modules` folder and anything inside one.
+- **`add_vault` with `create` makes a vault only in a new or empty folder**, and its starter files are created new.
+- **Protected and excluded names are compared the way the filesystem compares them**: in Unicode NFC, case-folded, with trailing dots and spaces dropped. The note tools and the vault scan share the one test.
+- **Periodic-note and Bases settings are read only from regular files inside the vault**, up to the size limit.
+- **`write_note` resolves its path before checking whether a note is there**, so its answer is never about a file outside the vault or under a protected folder.
+- **A path that leaves the vault is refused without naming the server's folders.** The traversal error named the absolute path the request resolved to, and a `resources/read` error could name paths on the server's disk. The traversal error now repeats the path as the caller gave it, and resource errors write paths relative to the vault, as tool errors do.
+- **Notes are served as resources only to a client that may call `read_note`.** Disabling or hiding `read_note` now turns note resources off too.
+- **The SQL `path` column always holds the note's real path.** A `path` key in a note's frontmatter replaced it in query results and in the inspected schema.
+- **`visualize` fills its page's placeholders in one pass**, so a note name that spells a placeholder stays text. By default it writes the page under TurboVault's cache folder, outside the vault, and it never writes over a file that isn't a page it wrote.
+- **Parsing and queries are bounded on any input.** Frontmatter whose aliases expand past 100,000 values is refused. A quote is parsed again at most 16 levels deep, and its decoded text is written back escaped. A task line is read in time proportional to its length. The link graph indexes a bounded number of trailing paths per note, and link suggestions stop at five. A Bases expression nests at most 64 levels and a query spends at most 20 million steps. SQL refuses expressions more than 128 deep, doesn't offer `SERIES`, `REPEAT`, `LPAD` or `RPAD`, and stops a result at its 1000-row cap inside the query. One `edit_note` call spends at most `max_fuzzy_budget` comparisons across every matching strategy. `find_duplicates` keeps only the closest 20,000 candidate pairs while it searches.
+- **The WebSocket transport admits a browser page only from `--allowed-origins`.** It admitted any page served from localhost. The TCP transport refuses a connection that doesn't open with a JSON-RPC message.
+- **More calls that replace or remove a note ask the user first**, when the client supports elicitation: a blind `write_note` over an existing note, a `generate_index` with `replace` over a hand-written index, and a `rollback_note` that deletes the note an operation created. Every question names each note involved, and a call that would replace or remove more than 50 notes is refused instead, so it can be split.
 
 ### Added
 
@@ -186,6 +201,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`next_steps` and `get_vault_context`'s tool groups name only tools the client lists.** They named advanced tools the default list leaves out, which an agent couldn't call.
 - **The `vault` parameter's description is one line**, down from 192 bytes on 47 tools. What naming a vault doesn't do is in `list_vaults`' description.
 - **The conventions note is served only when the vault has a `.turbovault.yaml`.** To have agents follow a vault's `AGENTS.md`, add a `.turbovault.yaml` (it can be empty, or say `conventions: AGENTS.md`).
+- **`add_vault` refuses a folder that overlaps a registered vault or is protected.** Registering a vault's parent, a folder inside a vault, or a `.git` or `.obsidian` folder used to work. Register one of the two folders, not both.
+- **`add_vault` with `create` refuses a folder that already holds files.** To use an existing folder as a vault, call `add_vault` without `create`.
+- **A bearer token file other users can open stops startup.** Run `chmod 600` on it, as the error says.
+- **The WebSocket transport refuses a browser page from localhost unless its origin is listed.** Pass `--allowed-origins` (or `TURBOVAULT_ALLOWED_ORIGINS`) with the page's origin to admit it. Clients that aren't browsers send no origin and are unaffected.
+- **Note resources are off when `read_note` is disabled or hidden**, by `--disabled-tools`, an allowed-tools list that leaves it out, or a disabled tag. Allow `read_note` to serve them.
+- **`find_duplicates` refuses a `threshold` outside 0 to 1** with an invalid-params error. It took any number.
+- **`query_frontmatter_sql` doesn't offer `SERIES`, `REPEAT`, `LPAD` or `RPAD`**, and refuses an expression nested more than 128 deep.
+- **`visualize` writes its page under TurboVault's cache folder by default.** It wrote `viz.html` into the vault. Pass `output: "viz.html"` to write it there, as before; a file already there is replaced only if `visualize` wrote it.
+- **A name that folds to a protected or excluded one is refused**, such as `.Obsidian/app.json` or `node_modules./x.md`. Rename the file in the vault if it was meant to be a note.
+- **`edit_note` refuses an edit that runs out of its work limit**, saying so, where it used to keep searching. Give a SEARCH that matches exactly, or raise `max_fuzzy_budget` in a library `EditConfig`.
+- **Three more calls can ask for confirmation**: a blind `write_note` over a note, `generate_index` with `replace` over a hand-written index, and a `rollback_note` that deletes a note. A call whose question would name more than 50 notes is refused. Run the server with `--no-confirm-destructive` to turn confirmation off.
 
 ### Deprecated
 
