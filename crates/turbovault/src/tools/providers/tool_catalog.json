@@ -12,7 +12,7 @@
       "readOnlyHint": true,
       "title": "Get Vault Context"
     },
-    "description": "Start here. In one call: the active vault and every registered vault, the note and link counts and health score of the vault the call is about (the one named in `vault`, else the active one), the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
+    "description": "Start here. In one call: the active vault and every registered vault; for the vault the call is about (the one named in `vault`, else the active one), its note and link counts and health score, its conventions note (how its owner wants it organized and written: the note its .turbovault.yaml names, or its AGENTS.md when it has a .turbovault.yaml), and the folders it keeps immutable; the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
     "inputSchema": {
       "$defs": {
         "ResponseFormat": {
@@ -36,7 +36,7 @@
               "type": "null"
             }
           ],
-          "description": "`detailed` (default) or `concise`. Concise leaves out `markdown_dialect` and `tools`, which are the same on every call; ask for them once."
+          "description": "`detailed` (default) or `concise`. Concise leaves out `markdown_dialect` and `tools`, which are the same on every call, and the text of the conventions note; ask for them once."
         },
         "vault": {
           "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
@@ -48,6 +48,27 @@
     "name": "get_vault_context",
     "outputSchema": {
       "$defs": {
+        "Conventions": {
+          "properties": {
+            "content": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "truncated"
+          ],
+          "type": "object"
+        },
         "MarkdownDialect": {
           "properties": {
             "base": {
@@ -260,6 +281,16 @@
               },
               "type": "array"
             },
+            "conventions": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Conventions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "current_stats": {
               "anyOf": [
                 {
@@ -269,6 +300,12 @@
                   "type": "null"
                 }
               ]
+            },
+            "immutable": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "markdown_dialect": {
               "anyOf": [
@@ -292,6 +329,12 @@
             },
             "ready": {
               "type": "boolean"
+            },
+            "rules_error": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "tools": {
               "anyOf": [
@@ -7029,13 +7072,13 @@
       "readOnlyHint": true,
       "title": "Validate OKF Bundle"
     },
-    "description": "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and one page of per-document detail: type, title, description, resource, when it last changed and how many sources it cites. Use it as a gate in CI, or to see what a knowledge base holds; validate_vault is the tool for what needs fixing.",
+    "description": "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and per-document detail: type, title, description, resource, when it last changed and how many sources it cites. `success` is false when any document doesn't conform, so it works as a gate in CI. Every document is detailed unless `limit` or `offset` asks for a page; on a large vault, ask for one. validate_vault is the tool for what needs fixing.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "limit": {
-          "description": "Most documents to detail in `files`. Default 50, maximum 500.",
+          "description": "Detail only this many documents in `files`, as one page (at most 500). Default: every document.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -7044,7 +7087,7 @@
           ]
         },
         "offset": {
-          "description": "How many documents to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call.",
+          "description": "With paging, how many documents to skip; use `meta.pagination.next_offset` from the previous call. Giving it alone pages at 50.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -7190,53 +7233,6 @@
           ],
           "type": "object"
         },
-        "Page": {
-          "properties": {
-            "limit": {
-              "type": "integer"
-            },
-            "next_offset": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "offset": {
-              "type": "integer"
-            },
-            "returned": {
-              "type": "integer"
-            },
-            "total": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "truncated": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "offset",
-            "limit",
-            "returned",
-            "truncated"
-          ],
-          "type": "object"
-        },
-        "PagedMeta": {
-          "additionalProperties": true,
-          "properties": {
-            "pagination": {
-              "$ref": "#/$defs/Page"
-            }
-          },
-          "required": [
-            "pagination"
-          ],
-          "type": "object"
-        },
         "ReservedFile": {
           "oneOf": [
             {
@@ -7261,7 +7257,8 @@
           "$ref": "#/$defs/OkfValidatePayload"
         },
         "meta": {
-          "$ref": "#/$defs/PagedMeta"
+          "additionalProperties": true,
+          "type": "object"
         },
         "next_steps": {
           "items": {
@@ -7293,8 +7290,7 @@
         "operation",
         "success",
         "data",
-        "took_ms",
-        "meta"
+        "took_ms"
       ],
       "type": "object"
     },

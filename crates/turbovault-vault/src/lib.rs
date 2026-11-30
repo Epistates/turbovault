@@ -87,8 +87,7 @@ pub mod substrate;
 pub use edit::{EditEngine, EditResult, SearchReplaceBlock, compute_hash};
 pub use manager::{
     CONVENTIONS_NOTES, ChangeListener, MoveTarget, ScannedNote, SkippedNote, VAULT_POLICY_FILE,
-    VaultManager,
-    VaultPolicy,
+    VaultManager, VaultPolicy,
 };
 pub use reindex::{
     CommitOrigin, PendingCommit, ReindexQueue, apply_commit_diff, watch_ref_changes,
