@@ -1067,7 +1067,11 @@ impl Target {
         if turbovault_core::is_external_target(target) {
             return None;
         }
-        let path = target.split('#').next().unwrap_or("").trim();
+        // A `#` in a name arrives escaped as `%23`, so the first `#` starts
+        // the fragment and the name's own is read back once it is split off.
+        let path =
+            turbovault_core::okf::unescape_link_path(target.split('#').next().unwrap_or("").trim());
+        let path = path.as_ref();
         let mut ups = 0;
         let mut names: Vec<&str> = Vec::new();
         for segment in path.split(['/', '\\']) {
