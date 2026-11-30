@@ -44,10 +44,9 @@ HEAD while nothing is staged:
 
 Tools that read the note themselves and hold their write to what they read count as
 based on the bytes on disk: `edit_note`, `update_frontmatter` and `manage_tags` with no
-`expected_hash` apply their change to the person's text, so on an outside edit they
-commit that edit and go ahead, as they would on the direct backend. A one-op batch
-edit holds its write to `ExpectExists` instead, so it still refuses without a hash.
-Its cells are pending in the matrix for that reason (`pending-baseline`).
+`expected_hash`, on their own or in a batch, apply their change to the person's text,
+so on an outside edit they commit that edit and go ahead, as they would on the direct
+backend.
 
 The outside edit's commit is authored as the repository's own `user.name` and `user.email`, since the content is the person's, with TurboVault as committer; with no identity configured, `git.author`, then TurboVault's. A vault that sets `git.commit_outside_edits: false` keeps the strict rule: every such write is refused, and the refusal says to commit or discard the edit.
 

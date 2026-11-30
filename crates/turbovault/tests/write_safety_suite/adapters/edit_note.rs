@@ -120,24 +120,23 @@ impl Op<WireWorld> for EditNote {
 /// outside edit (`etc-u`, `e---u`) is committed first and the edit applied on top
 /// when the write is based on the file's bytes as they are now: proven by the
 /// caller (`Workdir`), or read by the edit itself (`Exists`), since an edit applies
-/// to what it reads and loses nothing (`dirty-tree-policy.md`). The `Exists` cells
-/// are pending: a one-op batch edit holds its write to `ExpectExists` instead of the
-/// bytes it read, so the batch world still refuses them. Both values come from the
-/// CSV's `backend` column and `just wss-audit` enforces them.
+/// to what it reads and loses nothing (`dirty-tree-policy.md`), in a batch too,
+/// which holds each edit to the bytes it read. Both values come from the CSV's
+/// `backend` column and `just wss-audit` enforces them.
 const CASES: &[Case] = &[
     // ── ExpectExists (in-place default, dirty-gated) ─────────────────────────
     Case::new(P::Exists, S::Absent, O::NoFile),
     Case::new(P::Exists, S::CleanCommitted, O::Ok),
     Case::new(P::Exists, S::CommittedStaged, O::ConcurrencyError),
-    Case::pending(P::Exists, S::CommittedUnstaged, O::Ok),
+    Case::new(P::Exists, S::CommittedUnstaged, O::Ok),
     Case::new(P::Exists, S::CommittedStagedUnstaged, O::ConcurrencyError),
     Case::new(P::Exists, S::NewStaged, O::ConcurrencyError),
     Case::new(P::Exists, S::IntentToAdd, O::ConcurrencyError),
     Case::new(P::Exists, S::NewStagedUnstaged, O::ConcurrencyError),
     // On git `e---u` is a person's untracked note: the edit reads it, so the note
-    // is committed first and the edit applied on top. Pending for the batch world
-    // (see above). On direct it is merely a present file (direct is git-blind).
-    Case::pending(P::Exists, S::Untracked, O::Ok).on(Backend::Git),
+    // is committed first and the edit applied on top. On direct it is merely a
+    // present file (direct is git-blind).
+    Case::new(P::Exists, S::Untracked, O::Ok).on(Backend::Git),
     Case::new(P::Exists, S::Untracked, O::Ok).on(Backend::Direct),
     // ── ExpectBlob(HEAD) — defined iff committed (HEAD-token refusal already unified) ─
     Case::new(P::Head, S::CleanCommitted, O::Ok),
