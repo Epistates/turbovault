@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`url` 2.5.9**, for [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592): `Url::origin()` overflowed the stack on a URL with deeply nested `blob:` prefixes. TurboVault's server never takes that path. `url` comes in through turbomcp, `reqwest` and `oauth2`, and the only calls are in turbomcp's HTTP client, which the server doesn't run.
 - **`find_notes_from_template` no longer returns absolute host paths.** It listed each note by its full path on the server's disk, which told a client where the vault lives. It returns vault-relative paths, sorted.
+- **A fanout follows its base vault's settings.** Its vault takes the base vault's `allowed_operations`, `excluded_paths`, `allowed_extensions` and `max_file_size`, and its merge back is held to the base vault's `allowed_operations` as well as its rules.
+- **A Git-backed vault's repository has to be its own folder's.** A repository whose working tree is set elsewhere (`core.worktree`), or whose `.git` names another repository, is refused when the vault opens. A fanout's linked worktree still opens.
+- **Finishing an interrupted Git write writes only inside the working tree.** A path that isn't plain and relative, or lies under a symlinked folder, is refused.
 
 ### Added
 

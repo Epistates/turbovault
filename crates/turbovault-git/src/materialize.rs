@@ -106,7 +106,7 @@ impl VaultRepo {
         for rel in paths {
             let old_entry = entry_at(old_tree.as_ref(), rel)?;
             let new_entry = entry_at(new_tree.as_ref(), rel)?;
-            let target = workdir.join(rel);
+            let target = checked_target(&workdir, rel)?;
 
             let on_disk = self.working_blob(rel, &target)?;
             let file_is_new = if on_disk == Some(new_entry.map(|e| e.0)) {
@@ -374,7 +374,7 @@ impl VaultRepo {
         let mut index = self.index_from_disk()?;
 
         for rel in paths {
-            let target = workdir.join(rel);
+            let target = checked_target(&workdir, rel)?;
             let entry = entry_at(Some(&tree), rel)?;
             match entry {
                 Some((blob, _)) => match written.iter().find(|(path, _)| path == rel) {
@@ -477,6 +477,43 @@ fn unstated_entry(rel: &str, blob: Oid, mode: i32) -> git2::IndexEntry {
         flags_extended: 0,
         path: rel.as_bytes().to_vec(),
     }
+}
+
+/// Where `rel` is in the working tree `workdir`, if writing there stays
+/// inside it. A commit's paths and a resync marker's come from the
+/// repository, which a vault folder someone else prepared can hold, so they
+/// are not trusted: an absolute path, a `..` and a symlinked folder on the
+/// way are refused. A symlink at the path itself is replaced, not followed.
+pub(crate) fn checked_target(workdir: &Path, rel: &str) -> Result<std::path::PathBuf> {
+    use std::path::Component;
+    let path = Path::new(rel);
+    if !path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(Error::other(format!(
+            "'{rel}' is not a path inside the working tree; nothing was written there"
+        )));
+    }
+    let mut at = workdir.to_path_buf();
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            at.push(component);
+            match std::fs::symlink_metadata(&at) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(Error::other(format!(
+                        "'{rel}' lies under a symlinked folder, which could lead out of the \
+                         working tree; nothing was written there"
+                    )));
+                }
+                // Not there yet: nothing further down can be a symlink.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+        }
+    }
+    Ok(workdir.join(rel))
 }
 
 #[cfg(test)]
