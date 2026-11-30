@@ -346,8 +346,17 @@ fn resolve_with(
             // keeps an 8.3 short name (`RUNNER~1`) the root's real spelling
             // doesn't have. The file's folder is stable: place the file by
             // it, unless the file is itself a link, which only the whole
-            // path's resolution may follow.
+            // path's resolution may follow, or its name is one Windows reads
+            // as more than a name (a stream such as `::$DATA`, which is the
+            // file itself, or a character it can't store), which only the
+            // whole path's resolution may judge.
             let (folder, name) = (addressed.parent()?, addressed.file_name()?);
+            if name
+                .to_string_lossy()
+                .contains([':', '<', '>', '"', '|', '?', '*'])
+            {
+                return None;
+            }
             let folder = canonicalize(folder).ok().and_then(inside)?;
             let is_link = std::fs::symlink_metadata(&addressed)
                 .is_ok_and(|metadata| metadata.file_type().is_symlink());
@@ -429,6 +438,39 @@ mod tests {
         };
         let resolved = resolve_with(&root, &real_root, Path::new("n.md"), short).unwrap();
         assert_eq!(resolved.real_relative, Path::new("n.md"));
+    }
+
+    /// The fallback places only a plain name. A name Windows reads as more
+    /// than a file name, such as a stream suffix (`::$DATA` is the file
+    /// itself, so `.turbovault.yaml::$DATA` would pass for another name) or
+    /// a character Windows can't store, is refused when the whole path
+    /// couldn't be resolved, as before.
+    #[test]
+    fn the_fallback_refuses_a_name_windows_reads_as_more_than_a_name() {
+        let (_dir, root, real_root) = vault_with_note();
+        for request in [
+            "n.md::$DATA",
+            "n.md:hidden",
+            "a|b.md",
+            "a?.md",
+            "a*.md",
+            "a<b>.md",
+            "a\"b.md",
+        ] {
+            let addressed = root.join(request);
+            let failing = |path: &Path| {
+                if path == addressed {
+                    Err(std::io::Error::from(std::io::ErrorKind::InvalidInput))
+                } else {
+                    soft_canonicalize::soft_canonicalize(path)
+                }
+            };
+            let error = resolve_with(&root, &real_root, Path::new(request), failing).unwrap_err();
+            assert!(
+                matches!(error, Error::PathTraversalAttempt { .. }),
+                "{request}: {error}"
+            );
+        }
     }
 
     /// The fallback never lets a link out: a note that is a link to a file
