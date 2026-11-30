@@ -141,9 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Templates write every field given.** A task's `due_date` and a doc's `tags` were accepted and written nowhere. A field the body has no place for is now a property, and a field left out takes its default.
 - **The broken links export is ordered**, by note, line and target, and the low link density advice goes by links per note rather than by every possible pair, which rose with the vault.
 - **`validate_vault` reports broken links and frontmatter that can't be read**, which it passed, and no longer raises a correct Markdown link to a website as a URL in a wikilink.
-- **`analyze_grounding` counts the citations pages make.** A page that cited its source with a link, or listed it in `sources`, was reported as citing nothing, as were the index, the log and the sources themselves.
 - **`generate_index` writes links that resolve.** Entries for notes with a space in the name weren't links, a subfolder was linked as a folder Obsidian can't follow, and an index was written into a folder of sources. A refresh is one plan, so one commit on a Git-backed vault, and a folder that isn't there is an error.
-- **Results suggest only tools the client lists.** `next_steps` and `get_vault_context`'s tool groups named advanced tools the default list leaves out. The `vault` parameter's description is one line, down from 192 bytes on 47 tools.
 - **A missing page is listed under the same spelling on every run.**
 - **A refusal by an immutable folder or the conventions note says what to do instead**, and isn't told to use another vault.
 
@@ -179,7 +177,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The SQL `links` table includes broken links**, with `is_valid = FALSE`, so the crate's own broken-link query finds them. A query counting rows in `links` counts them too; add `WHERE is_valid` for the 4.1 count.
 - **`generate_index` keeps a hand-written index.** It replaced any `index.md` it found, a curated catalog included, and a dry run gave no sign. An index is now replaced only when this tool wrote it (it ends with a marker, or has the shape earlier versions wrote); pass `replace: true` to replace any. Each index reports its status: `written`, `unchanged`, `would_write` or `hand_written`. `OkfTools::generate_index` keeps its signature and its replace-everything behavior for library callers.
 - **`okf_validate` checks against OKF 0.3.** A document with no `type` is "not a concept" and leaves the bundle conformant, where 0.1 required a type on every document; a frontmatter block that doesn't parse as a mapping is now what makes a document non-conformant. The result reports the version it checked against. `limit` and `offset` page the documents when given; without them every document is returned, as before, and `success` is false when one doesn't conform.
-- **`validate_vault` returns lint issues alongside validation ones**, so a vault that passed may now report issues. Pass `checks` to run only some.
+- **`validate_vault` returns lint issues alongside validation ones**, so a vault that passed may now report issues. They are warnings and notes, so they don't change `passed`. Pass `checks` to run only some.
+- **`validate_vault` reports frontmatter that can't be read as an error**, so a vault with such a note now has `passed: false`. The note was passed before, though Obsidian shows its properties as invalid and every tool that reads a property skips it. Fix the YAML, or pass `checks` without `frontmatter` to leave it out.
+- **`analyze_grounding` counts a link to a source, and `sources` entries, as citations.** Only a `# Citations` list counted, so a page that cited its source the Obsidian way was ungrounded; such pages now are, and the index, the log and the sources themselves aren't asked for citations. Grounding counts and scores change.
+- **`next_steps` and `get_vault_context`'s tool groups name only tools the client lists.** They named advanced tools the default list leaves out, which an agent couldn't call.
+- **The `vault` parameter's description is one line**, down from 192 bytes on 47 tools. What naming a vault doesn't do is in `list_vaults`' description.
 - **The conventions note is served only when the vault has a `.turbovault.yaml`.** To have agents follow a vault's `AGENTS.md`, add a `.turbovault.yaml` (it can be empty, or say `conventions: AGENTS.md`).
 
 ### Deprecated
