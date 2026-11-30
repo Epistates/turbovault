@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use turbovault_core::prelude::*;
-use turbovault_graph::LinkGraph;
+use turbovault_graph::{LinkGraph, NoteCentrality};
 use turbovault_vault::VaultManager;
 
 /// Suggested link with reasoning
@@ -134,50 +134,51 @@ impl RelationshipTools {
         }))
     }
 
-    /// Get centrality ranking for all files
+    /// Rank every note by how central it is to the link graph.
+    ///
+    /// Each ranking carries the note's `betweenness`, `closeness` and
+    /// `eigenvector` centrality as [`LinkGraph::centrality`] measures them
+    /// (links count in both directions, each from 0 to 1), a `score` that
+    /// combines the three, and an `interpretation` of where the note stands.
+    /// In a vault too large to measure exactly, betweenness and closeness
+    /// are estimates and the result says so with `sampled_notes`, the number
+    /// of notes they were worked out from.
     pub async fn get_centrality_ranking(&self) -> Result<Value> {
-        let mut rankings = self.with_graph(centrality_scores).await?;
+        let (mut rankings, sampled_notes) = self.with_graph(centrality_scores).await?;
 
         // Sort by combined score descending (total_cmp is panic-free for f64)
         // Ties broken by path, so the ranking and its pages are the same on
         // every call.
-        rankings.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rankings.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.file.cmp(&b.file))
+        });
 
-        // Build result
         let ranked: Vec<_> = rankings
             .into_iter()
             .enumerate()
-            .map(|(idx, (file, score, metrics))| {
-                let b = metrics.get("betweenness").copied().unwrap_or(0.0);
-                let c = metrics.get("closeness").copied().unwrap_or(0.0);
-                let e = metrics.get("eigenvector").copied().unwrap_or(0.0);
-
-                let interpretation = if b > 0.7 {
-                    "Central hub"
-                } else if e > 0.7 {
-                    "Authority file"
-                } else if c > 0.7 {
-                    "Highly connected"
-                } else {
-                    "Peripheral"
-                };
-
+            .map(|(idx, note)| {
                 json!({
                     "rank": idx + 1,
-                    "file": file,
-                    "score": score,
-                    "betweenness": b,
-                    "closeness": c,
-                    "eigenvector": e,
-                    "interpretation": interpretation
+                    "file": note.file,
+                    "score": note.score,
+                    "betweenness": note.betweenness,
+                    "closeness": note.closeness,
+                    "eigenvector": note.eigenvector,
+                    "interpretation": note.interpretation
                 })
             })
             .collect();
 
-        Ok(json!({
+        let mut result = json!({
             "total_files": ranked.len(),
             "rankings": ranked
-        }))
+        });
+        if let Some(sampled_notes) = sampled_notes {
+            result["sampled_notes"] = json!(sampled_notes);
+        }
+        Ok(result)
     }
 }
 
@@ -235,42 +236,70 @@ fn link_suggestions(
     suggestions
 }
 
-/// Each note's path, combined centrality score and metrics, in graph order.
-fn centrality_scores(
-    read: &LinkGraph,
-    manager: &VaultManager,
-) -> Vec<(String, f64, HashMap<&'static str, f64>)> {
-    let all_count = read.node_count() as f64;
+/// One note's place in the centrality ranking.
+struct RankedNote {
+    /// The note, vault-relative.
+    file: String,
+    score: f64,
+    betweenness: f64,
+    closeness: f64,
+    eigenvector: f64,
+    interpretation: &'static str,
+}
 
-    // Simple heuristic-based centrality calculation
-    let mut rankings = Vec::new();
+/// A note stands out on a measure when it has more than this share of the
+/// highest value any note in the vault has.
+const STANDS_OUT: f64 = 0.7;
 
-    for (file, _, _) in read.degrees() {
-        let file_str = manager.relative_path(file);
+/// Each note's centrality, combined score and interpretation, in graph
+/// order, and how many notes betweenness and closeness were sampled from
+/// when they are estimates.
+///
+/// The three measures have different scales: in a large vault even the note
+/// most often between others is between a small share of all pairs. So the
+/// score and the interpretation take each measure as a share of the highest
+/// value in the vault. The score weighs the three equally, and a note is
+/// read by the first measure it stands out on: a "Central hub" is among the
+/// notes most often between others, an "Authority file" is linked with the
+/// vault's best linked notes, and a "Highly connected" note is few links
+/// from everything without being either.
+fn centrality_scores(read: &LinkGraph, manager: &VaultManager) -> (Vec<RankedNote>, Option<usize>) {
+    let centrality = read.centrality();
+    let highest = |measure: fn(&NoteCentrality) -> f64| {
+        centrality.notes.iter().map(measure).fold(0.0, f64::max)
+    };
+    let highest_betweenness = highest(|note| note.betweenness);
+    let highest_closeness = highest(|note| note.closeness);
+    let highest_eigenvector = highest(|note| note.eigenvector);
+    let share = |value: f64, highest: f64| if highest > 0.0 { value / highest } else { 0.0 };
 
-        // Betweenness: count edges if this file connects two others
-        let forward = read.forward_link_targets(file).len() as f64;
-        let backward = read.backlink_source_count(file) as f64;
-        let betweenness = ((forward + backward) / 10.0).min(1.0);
-
-        // Closeness: ability to reach others (normalized edge count)
-        let closeness = (forward / all_count).min(1.0);
-
-        // Eigenvector: importance based on connection to important files
-        // Simplified: count backlinks (files that link to this one)
-        let eigenvector = (backward / all_count).min(1.0);
-
-        // Combined score (equal weighting)
-        let combined = (betweenness * 0.33 + closeness * 0.33 + eigenvector * 0.34) / 1.0;
-
-        let mut metrics = HashMap::new();
-        metrics.insert("betweenness", betweenness);
-        metrics.insert("closeness", closeness);
-        metrics.insert("eigenvector", eigenvector);
-
-        rankings.push((file_str, combined, metrics));
-    }
-    rankings
+    let rankings = centrality
+        .notes
+        .iter()
+        .map(|note| {
+            let betweenness = share(note.betweenness, highest_betweenness);
+            let closeness = share(note.closeness, highest_closeness);
+            let eigenvector = share(note.eigenvector, highest_eigenvector);
+            let interpretation = if betweenness > STANDS_OUT {
+                "Central hub"
+            } else if eigenvector > STANDS_OUT {
+                "Authority file"
+            } else if closeness > STANDS_OUT {
+                "Highly connected"
+            } else {
+                "Peripheral"
+            };
+            RankedNote {
+                file: manager.relative_path(&note.path),
+                score: betweenness * 0.33 + closeness * 0.33 + eigenvector * 0.34,
+                betweenness: note.betweenness,
+                closeness: note.closeness,
+                eigenvector: note.eigenvector,
+                interpretation,
+            }
+        })
+        .collect();
+    (rankings, centrality.sampled_sources)
 }
 
 /// Interpret link strength as human-readable text
@@ -342,20 +371,29 @@ mod tests {
         let read = graph.read().await;
         let all = read.all_files();
 
+        // The ranking reports the graph's own measures for every note.
+        let measured = read.centrality();
+        assert_eq!(measured.sampled_sources, None);
         let centrality = tools.get_centrality_ranking().await.unwrap();
-        for entry in centrality["rankings"].as_array().unwrap() {
+        assert!(centrality.get("sampled_notes").is_none());
+        let rankings = centrality["rankings"].as_array().unwrap();
+        assert_eq!(rankings.len(), all.len());
+        for entry in rankings {
             let path = manager.vault_path().join(entry["file"].as_str().unwrap());
-            let forward = read.forward_links(&path).unwrap().len() as f64;
-            let backward = read.backlinks(&path).unwrap().len() as f64;
-            assert_eq!(
-                entry["betweenness"].as_f64().unwrap(),
-                ((forward + backward) / 10.0).min(1.0)
-            );
-            assert_eq!(
-                entry["closeness"].as_f64().unwrap(),
-                (forward / all.len() as f64).min(1.0)
-            );
+            let note = measured
+                .notes
+                .iter()
+                .find(|note| note.path == path)
+                .expect("a ranked note is a note of the graph");
+            assert_eq!(entry["betweenness"].as_f64().unwrap(), note.betweenness);
+            assert_eq!(entry["closeness"].as_f64().unwrap(), note.closeness);
+            assert_eq!(entry["eigenvector"].as_f64().unwrap(), note.eigenvector);
         }
+        assert!(
+            rankings
+                .iter()
+                .any(|entry| entry["betweenness"].as_f64().unwrap() > 0.0)
+        );
 
         for i in [0, 3, 11, 25] {
             let file = manager.vault_path().join(format!("n{i}.md"));

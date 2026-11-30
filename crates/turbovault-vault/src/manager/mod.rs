@@ -134,10 +134,13 @@ pub struct SkippedNote {
 
 mod freshness;
 mod paths;
+mod policy;
 mod scan;
 mod state;
 mod write;
 
+pub use paths::MoveTarget;
+pub use policy::{CONVENTIONS_NOTES, VAULT_POLICY_FILE, VaultPolicy};
 use scan::*;
 use state::*;
 
@@ -196,6 +199,10 @@ pub struct VaultManager {
     /// The protected directory names, folded the way `protected_component`
     /// compares them, once rather than on every path component.
     protected_names: Vec<String>,
+    /// The vault's own rules as last read from [`VAULT_POLICY_FILE`]. std
+    /// `Mutex`: the critical section is a `stat` and, when the file changed,
+    /// one small read.
+    policy: StdMutex<policy::PolicyState>,
 }
 
 impl VaultManager {
@@ -266,7 +273,7 @@ impl VaultManager {
                 // gap #3 closed: open the repo ONCE with the hook + locks
                 // bound, and cache it (git-openability validated here — a
                 // non-git path fails at construction, design §11.12 fail-fast).
-                let repo = VaultRepo::open_with_locks_and_hook(
+                let mut repo = VaultRepo::open_with_locks_and_hook(
                     &vault_path,
                     Arc::clone(&commit_locks),
                     Arc::clone(&commit_hook),
@@ -277,6 +284,15 @@ impl VaultManager {
                         default_vault.name, vault_path, e
                     ))
                 })?;
+                if let Some(git) = &default_vault.git {
+                    if let Some(author) = &git.author {
+                        repo = repo.with_author(&author.name, &author.email);
+                    }
+                    repo = repo.with_commit_outside_edits(git.commit_outside_edits);
+                    if let Some(branch) = &git.branch {
+                        repo = repo.with_branch(branch);
+                    }
+                }
                 // Finish a write an earlier process landed but did not write
                 // out. If that fails now, the next write tries again.
                 if let Err(error) = repo.recover_interrupted_write() {
@@ -321,9 +337,12 @@ impl VaultManager {
         };
 
         let scan_spec = Arc::new(ScanSpec::new(&config, vault_path.clone()));
+        // The vault's own rules are its owner's to write, so the file that
+        // holds them is out of the tools' reach like `.turbovault/` is.
         let protected_names = PROTECTED_COMPONENTS
             .iter()
             .copied()
+            .chain([VAULT_POLICY_FILE])
             .chain(config.excluded_paths.iter().map(String::as_str))
             .map(str::to_lowercase)
             .collect();
@@ -332,10 +351,11 @@ impl VaultManager {
             real_root: OnceLock::new(),
             folds_names: OnceLock::new(),
             protected_names,
+            policy: StdMutex::new(policy::PolicyState::default()),
             config,
+            link_graph: Arc::new(RwLock::new(LinkGraph::with_root(vault_path.clone()))),
             vault_path,
             parser,
-            link_graph: Arc::new(RwLock::new(LinkGraph::new())),
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             skipped: StdMutex::new(HashMap::new()),
             audit_log: None,

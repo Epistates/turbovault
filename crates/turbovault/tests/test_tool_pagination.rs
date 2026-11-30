@@ -108,12 +108,21 @@ async fn centrality_returns_the_top_of_the_ranking_by_default() {
     assert_eq!(ranking["data"]["items"][0]["file"], "hub.md");
 }
 
+/// Search counts its matches in the index, so its page says how many there
+/// are. A ranking that scores one note against every other does not.
 #[tokio::test]
-async fn a_ranked_search_pages_without_a_total() {
+async fn a_search_pages_with_a_total_and_a_ranking_without() {
     let (_temp, server) = hub_vault(5).await;
 
     let results = call(&server, "search", json!({"query": "hub", "limit": 2})).await;
     let page = &results["meta"]["pagination"];
+    assert_eq!(page["total"], 6, "the hub and the five notes linking to it");
+    assert_eq!(page["returned"], 2);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["next_offset"], 2);
+
+    let similar = call(&server, "find_similar", json!({"query": "see", "limit": 2})).await;
+    let page = &similar["meta"]["pagination"];
     assert!(page.get("total").is_none());
     assert_eq!(page["returned"], 2);
     assert_eq!(page["next_offset"], 2);

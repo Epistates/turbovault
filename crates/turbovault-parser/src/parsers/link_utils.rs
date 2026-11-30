@@ -8,7 +8,9 @@ use turbovault_core::LinkType;
 /// Classify a URL into the appropriate `LinkType`.
 ///
 /// This function handles all URL patterns:
-/// - External links: `http://`, `https://`, `mailto:`
+/// - External links: anything with a URI scheme (`https://`, `mailto:`,
+///   `obsidian://`, in any case) or a leading `//`
+///   (see [`turbovault_core::is_external_target`])
 /// - Same-document anchors: `#section`
 /// - Cross-file heading references: `file.md#section`
 /// - Block references: `file.md#^blockid` or `#^blockid`
@@ -21,6 +23,8 @@ use turbovault_core::LinkType;
 /// use turbovault_core::LinkType;
 ///
 /// assert_eq!(classify_url("https://example.com"), LinkType::ExternalLink);
+/// assert_eq!(classify_url("FTP://host/file"), LinkType::ExternalLink);
+/// assert_eq!(classify_url("C:/notes/a.md"), LinkType::MarkdownLink);
 /// assert_eq!(classify_url("#section"), LinkType::Anchor);
 /// assert_eq!(classify_url("file.md#section"), LinkType::HeadingRef);
 /// assert_eq!(classify_url("#^blockid"), LinkType::BlockRef);
@@ -29,7 +33,7 @@ use turbovault_core::LinkType;
 /// ```
 pub fn classify_url(url: &str) -> LinkType {
     // External links first (most specific match)
-    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+    if turbovault_core::is_external_target(url) {
         return LinkType::ExternalLink;
     }
 
@@ -136,21 +140,40 @@ const LINK_PATH_ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::CONTRO
 /// as written, since they are the browser's to interpret. A destination
 /// whose escapes do not decode to UTF-8 is also kept as written.
 ///
+/// The path and the fragment are decoded apart, at the `#` as written, and a
+/// `#` the path's own escapes decode to stays escaped
+/// ([`turbovault_core::okf::escape_link_path`]). The first `#` of the
+/// result is then still where the fragment starts, so `C%23%20Notes.md` is
+/// the note `C# Notes.md` and not the note `C` at a heading.
+///
 /// # Examples
 ///
 /// ```
 /// use turbovault_parser::parsers::link_utils::markdown_link_target;
 ///
 /// assert_eq!(markdown_link_target("My%20Note.md#Part%20Two"), "My Note.md#Part Two");
+/// assert_eq!(markdown_link_target("C%23%20Notes.md#Part"), "C%23 Notes.md#Part");
 /// assert_eq!(markdown_link_target("https://example.com/a%20b"), "https://example.com/a%20b");
 /// ```
 pub fn markdown_link_target(destination: &str) -> String {
     if classify_url(destination) == LinkType::ExternalLink {
         return destination.to_string();
     }
-    percent_encoding::percent_decode_str(destination)
-        .decode_utf8()
-        .map_or_else(|_| destination.to_string(), |decoded| decoded.into_owned())
+    let decode = |text: &str| {
+        percent_encoding::percent_decode_str(text)
+            .decode_utf8()
+            .map(|decoded| decoded.into_owned())
+    };
+    let (path, fragment) = destination.split_at(destination.find('#').unwrap_or(destination.len()));
+    match (decode(path), decode(fragment)) {
+        (Ok(path), Ok(fragment)) => {
+            format!(
+                "{}{fragment}",
+                turbovault_core::okf::escape_link_path(&path)
+            )
+        }
+        _ => destination.to_string(),
+    }
 }
 
 /// A vault path written as a Markdown link destination, escaped the way
@@ -209,6 +232,66 @@ pub fn link_destination_end(text: &str, start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A destination with a URI scheme, in any case, or a leading `//` is
+    /// outside the vault. They used to be read as notes that don't exist,
+    /// which made each one a broken link.
+    #[test]
+    fn any_scheme_is_external_and_a_drive_letter_is_not() {
+        for url in [
+            "HTTP://example.com",
+            "Https://Example.com/a",
+            "ftp://host/file",
+            "//host/file",
+            "tel:123",
+            "obsidian://open?vault=x",
+            "file:///tmp/a.md",
+            "data:text/plain,hi",
+        ] {
+            assert_eq!(classify_url(url), LinkType::ExternalLink, "{url}");
+        }
+        for path in [
+            "C:\\notes\\a.md",
+            "C:/notes/a.md",
+            "c:a.md",
+            "sub/a:b.md",
+            "./a:b.md",
+        ] {
+            assert_eq!(classify_url(path), LinkType::MarkdownLink, "{path}");
+        }
+        assert_eq!(classify_url("note.md#a:b"), LinkType::HeadingRef);
+        assert_eq!(classify_url("#a:b"), LinkType::Anchor);
+        // Kept as written, not percent-decoded: the browser reads it.
+        assert_eq!(markdown_link_target("FTP://host/a%20b"), "FTP://host/a%20b");
+    }
+
+    /// A `#` in a note's name, written `%23`, is part of the path. Decoded
+    /// with the rest, it was read as the start of a fragment, and the link
+    /// pointed at whatever note the text before it named.
+    #[test]
+    fn an_escaped_hash_stays_part_of_the_path() {
+        use turbovault_core::okf::normalize_link_target;
+
+        let target = markdown_link_target("C%23%20Notes.md#Part%20Two");
+        assert_eq!(target, "C%23 Notes.md#Part Two");
+        assert_eq!(classify_url(&target), LinkType::HeadingRef);
+        assert_eq!(
+            normalize_link_target(&target),
+            Some(vec!["c# notes".to_string()])
+        );
+
+        // What `markdown_link_path` writes for any name reads back as that
+        // name, a literal `%23` included.
+        for name in ["C# Notes.md", "50%23 off.md", "100% #1.md", "a%25b.md"] {
+            let read_back = markdown_link_target(&markdown_link_path(name));
+            assert_eq!(
+                normalize_link_target(&read_back),
+                normalize_link_target(&turbovault_core::okf::escape_link_path(name)),
+                "{name}"
+            );
+            assert_eq!(turbovault_core::okf::unescape_link_path(&read_back), name);
+        }
+    }
 
     #[test]
     fn test_classify_url_external() {

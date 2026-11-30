@@ -8,7 +8,7 @@
 //! - File reading and writing with error handling
 //! - The freshness gate, which notices changes made outside TurboVault
 //! - Write dispatch to a Direct or Git backend ([`substrate::WriteSubstrate`])
-//! - Edit engine for SEARCH/REPLACE edits with fuzzy matching
+//! - Edit engine for SEARCH/REPLACE edits that never touch a near match
 //!
 //! ## Quick Start
 //!
@@ -50,7 +50,8 @@
 //! [`edit::EditEngine`] provides advanced editing capabilities:
 //! - Search and replace with context
 //! - Block-based edits
-//! - Diff-based fuzzy matching
+//! - Matching that forgives whitespace and indentation, and never guesses:
+//!   a search that isn't in the note fails and names the closest passage
 //! - Hash verification
 //!
 //! Example:
@@ -84,7 +85,10 @@ pub mod reindex;
 pub mod substrate;
 
 pub use edit::{EditEngine, EditResult, SearchReplaceBlock, compute_hash};
-pub use manager::{ChangeListener, ScannedNote, SkippedNote, VaultManager};
+pub use manager::{
+    CONVENTIONS_NOTES, ChangeListener, MoveTarget, ScannedNote, SkippedNote, VAULT_POLICY_FILE,
+    VaultManager, VaultPolicy,
+};
 pub use reindex::{
     CommitOrigin, PendingCommit, ReindexQueue, apply_commit_diff, watch_ref_changes,
 };

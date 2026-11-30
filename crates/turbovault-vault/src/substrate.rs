@@ -20,7 +20,9 @@ use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 
 use turbovault_audit::{AuditEntry, AuditLog, OperationType, SnapshotStore};
-use turbovault_core::{Change, ChangePlan, Error, Precondition, Result, write_atomic};
+use turbovault_core::{
+    Change, ChangePlan, Error, Precondition, Result, create_dir_all_under, write_atomic_under,
+};
 use turbovault_git::{CommitHook, CommitLocks, VaultRepo};
 
 /// Outcome of applying one [`ChangePlan`] to a substrate (design §6.3) — the
@@ -123,6 +125,25 @@ fn changes_to_outcome(changes: &[Change]) -> Vec<(String, bool)> {
     out
 }
 
+/// Refuse a plan that changes one path twice, as the Git substrate does.
+///
+/// Two changes to one path have no single meaning, and applied in order
+/// they are destructive: a move planned as "write the destination, then
+/// remove the source" deleted the note when both were the same file. Both
+/// ends of a rename count, so a rename onto itself is refused too.
+fn ensure_one_change_per_path(plan: &ChangePlan) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for path in plan.touched_paths() {
+        if seen.contains(&path) {
+            return Err(Error::validation_error(format!(
+                "duplicate change for path {path} in one plan"
+            )));
+        }
+        seen.insert(path);
+    }
+    Ok(())
+}
+
 /// A file's bytes, or `None` when it does not exist.
 ///
 /// Any other failure is an error, not an absence. Reading "could not read" as
@@ -195,10 +216,20 @@ impl DirectSubstrate {
 
     /// Take the vault's cross-process write lock, an advisory lock on
     /// `.turbovault/write.lock`, waiting for any other holder.
+    ///
+    /// Every write starts here, so this is also where a vault whose folder is
+    /// gone is refused. `.turbovault` is created one level deep, never
+    /// together with the folder above it: a vault on a drive that was
+    /// unplugged must stay missing, not come back as a new, empty folder that
+    /// the next freshness pass would take for the vault.
     async fn lock_vault(&self) -> Result<std::fs::File> {
         let state_dir = self.vault_path.join(".turbovault");
-        tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&state_dir)?;
+        let locked = tokio::task::spawn_blocking(move || {
+            match std::fs::create_dir(&state_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -208,14 +239,28 @@ impl DirectSubstrate {
             Ok(file)
         })
         .await
-        .map_err(|e| Error::other(format!("vault lock task failed: {e}")))?
-        .map_err(Error::io)
+        .map_err(|e| Error::other(format!("vault lock task failed: {e}")))?;
+        locked.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => self.vault_folder_missing(),
+            _ => Error::io(e),
+        })
+    }
+
+    /// The error for a write to a vault whose root folder isn't there.
+    fn vault_folder_missing(&self) -> Error {
+        Error::config_error(format!(
+            "the vault folder is missing: {}. Nothing was written. If the vault is on a \
+             removable or network drive, reconnect it and try again",
+            self.vault_path.display()
+        ))
     }
 
     /// Apply `plan`: its preconditions are all checked before anything is
     /// written, then its changes land in order. A failure partway leaves the
-    /// earlier changes in place and says which change failed.
+    /// earlier changes in place and says which change failed. A plan that
+    /// changes one path twice is refused before anything is checked.
     pub async fn apply(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
+        ensure_one_change_per_path(plan)?;
         let _guard = self.write_lock.lock().await;
         // The in-process lock orders this process's writes; the file lock
         // orders them against other processes writing the same vault (one
@@ -244,13 +289,21 @@ impl DirectSubstrate {
         // plan is one logical mutation, so its entries share one origin. A
         // partially-applied plan still stamps the entries that landed, which
         // is what lets a consumer attribute the prefix it can see.
-        let metadata = plan.metadata.as_ref();
+        // The same goes for its transaction id: the one the plan names, or a
+        // fresh one, so every entry of one write, batch or rollback can be
+        // found and undone together.
+        let recorded = Recorded {
+            metadata: plan.metadata.as_ref(),
+            transaction_id: plan
+                .transaction_id()
+                .map_or_else(ChangePlan::new_transaction_id, str::to_string),
+        };
 
         for (idx, change) in plan.changes.iter().enumerate() {
             let applied = match change {
-                Change::Upsert { path, content } => self.upsert(path, content, metadata).await,
-                Change::Remove { path } => self.remove(path, metadata).await,
-                Change::Rename { from, to } => self.rename(from, to, metadata).await,
+                Change::Upsert { path, content } => self.upsert(path, content, &recorded).await,
+                Change::Remove { path } => self.remove(path, &recorded).await,
+                Change::Rename { from, to } => self.rename(from, to, &recorded).await,
             };
             if let Err(e) = applied {
                 // Report what landed instead of discarding it with `?` —
@@ -312,12 +365,12 @@ impl DirectSubstrate {
                         Ok(())
                     } else {
                         Err(Error::concurrency_error(format!(
-                            "File modified since last read. Expected hash: {expected}, actual: {actual}. Re-read the file and retry."
+                            "File modified since last read: '{path}'. Expected hash: {expected}, actual: {actual}. Re-read the file and retry."
                         )))
                     }
                 }
                 None => Err(Error::concurrency_error(format!(
-                    "File does not exist but expected_hash '{expected}' was provided. The file may have been deleted."
+                    "File does not exist at '{path}', but expected_hash '{expected}' was provided. The file may have been deleted."
                 ))),
             },
         }
@@ -325,18 +378,14 @@ impl DirectSubstrate {
 
     /// Write `content` to `path` via temp+rename — the pre-M3a
     /// `VaultManager::write_file` body.
-    async fn upsert(
-        &self,
-        path: &str,
-        content: &[u8],
-        metadata: Option<&serde_json::Value>,
-    ) -> Result<()> {
+    async fn upsert(&self, path: &str, content: &[u8], recorded: &Recorded<'_>) -> Result<()> {
         let full = self.full_path(path);
         let before = read_if_present(&full).await?;
 
         let bytes = content.to_vec();
         let target = full.clone();
-        tokio::task::spawn_blocking(move || write_atomic(&target, &bytes))
+        let root = self.vault_path.clone();
+        tokio::task::spawn_blocking(move || write_atomic_under(&root, &target, &bytes))
             .await
             .map_err(|e| Error::other(format!("write task failed: {e}")))?
             .map_err(Error::io)?;
@@ -352,14 +401,14 @@ impl DirectSubstrate {
             before.as_deref(),
             Some(content),
             None,
-            metadata,
+            recorded,
         )
         .await;
         Ok(())
     }
 
     /// The pre-M3a `VaultManager::delete_file` body.
-    async fn remove(&self, path: &str, metadata: Option<&serde_json::Value>) -> Result<()> {
+    async fn remove(&self, path: &str, recorded: &Recorded<'_>) -> Result<()> {
         let full = self.full_path(path);
         let before = read_if_present(&full).await?;
         // A caller that registered an `ExpectExists`/`ExpectBlob` precondition
@@ -379,7 +428,7 @@ impl DirectSubstrate {
             before.as_deref(),
             None,
             None,
-            metadata,
+            recorded,
         )
         .await;
         Ok(())
@@ -387,12 +436,7 @@ impl DirectSubstrate {
 
     /// The pre-M3a `VaultManager::move_file` body (rename with cross-device
     /// fallback; raw bytes preserved for non-UTF-8 attachments).
-    async fn rename(
-        &self,
-        from: &str,
-        to: &str,
-        metadata: Option<&serde_json::Value>,
-    ) -> Result<()> {
+    async fn rename(&self, from: &str, to: &str, recorded: &Recorded<'_>) -> Result<()> {
         let from_full = self.full_path(from);
         let to_full = self.full_path(to);
         // Same NotFound translation as `remove`, and the same caveat: only a
@@ -402,9 +446,21 @@ impl DirectSubstrate {
         let bytes = tokio::fs::read(&from_full)
             .await
             .map_err(|e| Error::io_at(from, e))?;
+        // A note the move replaces is kept as a before-image, so the audit
+        // trail can bring it back. A rename that only changes the case of a
+        // name, on a filesystem that ignores case, replaces nothing.
+        let replaced = if same_file(&from_full, &to_full) {
+            None
+        } else {
+            read_if_present(&to_full).await?
+        };
 
         if let Some(parent) = to_full.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(Error::io)?;
+            let (root, parent) = (self.vault_path.clone(), parent.to_path_buf());
+            tokio::task::spawn_blocking(move || create_dir_all_under(&root, &parent))
+                .await
+                .map_err(|e| Error::other(format!("rename task failed: {e}")))?
+                .map_err(Error::io)?;
         }
         match tokio::fs::rename(&from_full, &to_full).await {
             Ok(()) => {}
@@ -420,6 +476,26 @@ impl DirectSubstrate {
             Err(e) => return Err(Error::io(e)),
         }
 
+        // The note at `to` was replaced by the one moved there: recorded
+        // first, as an update of `to`, in the same transaction, so undoing
+        // the move (or the transaction) puts it back.
+        if let Some(replaced) = &replaced {
+            let marked = mark_replaced_by_move(recorded.metadata);
+            let companion = Recorded {
+                metadata: marked.as_ref(),
+                transaction_id: recorded.transaction_id.clone(),
+            };
+            self.record_audit(
+                to,
+                OperationType::Update,
+                Some(replaced),
+                Some(&bytes),
+                None,
+                &companion,
+            )
+            .await;
+        }
+
         // A move changes location, not content: before == after.
         self.record_audit(
             from,
@@ -427,17 +503,15 @@ impl DirectSubstrate {
             Some(&bytes),
             Some(&bytes),
             Some(to),
-            metadata,
+            recorded,
         )
         .await;
         Ok(())
     }
 
     /// Fire-and-forget audit + snapshot recording (never blocks/fails the
-    /// write) — unchanged from the pre-M3a mutator bodies. Snapshot storage
-    /// only happens for UTF-8-decodable content (`SnapshotStore` is text-
-    /// addressed); non-UTF-8 attachments still get an audit entry, just
-    /// without a stored snapshot, matching pre-M3a `move_file`.
+    /// write). Snapshots hold the exact bytes, text or not, so a note saved
+    /// in another encoding can be rolled back too.
     async fn record_audit(
         &self,
         rel_path: &str,
@@ -445,42 +519,54 @@ impl DirectSubstrate {
         before: Option<&[u8]>,
         after: Option<&[u8]>,
         new_path: Option<&str>,
-        metadata: Option<&serde_json::Value>,
+        recorded: &Recorded<'_>,
     ) {
         let (Some(audit_log), Some(snapshot_store)) = (&self.audit_log, &self.snapshot_store)
         else {
             return;
         };
+        let metadata = recorded.metadata;
 
         // A rollback applied through the write path is recorded as the
         // rollback it is, with the content it replaced as its before-state,
         // so it can be rolled back in turn.
-        let operation = if metadata.is_some_and(|m| m.get("rolled_back_operation").is_some()) {
+        let is_rollback = metadata.is_some_and(|m| {
+            m.get("rolled_back_operation").is_some() || m.get("rolled_back_transaction").is_some()
+        });
+        let operation = if is_rollback {
             OperationType::Rollback
         } else {
             operation
         };
-        let mut entry = AuditEntry::new(operation, rel_path);
+        let mut entry = AuditEntry::new(operation, rel_path)
+            .with_transaction_id(recorded.transaction_id.clone());
         if let Some(new_path) = new_path {
             entry = entry.with_new_path(new_path);
         }
-        // Verbatim: the caller's metadata is not interpreted here, only carried.
+        // Verbatim: the caller's metadata is not interpreted here, only
+        // carried. A rollback's also says whether its path was absent before
+        // and after it, which is what undoing it in turn needs.
         if let Some(metadata) = metadata {
-            entry = entry.with_metadata(metadata.clone());
+            let mut metadata = metadata.clone();
+            if is_rollback && let Some(object) = metadata.as_object_mut() {
+                object.insert("before_absent".into(), before.is_none().into());
+                object.insert("after_absent".into(), after.is_none().into());
+            }
+            entry = entry.with_metadata(metadata);
         }
 
-        if let Some(before) = before.and_then(|b| std::str::from_utf8(b).ok()) {
-            match snapshot_store.store(before).await {
+        if let Some(before) = before {
+            match snapshot_store.store_bytes(before).await {
                 Ok(snap_id) => {
-                    entry = entry.with_before(SnapshotStore::compute_hash(before), snap_id);
+                    entry = entry.with_before(hash_bytes(before), snap_id);
                 }
                 Err(e) => tracing::warn!("Failed to store before-snapshot: {}", e),
             }
         }
-        if let Some(after) = after.and_then(|a| std::str::from_utf8(a).ok()) {
-            match snapshot_store.store(after).await {
+        if let Some(after) = after {
+            match snapshot_store.store_bytes(after).await {
                 Ok(snap_id) => {
-                    entry = entry.with_after(SnapshotStore::compute_hash(after), snap_id);
+                    entry = entry.with_after(hash_bytes(after), snap_id);
                 }
                 Err(e) => tracing::warn!("Failed to store after-snapshot: {}", e),
             }
@@ -490,6 +576,39 @@ impl DirectSubstrate {
             tracing::warn!("Failed to record audit entry: {}", e);
         }
     }
+}
+
+/// `metadata` marked as the record of a note a move replaced
+/// (`replaced_by_move`), which undoing the move restores.
+fn mark_replaced_by_move(metadata: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let mut marked = metadata.cloned().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = marked.as_object_mut() {
+        object.insert("replaced_by_move".into(), true.into());
+    }
+    Some(marked)
+}
+
+/// Whether `a` and `b` name one file: a rename that only changes the case of
+/// a name, on a filesystem that ignores case.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        #[cfg(unix)]
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt;
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        }
+        #[cfg(not(unix))]
+        (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
+        _ => false,
+    }
+}
+
+/// What every audit entry of one plan is recorded with.
+struct Recorded<'a> {
+    /// The plan's metadata, carried verbatim.
+    metadata: Option<&'a serde_json::Value>,
+    /// The plan's transaction id.
+    transaction_id: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +682,12 @@ impl GitSubstrate {
 
     /// Apply `plan` as one commit: all of it lands or none of it does.
     pub async fn apply(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
-        let plan_owned = plan.clone();
+        let mut plan_owned = plan.clone();
+        // A plan that names its transaction says so in a trailer, so
+        // `audit_log` and `rollback_note` can find its commit by that id.
+        if let Some(id) = plan.transaction_id() {
+            plan_owned.message = format!("{}\n\nTurboVault-Transaction: {id}", plan.message);
+        }
         let include_ignored = self.include_ignored;
         // `VaultRepo` is `Send` but `!Sync`; the substrate work is blocking
         // libgit2, so it moves to the blocking pool (mirrors `apply_txn`).
@@ -642,8 +766,9 @@ fn run_plan(
         for changed in plan.touched_paths() {
             if repo.is_path_ignored(&changed).map_err(git_err_to_core)? {
                 return Err(Error::config_error(format!(
-                    "path '{}' is gitignored and include_ignored=false (turbovault-lri); enable include_ignored or add an exclusion in .gitignore",
-                    changed
+                    "'{changed}' is matched by .gitignore, and this vault sets \
+                     git.include_ignored: false, so it isn't written. Set include_ignored to \
+                     true, or change .gitignore"
                 )));
             }
         }
@@ -651,19 +776,21 @@ fn run_plan(
     repo.commit_changeset(plan).map_err(git_err_to_core)
 }
 
-/// Translate a substrate error into the core error space. Ports
-/// `git_file_tools::git_err_to_core`: "changed underneath us" conflicts pass
-/// through as `ConcurrencyError` and a path that is not there as
-/// `FileNotFound`, so a caller can tell the two apart; everything else becomes
-/// a `ConfigError` describing the substrate failure.
+/// Translate a substrate error into the core error space. An error the
+/// caller can act on keeps its kind: "changed underneath us" as
+/// `ConcurrencyError`, a path that is not there as `FileNotFound`, a vault
+/// set up in a way the write can't go ahead in (the configured branch isn't
+/// checked out) as `ConfigError`, and a write the vault can't take (a path
+/// inside a submodule) as `ValidationError`. Everything else becomes an
+/// `Other` describing the substrate failure.
 fn git_err_to_core(e: turbovault_git::Error) -> Error {
     match e {
-        turbovault_git::Error::Core(turbovault_core::Error::ConcurrencyError { reason }) => {
-            Error::ConcurrencyError { reason }
-        }
-        turbovault_git::Error::Core(turbovault_core::Error::FileNotFound { path }) => {
-            Error::FileNotFound { path }
-        }
+        turbovault_git::Error::Core(
+            error @ (turbovault_core::Error::ConcurrencyError { .. }
+            | turbovault_core::Error::FileNotFound { .. }
+            | turbovault_core::Error::ConfigError { .. }
+            | turbovault_core::Error::ValidationError { .. }),
+        ) => error,
         other => Error::other(format!("git substrate error: {}", other)),
     }
 }
@@ -703,6 +830,37 @@ mod tests {
         let outcome = sub.apply(&plan).await.unwrap();
 
         assert_eq!(outcome.changed, vec![("a.md".to_string(), true)]);
+        assert_eq!(
+            tokio::fs::read_to_string(tmp.path().join("a.md"))
+                .await
+                .unwrap(),
+            "alpha"
+        );
+    }
+
+    /// A plan that writes a path and then removes it deleted the note a
+    /// move had just written onto itself. It is refused with nothing applied,
+    /// and so is a rename onto itself.
+    #[tokio::test]
+    async fn a_plan_that_changes_one_path_twice_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let sub = direct(&tmp);
+        sub.apply(&ChangePlan::new("seed").create("a.md", "alpha"))
+            .await
+            .unwrap();
+
+        let write_then_remove = ChangePlan::new("move")
+            .upsert("a.md", "alpha")
+            .remove("a.md");
+        let onto_itself = ChangePlan::new("rename").with_change(Change::Rename {
+            from: "a.md".into(),
+            to: "a.md".into(),
+        });
+        for plan in [write_then_remove, onto_itself] {
+            let error = sub.apply(&plan).await.unwrap_err();
+            assert!(matches!(error, Error::ValidationError { .. }), "{error}");
+            assert!(error.to_string().contains("a.md"), "{error}");
+        }
         assert_eq!(
             tokio::fs::read_to_string(tmp.path().join("a.md"))
                 .await

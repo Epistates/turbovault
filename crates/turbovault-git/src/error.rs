@@ -70,10 +70,10 @@ mod tests {
 
     #[test]
     fn core_error_bridges_via_from() {
-        let core_err = turbovault_core::Error::not_found("a.md");
+        let core_err = turbovault_core::Error::not_found("Template a not found");
         let git_err: Error = core_err.into();
         assert!(matches!(git_err, Error::Core(_)));
-        assert!(git_err.to_string().contains("Not found in graph"));
+        assert!(git_err.to_string().contains("Template a not found"));
     }
 
     #[test]

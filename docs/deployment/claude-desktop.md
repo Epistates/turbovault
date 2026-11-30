@@ -52,12 +52,12 @@ To work with several vaults, drop `--vault` and pass `--config` instead, or let 
 
 - The agent sees the 30 core tools. Add `--show-advanced-tools` to the arguments to list the other 22; they're callable by name either way.
 - Deleting a note, a move that replaces a note, a forced rollback, a batch that does either, and adding a vault ask you to confirm when the client supports elicitation.
-- Notes are also available as resources (`obsidian://note/{vault}/{path}`), and the server offers five prompts, such as `triage_vault` and `review_period`.
+- Notes are also available as resources (`obsidian://note/{vault}/{path}`), and the server offers nine prompts, such as `triage_vault`, `ingest_source` and `lint_vault`.
 
 ## Troubleshooting
 
 - **No tools**: check the JSON is valid and the `command` path exists; run it in a terminal with `--version`.
-- **"Vault path does not exist"**: check the path; TurboVault expands `~` and `$VAR` in `--vault` itself.
+- **"--vault names a folder that does not exist"**: check the path. TurboVault doesn't create a missing folder, and it expands `~` and `$VAR` in `--vault` itself.
 - **Logs**: Claude Desktop keeps each server's stderr in its MCP log (`~/Library/Logs/Claude/mcp-server-turbovault.log` on macOS).
 
 More in [Troubleshooting](../troubleshooting/index.md).

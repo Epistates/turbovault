@@ -1,5 +1,6 @@
 //! The write path: every change goes through `apply_through_substrate`,
-//! where `allowed_operations` is enforced, to the vault's write substrate.
+//! where `allowed_operations` and the vault's own rules (`policy`) are
+//! enforced, to the vault's write substrate.
 
 use super::*;
 
@@ -10,9 +11,15 @@ impl VaultManager {
     /// The plan's paths stay claimed across the apply and the sync so a
     /// concurrent freshness sweep cannot catch this write half-applied and
     /// republish it as somebody else's ([`WriteClaim`]).
-    pub(super) async fn apply_through_substrate(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
+    pub(super) async fn apply_through_substrate(
+        &self,
+        plan: &ChangePlan,
+        moves: &[(String, String)],
+    ) -> Result<ApplyOutcome> {
         ensure_plain_relative_paths(plan)?;
-        self.check_allowed_operations(plan)?;
+        self.check_allowed_operations(plan, moves)?;
+        let held = self.plan_under_policy(plan)?;
+        let plan = held.as_ref().unwrap_or(plan);
         let outcome = {
             let _claim = WriteClaim::new(&self.write_claims, plan.touched_paths());
             let outcome = self.substrate.apply(plan).await?;
@@ -32,12 +39,31 @@ impl VaultManager {
     /// move is: a remove whose bytes the plan writes under another path is
     /// one, and both halves need `move` rather than `write` and `delete`. The
     /// bytes are matched through the precondition every such move carries
-    /// for its source.
-    pub(super) fn check_allowed_operations(&self, plan: &ChangePlan) -> Result<()> {
+    /// for its source. A move that rewrites the note's own links writes
+    /// other bytes than it removes, so the caller names it in `moves`
+    /// ([`Self::apply_changes_with_moves`]).
+    pub(super) fn check_allowed_operations(
+        &self,
+        plan: &ChangePlan,
+        moves: &[(String, String)],
+    ) -> Result<()> {
         let vault = self.config.default_vault()?;
         if vault.allowed_operations.is_none() || vault.permits("all") {
             return Ok(());
         }
+
+        // A named move counts only if the plan holds both of its halves.
+        let changes_path = |wanted: &str, removes: bool| {
+            plan.changes.iter().any(|change| match change {
+                Change::Upsert { path, .. } => !removes && path == wanted,
+                Change::Remove { path } => removes && path == wanted,
+                Change::Rename { .. } => false,
+            })
+        };
+        let moves: Vec<&(String, String)> = moves
+            .iter()
+            .filter(|(from, to)| changes_path(from, true) && changes_path(to, false))
+            .collect();
 
         // The bytes each removed path is held to, and the bytes each upsert
         // writes. A remove and an upsert with the same bytes are one move.
@@ -69,6 +95,8 @@ impl VaultManager {
         let mut needed = std::collections::BTreeSet::new();
         for change in &plan.changes {
             needed.insert(match change {
+                Change::Upsert { path, .. } if moves.iter().any(|(_, to)| to == path) => "move",
+                Change::Remove { path } if moves.iter().any(|(from, _)| from == path) => "move",
                 Change::Upsert { content, .. }
                     if !removed_tokens.is_empty()
                         && removed_tokens.contains(self.hash_bytes(content)?.as_str()) =>
@@ -125,11 +153,26 @@ impl VaultManager {
         // Always read from disk to return raw content including frontmatter.
         // The VaultFile cache stores parsed content with frontmatter stripped,
         // which would silently lose frontmatter for callers.
-        let content = tokio::fs::read_to_string(&vault_path)
+        // A folder or a file that isn't text is a request for something
+        // that isn't a note, so it's bad input, said plainly, rather than an
+        // I/O failure inside the server.
+        let relative = self.relative_path(&vault_path);
+        if tokio::fs::metadata(&vault_path)
             .await
-            .map_err(|e| Error::io_at(self.relative_path(&vault_path), e))?;
-
-        Ok(content)
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(Error::validation_error(format!(
+                "'{relative}' is a folder, not a note. Give the path of a file inside it"
+            )));
+        }
+        let bytes = tokio::fs::read(&vault_path)
+            .await
+            .map_err(|e| Error::io_at(&relative, e))?;
+        String::from_utf8(bytes).map_err(|_| {
+            Error::validation_error(format!(
+                "'{relative}' isn't UTF-8 text, so it can't be read as a note"
+            ))
+        })
     }
 
     /// The version token this vault's active substrate would compute for
@@ -141,6 +184,12 @@ impl VaultManager {
     /// the token valid for whichever substrate this vault is configured for.
     pub fn hash_bytes(&self, bytes: &[u8]) -> Result<String> {
         self.substrate.hash_bytes(bytes)
+    }
+
+    /// Whether this vault writes through Git (`write_backend: git`), where
+    /// every write is a commit and the history is the undo log.
+    pub fn is_git_backed(&self) -> bool {
+        matches!(self.substrate, WriteSubstrate::Git(_))
     }
 
     /// Refuse to read a file larger than `max_file_size`.
@@ -210,7 +259,7 @@ impl VaultManager {
     /// Claiming the paths, indexing, and firing the change-listener all live
     /// in [`Self::apply_through_substrate`], which every mutation shares.
     pub(super) async fn apply_one(&self, plan: &ChangePlan) -> Result<()> {
-        let outcome = self.apply_through_substrate(plan).await?;
+        let outcome = self.apply_through_substrate(plan, &[]).await?;
         outcome.into_result().map(|_| ())
     }
 
@@ -233,11 +282,36 @@ impl VaultManager {
     /// batch reports the partial per-operation instead. A whole-plan abort
     /// (a stale precondition, or any git failure) is still a hard `Err` with
     /// nothing written.
-    #[instrument(skip(self, plan), fields(changes = plan.changes.len()), name = "vault_apply_changes")]
     pub async fn apply_changes(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
+        self.apply_changes_with_moves(plan, &[]).await
+    }
+
+    /// [`Self::apply_changes`] for a plan that moves notes by writing each
+    /// at its new path and removing it from its old one. A move that
+    /// rewrites the note's own links has to be written that way, since the
+    /// bytes change on the way. `moves` names each such pair as
+    /// `(from, to)`, and where the plan holds both halves of one, they need
+    /// the `move` operation, as a rename does, rather than `write` and
+    /// `delete`. It changes nothing else about how the plan is applied.
+    #[instrument(skip(self, plan, moves), fields(changes = plan.changes.len()), name = "vault_apply_changes")]
+    pub async fn apply_changes_with_moves(
+        &self,
+        plan: &ChangePlan,
+        moves: &[(String, String)],
+    ) -> Result<ApplyOutcome> {
+        let resolve = |path: &String| -> Result<String> {
+            Ok(self.relative_path(&self.resolve_path(Path::new(path))?))
+        };
+        let mut resolved_moves = Vec::with_capacity(moves.len());
+        for (from, to) in moves {
+            resolved_moves.push((resolve(from)?, resolve(to)?));
+        }
         match self.resolved_plan(plan)? {
-            Some(resolved) => self.apply_through_substrate(&resolved).await,
-            None => self.apply_through_substrate(plan).await,
+            Some(resolved) => {
+                self.apply_through_substrate(&resolved, &resolved_moves)
+                    .await
+            }
+            None => self.apply_through_substrate(plan, &resolved_moves).await,
         }
     }
 
@@ -255,12 +329,17 @@ impl VaultManager {
             Ok(self.relative_path(&self.resolve_path(Path::new(path))?))
         };
 
-        let touched = plan.touched_paths();
-        let named = touched
-            .iter()
-            .chain(plan.preconditions.iter().map(|(path, _)| path));
         let mut unresolved = false;
-        for path in named {
+        for change in &plan.changes {
+            unresolved |= match change {
+                Change::Upsert { path, .. } | Change::Remove { path } => resolve(path)? != *path,
+                Change::Rename { from, to } => {
+                    let source = self.resolve_path(Path::new(from.as_str()))?;
+                    self.relative_path(&source) != *from || self.rename_target(&source, to)? != *to
+                }
+            };
+        }
+        for (path, _) in &plan.preconditions {
             unresolved |= resolve(path)? != *path;
         }
         if !unresolved {
@@ -272,8 +351,9 @@ impl VaultManager {
             match change {
                 Change::Upsert { path, .. } | Change::Remove { path } => *path = resolve(path)?,
                 Change::Rename { from, to } => {
-                    *from = resolve(from)?;
-                    *to = resolve(to)?;
+                    let source = self.resolve_path(Path::new(from.as_str()))?;
+                    *to = self.rename_target(&source, to)?;
+                    *from = self.relative_path(&source);
                 }
             }
         }
@@ -283,10 +363,19 @@ impl VaultManager {
         Ok(Some(resolved))
     }
 
+    /// The destination of a rename from `source`, vault-relative, keeping
+    /// the new spelling of a rename by case ([`Self::resolve_move_target`]).
+    fn rename_target(&self, source: &Path, to: &str) -> Result<String> {
+        let target = self.resolve_move_target(source, Path::new(to))?;
+        Ok(self.relative_path(&target.path))
+    }
+
     /// Edit file using SEARCH/REPLACE blocks (LLM-optimized)
     ///
     /// This method applies edits using the aider-inspired format that reduces
-    /// LLM laziness by 3X. Uses cascading fuzzy matching to tolerate minor errors.
+    /// LLM laziness by 3X. SEARCH text has to be in the note, give or take
+    /// whitespace and indentation. Text that is only similar is never edited:
+    /// the edit fails and the error shows the closest passage.
     ///
     /// # Arguments
     /// * `path` - Relative path to file in vault
@@ -299,7 +388,8 @@ impl VaultManager {
     /// * `message` - Commit/audit message for the write this edit produces
     ///
     /// # Returns
-    /// EditResult with new hash, applied blocks count, and optional diff preview
+    /// EditResult with the old and new hash, the applied blocks count and a
+    /// unified diff of the change, on a dry run and on a real edit alike
     #[instrument(skip(self, edits), fields(file = ?path, dry_run), name = "vault_edit_file")]
     pub async fn edit_file(
         &self,
@@ -315,8 +405,8 @@ impl VaultManager {
 
         // Read current content. No lock is held from here to the write: the
         // write is held to this exact pre-image (below), so an edit landing
-        // in between is refused rather than overwritten, and the fuzzy match
-        // doesn't stall every other reader and writer of the cache.
+        // in between is refused rather than overwritten, and matching the
+        // blocks doesn't stall every other reader and writer of the cache.
         let current_content = tokio::fs::read_to_string(&vault_path)
             .await
             .map_err(|e| Error::io_at(self.relative_path(&vault_path), e))?;
@@ -341,8 +431,9 @@ impl VaultManager {
             });
         }
 
-        // Parse and apply edits. Fuzzy matching is CPU work bounded per block
-        // but not in the number of blocks, so it runs on the blocking pool.
+        // Parse and apply edits. Matching, and looking for the closest
+        // passage when a block misses, is CPU work bounded per block but not
+        // in the number of blocks, so it runs on the blocking pool.
         let edits = edits.to_string();
         let (mut edit_result, new_content) = tokio::task::spawn_blocking(move || {
             let engine = EditEngine::new();
@@ -445,20 +536,25 @@ impl VaultManager {
         message: &str,
     ) -> Result<()> {
         let from_path = self.resolve_path(from)?;
-        let to_path = self.resolve_path(to)?;
         let rel_from = self.relative_path(&from_path);
-        let rel_to = self.relative_path(&to_path);
 
         // A move has nothing to do without its source.
         self.ensure_exists(from).await?;
 
-        let plan = ChangePlan::new(message)
+        let target = self.resolve_move_target(&from_path, to)?;
+        let rel_to = self.relative_path(&target.path);
+
+        let mut plan = ChangePlan::new(message)
             .with_change(Change::Rename {
                 from: rel_from.clone(),
                 to: rel_to.clone(),
             })
-            .with_precondition(rel_from, src_precondition)
-            .with_precondition(rel_to, dest_precondition);
+            .with_precondition(rel_from, src_precondition);
+        // A rename by case lands on the source's own file, so there is
+        // nothing else at the destination for a guard to protect.
+        if !target.same_file {
+            plan = plan.with_precondition(rel_to, dest_precondition);
+        }
 
         self.apply_one(&plan).await
     }

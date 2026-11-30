@@ -24,10 +24,10 @@ Each tool returns `structuredContent` that matches its advertised `outputSchema`
 
 ## Common arguments
 
-- **`vault`**: every tool that works inside a vault takes an optional `vault`, the registered name of the vault to run against. Without it the call uses the active vault; naming one doesn't change the active vault. An unknown name is refused with the registered names listed.
-- **`limit` and `offset`**: list tools return 50 items by default (each tool documents its own cap) and page with `offset`. `meta.pagination` reports `returned`, `truncated` and, when there's more, `next_offset`; `total` is included where counting is cheap. Every paged list is totally ordered, so pages never repeat or skip.
+- **`vault`**: every tool that works inside a vault takes an optional `vault`, the registered name of the vault to run against. Without it the call uses the vault active as the call begins, for the whole call, even if `set_active_vault` runs meanwhile; naming one doesn't change the active vault. An unknown name is refused, as the tool's error, with the registered names listed.
+- **`limit` and `offset`**: list tools return 50 items by default (each tool documents its own cap) and page with `offset`. `meta.pagination` reports `returned`, `truncated` and, when there's more, `next_offset`; `total` is included where counting is cheap (`search` counts every match). Every paged list is totally ordered, so pages never repeat or skip. A ranked list (`search`, `find_similar`, `suggest_links`, `find_stale_notes`, `analyze_grounding`) can be paged to offset 1000: an offset past that is refused, and a list that goes on past it says `truncated: true` with no `next_offset`.
 - **`response_format`**: `search`, `explain_vault` and `get_vault_context` accept `concise` to leave out fields an agent rarely needs; `detailed` is the default.
-- **`expected_hash`**: `read_note` returns a note's `hash`; writes that replace a note take it as `expected_hash` and are refused if the note changed since. `blind` overwrites without checking, and `absent` insists the note doesn't exist yet.
+- **`expected_hash`**: `read_note` returns a note's `hash`; writes that replace a note take it as `expected_hash` and are refused if the note changed since. `blind` overwrites without checking, and `absent` insists the note doesn't exist yet. `write_note`, `edit_note`, `update_frontmatter` and `manage_tags` return the note's new `hash`, and `get_notes_info` with `include_hash` returns several at once, so a run of changes needs no read between them. On a plain-folder vault the hash is a SHA-256 of the note's text; on a Git-backed vault it is the note's Git blob id. Without `expected_hash`, an append or prepend, a frontmatter change, a tag change and a log entry are held to the text they read and worked out again if another change lands first, so parallel changes to one note all land.
 
 ## Errors
 
@@ -36,7 +36,7 @@ A failed call returns an MCP error whose kind comes from the error's category, w
 | Category | MCP error | Examples |
 |---|---|---|
 | `not_found` | resource not found | A missing note (with up to 3 similarly named paths as `suggestions`) |
-| `invalid_input` | invalid params | Bad arguments, a path outside the vault, a file over the size limit, malformed frontmatter |
+| `invalid_input` | invalid params | Bad arguments, a path outside the vault, a `write_note` path with no extension, a file over the size limit, malformed frontmatter |
 | `conflict` | invalid params | A stale `expected_hash`, a rollback that would discard a later edit |
 | `permission_denied` | permission denied | A protected folder (`.obsidian`, `.git`, ...), a vault whose `allowed_operations` refuses the change |
 | `unavailable` | unavailable | No active vault, a feature the binary was built without |
@@ -69,7 +69,7 @@ Every note is a resource:
 
 - `vault_health` (at `depth: full`), `explain_vault`, `note_quality` (whole vault), `find_duplicates`, `export`, `batch_execute` and `add_vault` report progress by stage when the request carries a progress token.
 - A cancelled call stops at the start of a stage that hasn't written anything; a call either did nothing or finished.
-- `delete_note`, a `move_note` that replaces a note, `rollback_note` with `force`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it, unless the server runs with `--no-confirm-destructive`.
+- `delete_note` (saying how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, `rollback_note` with `force`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm through elicitation when the client supports it, unless the server runs with `--no-confirm-destructive`.
 
 ## Example workflows
 
@@ -77,7 +77,7 @@ Every note is a resource:
 
 ```
 search {query: "rust async", limit: 5}
-read_note {path: "<first result's path>"}
+read_note {path: "<first result's path>", heading_equals: "<its heading>"}
 ```
 
 **Health, then repair:**

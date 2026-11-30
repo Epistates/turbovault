@@ -7,6 +7,48 @@ use turbovault_tools::{BrokenLinkInfo, HealthInfo};
 
 use super::super::*;
 
+/// The vault's link health as `vault_health` and `get_vault_context` report
+/// it: every count the score is made of, and the hub count only when it was
+/// counted (`depth: full`).
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct VaultHealth {
+    /// Notes in the vault.
+    total_notes: usize,
+    /// Links between notes.
+    total_links: usize,
+    /// Links whose target doesn't exist.
+    broken_links_count: usize,
+    /// Notes with no links in or out.
+    orphaned_notes_count: usize,
+    /// Notes that are linked to but link nowhere.
+    dead_end_notes_count: usize,
+    /// The most connected notes (up to ten). Present only when `vault_health`
+    /// runs with `depth: full`; the quick check doesn't count them, so
+    /// `get_vault_context`, which runs it, never has this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub_notes_count: Option<usize>,
+    /// Overall health, 0 to 100, the same at every depth.
+    health_score: u8,
+    /// Whether the score is 80 or more.
+    is_healthy: bool,
+}
+
+impl VaultHealth {
+    /// `health` as reported, with its hub count when `hubs_counted`.
+    pub(super) fn new(health: HealthInfo, hubs_counted: bool) -> Self {
+        Self {
+            total_notes: health.total_notes,
+            total_links: health.total_links,
+            broken_links_count: health.broken_links_count,
+            orphaned_notes_count: health.orphaned_notes_count,
+            dead_end_notes_count: health.dead_end_notes_count,
+            hub_notes_count: hubs_counted.then_some(health.hub_notes_count),
+            health_score: health.health_score,
+            is_healthy: health.is_healthy,
+        }
+    }
+}
+
 /// Response payload for `explain_vault`.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct ExplainVaultPayload {
@@ -86,6 +128,12 @@ pub(crate) enum GraphReportKind {
 struct GraphReport {
     kind: GraphReportKind,
     items: GraphReportItems,
+    /// Present for `centrality` in a vault too large to measure exactly:
+    /// `betweenness` and `closeness` are then estimates, worked out from
+    /// this many sampled notes, the same ones on every call. Absent when
+    /// the figures are exact, and for every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampled_notes: Option<usize>,
 }
 
 /// The items of one report kind. `hubs` and `centrality` are ranked, most
@@ -106,14 +154,26 @@ enum GraphReportItems {
     BrokenLinks(Vec<BrokenLinkInfo>),
 }
 
+/// One note in the centrality ranking. Links count in both directions.
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct CentralityRank {
     rank: usize,
     file: String,
+    /// The three measures combined, each as a share of the vault's highest:
+    /// 0 to 1, and what the ranking is ordered by.
     score: f64,
+    /// The share of shortest paths between other notes that pass through
+    /// this one, 0 to 1. High for a note that joins groups of notes.
     betweenness: f64,
+    /// The share of other notes it can reach, over its average distance to
+    /// them in links, 0 to 1. High for a note few links from everything.
     closeness: f64,
+    /// How well linked the notes it is linked with are, 0 to 1, where the
+    /// vault's highest note has 1.
     eigenvector: f64,
+    /// `Central hub` (among the notes most often between others),
+    /// `Authority file` (linked with the best linked notes), `Highly
+    /// connected` (few links from everything) or `Peripheral`.
     interpretation: String,
 }
 
@@ -297,7 +357,7 @@ impl GraphProvider {
 
     /// One list about the vault's link graph.
     #[tool(
-        description = "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are (betweenness, closeness, eigenvector). `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
+        description = "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are, with each note's betweenness (how often it lies between other notes), closeness (how few links it is from the rest) and eigenvector centrality (how well linked its neighbors are); in a vault of more than 2,000 notes the first two are estimates from a sample, and `sampled_notes` says so. `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes or files that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
         title = "Graph Report",
         tags = ["read", "graph"],
         read_only = true,
@@ -329,6 +389,7 @@ impl GraphProvider {
         let request = PageRequest::new(offset, limit, default, MAX_REPORT_ITEMS);
         let mut warnings = Vec::new();
         let mut next_steps: Vec<&str> = Vec::new();
+        let mut sampled_notes = None;
 
         let (items, page) = match kind {
             GraphReportKind::Hubs => {
@@ -363,6 +424,15 @@ impl GraphProvider {
                     .transpose()
                     .map_err(|error| McpError::internal(error.to_string()))?
                     .unwrap_or_default();
+                sampled_notes = ranking
+                    .get("sampled_notes")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|sampled| sampled as usize);
+                if let Some(sampled) = sampled_notes {
+                    warnings.push(format!(
+                        "betweenness and closeness are estimates from {sampled} sampled notes: this vault is too large to measure them exactly"
+                    ));
+                }
                 let (rankings, page) = request.slice(rankings);
                 (GraphReportItems::Centrality(rankings), page)
             }
@@ -422,9 +492,13 @@ impl GraphProvider {
             }
         };
 
+        let report = GraphReport {
+            kind,
+            items,
+            sampled_notes,
+        };
         let mut response =
-            StandardResponse::new(vault_name, "graph_report", GraphReport { kind, items })
-                .with_next_steps(&next_steps);
+            StandardResponse::new(vault_name, "graph_report", report).with_next_steps(&next_steps);
         for warning in warnings {
             response = response.with_warning(warning);
         }
@@ -433,19 +507,19 @@ impl GraphProvider {
 
     /// The vault's link health.
     #[tool(
-        description = "Score the vault's link health from 0 to 100, with counts of notes, links, broken links and orphans. `depth: full` adds dead-end and hub counts and is slower on a large vault. Start here; graph_report lists the notes behind each count.",
+        description = "Score the vault's link health from 0 to 100, with counts of notes, links, broken links, orphans and dead ends. The score and verdict are the same at every depth; `depth: full` adds the hub count. Start here; graph_report lists the notes behind each count.",
         title = "Vault Health",
         tags = ["read", "health"],
         read_only = true,
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = StandardResponse<HealthInfo>,
+        output_schema = StandardResponse<VaultHealth>,
     )]
     async fn vault_health(
         &self,
         #[description(
-            "`quick` (default) for the score and core counts, `full` to add dead-end and hub counts."
+            "`quick` (default) for the score and its counts, `full` to add the hub count."
         )]
         depth: Option<HealthDepth>,
         ctx: &RequestContext,
@@ -463,15 +537,15 @@ impl GraphProvider {
                 health
             }
         };
+        let report = VaultHealth::new(health.clone(), matches!(depth, HealthDepth::Full));
 
-        let mut response = StandardResponse::new(vault_name, "vault_health", health.clone())
-            .with_meta(
-                "depth",
-                serde_json::json!(match depth {
-                    HealthDepth::Quick => "quick",
-                    HealthDepth::Full => "full",
-                }),
-            );
+        let mut response = StandardResponse::new(vault_name, "vault_health", report).with_meta(
+            "depth",
+            serde_json::json!(match depth {
+                HealthDepth::Quick => "quick",
+                HealthDepth::Full => "full",
+            }),
+        );
         if health.broken_links_count > 0 || health.orphaned_notes_count > 0 {
             response = response.with_next_step("graph_report");
         }

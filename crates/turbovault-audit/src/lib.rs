@@ -3,7 +3,7 @@
 //! Operation audit trail, content snapshots, and rollback for TurboVault vaults.
 //!
 //! Provides:
-//! - **AuditLog**: Append-only JSONL operation log (CREATE, UPDATE, DELETE, MOVE)
+//! - **AuditLog**: Append-only JSONL operation log (CREATE, UPDATE, DELETE, MOVE, ROLLBACK)
 //! - **SnapshotStore**: Content-addressed storage for note snapshots (SHA-256 dedup)
 //! - **RollbackEngine**: Point-in-time rollback with dry-run preview
 
@@ -16,5 +16,8 @@ pub mod snapshot;
 pub use log::{
     AuditContext, AuditEntry, AuditFilter, AuditLog, AuditStats, ChainVerification, OperationType,
 };
-pub use rollback::{RollbackEngine, RollbackPlan, RollbackPreview, RollbackResult};
+pub use rollback::{
+    RollbackEngine, RollbackPlan, RollbackPreview, RollbackResult, UndoPlan, UndoStep,
+    is_replaced_by_move,
+};
 pub use snapshot::SnapshotStore;

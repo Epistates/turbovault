@@ -78,10 +78,11 @@ pub enum GitMergeStrategy {
     FastForward,
 }
 
-/// Commit identity for git-backed writes. Optional in the config — when
-/// absent, the substrate falls back to the repo's `user.name`/`user.email`
-/// and then to a built-in TurboVault default.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Commit identity for git-backed writes. Optional in the config; without
+/// it commits are authored `TurboVault <turbovault@localhost>`, never as the
+/// repository's `user.name`, so the agent's commits aren't taken for a
+/// person's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GitAuthor {
     /// Author and committer name.
@@ -92,14 +93,15 @@ pub struct GitAuthor {
 
 /// Per-vault git substrate configuration. Only meaningful when
 /// [`VaultConfig::write_backend`] is `Git`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct VaultGitConfig {
-    /// Target branch for commits. `None` = use the repo's current HEAD branch.
+    /// The branch commits land on. A write is refused while another branch
+    /// is checked out. `None` = whichever branch HEAD is on.
     #[serde(default)]
     pub branch: Option<String>,
-    /// Commit author identity. `None` = repo's git config -> TurboVault default.
+    /// Commit author identity. `None` = `TurboVault <turbovault@localhost>`.
     #[serde(default)]
     pub author: Option<GitAuthor>,
     /// Default merge strategy for fan-out merge-back (`commit_transaction`).
@@ -123,9 +125,21 @@ pub struct VaultGitConfig {
     /// (the direct backend produces no commits, so a message is moot).
     #[serde(default)]
     pub require_commit_message: bool,
+    /// Whether a write may commit a person's uncommitted edit to the note it
+    /// writes, when the write's `expected_hash` names that edit (the hash
+    /// `read_note` returned for it), so the write lands on top of it. The
+    /// edit is committed on its own first, authored as the repository's
+    /// `user.name` and `user.email`. `false` keeps 4.1's refusal: such a
+    /// write is refused, and the person commits or discards the edit.
+    #[serde(default = "default_commit_outside_edits")]
+    pub commit_outside_edits: bool,
 }
 
 fn default_include_ignored() -> bool {
+    true
+}
+
+fn default_commit_outside_edits() -> bool {
     true
 }
 
@@ -140,6 +154,7 @@ impl Default for VaultGitConfig {
             merge_strategy: GitMergeStrategy::default(),
             include_ignored: default_include_ignored(),
             require_commit_message: false,
+            commit_outside_edits: default_commit_outside_edits(),
         }
     }
 }
@@ -169,6 +184,13 @@ impl VaultGitConfig {
         self
     }
 
+    /// Whether a write may commit a person's uncommitted edit it was based on.
+    /// See the field.
+    pub fn with_commit_outside_edits(mut self, allowed: bool) -> Self {
+        self.commit_outside_edits = allowed;
+        self
+    }
+
     /// Whether every write must carry a commit message. See the field.
     pub fn with_require_commit_message(mut self, required: bool) -> Self {
         self.require_commit_message = required;
@@ -177,7 +199,7 @@ impl VaultGitConfig {
 }
 
 /// Configuration for a single vault
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct VaultConfig {
@@ -185,7 +207,10 @@ pub struct VaultConfig {
     pub name: String,
     /// Path to the vault directory
     pub path: PathBuf,
-    /// Whether this is the default vault
+    /// Whether this configured vault is the one active at startup when the
+    /// registry remembers no active vault that is still registered. Optional,
+    /// default `false`; at most one configured vault may set it.
+    #[serde(default)]
     pub is_default: bool,
 
     // Optional overrides of the server's settings, for this vault only (see
@@ -286,7 +311,9 @@ impl VaultConfig {
         )))
     }
 
-    /// Validate the vault configuration
+    /// Validate the vault configuration: a name, known `allowed_operations`,
+    /// and a folder that exists. A missing folder is refused rather than
+    /// created, so a mistyped path can't quietly serve an empty vault.
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
             return Err(Error::config_error("Vault name cannot be empty"));
@@ -294,13 +321,12 @@ impl VaultConfig {
         self.validate_operations()?;
 
         if !self.path.exists() {
-            std::fs::create_dir_all(&self.path).map_err(|e| {
-                Error::config_error(format!(
-                    "Vault path does not exist and could not be created: {} ({})",
-                    self.path.display(),
-                    e
-                ))
-            })?;
+            return Err(Error::config_error(format!(
+                "the folder of vault '{}' does not exist: {}. Create the folder or correct the \
+                 path; to make a new vault, call add_vault with create: true",
+                self.name,
+                self.path.display()
+            )));
         }
 
         if !self.path.is_dir() {
@@ -628,6 +654,30 @@ mod tests {
         yaml_serde::from_str(yaml).unwrap()
     }
 
+    /// A vault whose folder doesn't exist is refused, and the folder isn't
+    /// created.
+    #[test]
+    fn a_missing_folder_is_refused_not_created() {
+        let temp = TempDir::new().unwrap();
+        let missing = temp.path().join("Notse");
+        let error = VaultConfig::builder("notes", &missing)
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Notse") && error.contains("'notes'"),
+            "{error}"
+        );
+        assert!(!missing.exists());
+    }
+
+    /// `is_default` is optional, as the documented examples write vaults.
+    #[test]
+    fn is_default_is_optional() {
+        assert!(!vault_from_yaml("name: v\npath: /v\n").is_default);
+        assert!(vault_from_yaml("name: v\npath: /v\nis_default: true\n").is_default);
+    }
+
     /// `allowed_operations` reads as one name or a list, as the example
     /// config writes it both ways.
     #[test]
@@ -707,6 +757,7 @@ mod tests {
                 merge_strategy: GitMergeStrategy::FastForward,
                 include_ignored: false,
                 require_commit_message: false,
+                commit_outside_edits: true,
             })
             .build()
             .unwrap();

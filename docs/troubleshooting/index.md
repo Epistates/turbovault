@@ -6,9 +6,9 @@
 - Check the client's log. Claude Desktop keeps each server's stderr in `~/Library/Logs/Claude/mcp-server-turbovault.log` on macOS.
 - Only the 30 core tools are listed by default. If a tool you expect is missing, it may be advanced: add `--show-advanced-tools`, or call it by name. `--allowed-tools`, `--disabled-tools` and `--profile read-only` also narrow the list.
 
-## "Vault path does not exist"
+## The server stops at startup over a vault's folder
 
-The path must exist and be a directory. `--vault` and the config file expand `~` and `$VAR`; paths an agent passes to `add_vault` expand `~` only.
+A folder named by `--vault` or the config file must exist and be a directory. TurboVault doesn't create a missing one, so a mistyped path stops startup with a message naming it, instead of serving an empty vault. Create the folder, or correct the path. `--vault` and the config file expand `~` and `$VAR`; paths an agent passes to `add_vault` expand `~` only. To have an agent make a new vault, call `add_vault` with `create: true`.
 
 ## `add_vault` is refused
 
@@ -28,11 +28,20 @@ The message names the rule that refused it:
 
 ## A write is refused
 
-- **A conflict**: the note changed since it was read. Read it again and retry with the new `hash`. On a Git-backed vault the same happens when a file the write would touch has changes Git hasn't committed; commit or discard them first.
+- **A conflict** says which kind it is, and what to do:
+  - the note changed since it was read: read it again and retry with the new `hash`;
+  - something already exists at the path: read it and pass its `hash` as `expected_hash` to replace it, or choose another path;
+  - on a Git-backed vault, a file the write would touch has changes Git hasn't committed ("differs from HEAD"): commit or discard them first. Nothing was written.
+- **"is matched by .gitignore"**: the vault sets `git.include_ignored: false`, so paths `.gitignore` matches aren't written. Set it to `true`, or change `.gitignore`.
 - **Permission denied on `.obsidian`, `.git` or `.turbovault`**: those folders are protected; the note tools never enter them.
 - **"allowed_operations"**: the vault is configured to refuse this kind of change (for example `allowed_operations: read`).
 - **"Git index contains staged changes"**: something staged changes in the vault's repository. Commit or unstage them.
 - **"commit ... landed, but writing it to the working tree failed"**: the change is committed, and the next write (or a restart) writes it out. Look for another Git process holding `index.lock`, or a full disk.
+
+## A read is refused
+
+- **"is a folder, not a note"** or **"isn't UTF-8 text"**: the path names a folder, or a file that isn't text. Give the path of a note.
+- **"no vault named ..."** or **"Vault '...' not found"**: the `vault` argument, or `list_vaults`'s `name`, isn't a registered vault. The message lists the ones there are.
 
 ## Search or the graph misses a recent edit
 
@@ -42,7 +51,7 @@ TurboVault checks for outside edits before serving search, graph and similarity 
 - Tools that preserve modification times (`rsync -t`, `cp -p`) can hide an edit that doesn't change the file's size. Touch the file, or restart the server.
 - A note over `max_file_size` (10 MiB by default) isn't indexed.
 
-To rebuild a vault's search index from scratch, stop the server and delete its directory under `~/.cache/turbovault/search/`.
+To rebuild a vault's search index from scratch, stop the server and delete its directory under `~/.cache/turbovault/search/`. An index written by a version that indexed notes differently is rebuilt on its own the first time it is opened.
 
 ## A note is missing from search and the graph
 

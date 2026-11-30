@@ -169,8 +169,11 @@ pub mod diff_tools;
 pub mod duplicate_tools;
 pub mod export_tools;
 pub mod file_tools;
+mod frontmatter_edit;
+pub mod git_history_tools;
 pub mod graph_tools;
 pub mod grounding;
+pub mod lint;
 pub mod metadata_tools;
 pub mod moment_format;
 pub mod okf_tools;
@@ -178,6 +181,7 @@ pub mod output_formatter;
 pub mod periodic;
 mod plain_text;
 pub mod quality_tools;
+mod read_modify_write;
 pub mod relationship_tools;
 mod search_directory;
 pub mod search_engine;
@@ -185,6 +189,7 @@ pub mod search_tools;
 pub mod similarity_engine;
 pub mod task_query;
 pub mod templates;
+mod tokenizer;
 pub mod validation_tools;
 pub mod vault_lifecycle;
 pub mod viewer;
@@ -194,33 +199,46 @@ pub mod wikilink_rewriter;
 pub mod sql_engine;
 
 pub use analysis_tools::{AnalysisTools, VaultStats};
-pub use audit_tools::AuditTools;
+pub use audit_tools::{AuditTools, TransactionRollbackResult};
 pub use batch_tools::BatchTools;
 pub use canvas_tools::CanvasTools;
 pub use diff_tools::{DiffResult, DiffSummary, DiffTools};
 pub use duplicate_tools::{CompareResult, DuplicateGroup, DuplicateTools};
 pub use export_tools::ExportTools;
 pub use file_tools::{
-    FileTools, NoteInfo, SectionSlice, SliceResult, SliceSpec, WriteMode, obsidian_uri,
-    slice_content,
+    FileTools, NoteInfo, SectionSlice, SliceResult, SliceSpec, WriteMode, WrittenNote,
+    obsidian_uri, slice_content,
+};
+pub use git_history_tools::{
+    GitFileChange, GitHistoryEntry, GitHistorySummary, GitHistoryTools, GitRollbackFile,
+    GitRollbackPreview, GitRollbackResult,
 };
 pub use graph_tools::{BrokenLinkInfo, GraphTools, HealthInfo};
 pub use grounding::{GroundingAnalysis, GroundingTools, UngroundedNote, UngroundedReport};
+pub use lint::{LintCheck, LintIssue, LintTools};
 pub use metadata_tools::MetadataTools;
 pub use okf_tools::{
-    GenerateIndexReport, GeneratedIndex, OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
+    GenerateIndexReport, GeneratedIndex, IndexOutcome, IndexReport, IndexRequest, IndexStatus,
+    OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
 };
 pub use output_formatter::OutputFormat;
-pub use quality_tools::{QualityScore, QualityTools, VaultQualityReport};
+pub use quality_tools::{
+    QualityScore, QualityTools, StaleNote, StaleNoteRecord, VaultQualityReport,
+};
 pub use relationship_tools::RelationshipTools;
-pub use search_engine::{SearchEngine, SearchQuery, SearchResultInfo};
+pub use search_engine::{
+    SearchEngine, SearchMatch, SearchPage, SearchQuery, SearchResultInfo, SpellingCorrection,
+};
 pub use search_tools::SearchTools;
 pub use similarity_engine::{SimilarityEngine, SimilarityResult};
 pub use templates::{TemplateDefinition, TemplateEngine, TemplateField, TemplateFieldType};
-pub use turbovault_batch::{BatchOperation, BatchResult};
+pub use turbovault_batch::{
+    BatchOperation, BatchReport, BatchResult, OperationReport, OperationStatus,
+};
 pub use turbovault_core::VaultRootPolicy;
 pub use turbovault_git::{
-    CommitLocks, FanoutInfo, MergeStrategy as GitMergeStrategy, Oid, OrphanFanout, VaultRepo,
+    CommitLocks, FanoutInfo, MergeStrategy as GitMergeStrategy, Oid, OrphanFanout,
+    PathChange as GitPathChange, VaultRepo,
 };
 pub use validation_tools::{ValidationReportInfo, ValidationTools};
 pub use vault_lifecycle::{VaultLifecycleTools, direct_over_git_repo_warning};

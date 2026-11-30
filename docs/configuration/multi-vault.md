@@ -21,7 +21,9 @@ vaults:
 
 **At runtime**, the agent calls `add_vault` (with `create: true` to make the folder first). Runtime registration is checked against the vault root policy: see [Security](index.md#security). On a network transport it's off unless `--allowed-vault-roots` is set.
 
-`list_vaults` lists them, `set_active_vault` changes the active one, and `remove_vault` unregisters one (its files are left alone).
+`add_vault` checks the name, the folder and the backend options before it asks the user to confirm, so the user is only asked about a registration that can go ahead. A folder that doesn't exist is refused; pass `create: true` to make it.
+
+`list_vaults` lists them, `set_active_vault` changes the active one, and `remove_vault` unregisters one (its files are left alone). Removing the active vault makes another registered vault active, and the result names it, or says no vault is left.
 
 ## Naming a vault per call
 
@@ -35,9 +37,11 @@ An explicit `vault` wins; otherwise the active vault is used. Naming a vault nev
 
 ## What's kept between sessions
 
-Claude Desktop starts a new server process per conversation. TurboVault persists the registered vaults and the active vault in its cache directory (`~/.cache/turbovault/projects/<hash of the working directory>/`), so a vault registered in one conversation is there in the next. Processes sharing a project merge their registrations rather than overwriting each other's.
+Claude Desktop starts a new server process per conversation. TurboVault keeps a registry of the vaults added at runtime with `add_vault`, and of which vault was active, in its cache directory (`~/.cache/turbovault/projects/<hash of the working directory>/`), so a vault registered in one conversation is there in the next. Processes sharing a project merge their registrations rather than overwriting each other's, and a vault removed with `remove_vault` in one conversation stays removed, even when another conversation that started earlier still holds it.
 
-Vaults in the config file are registered first; cached vaults fill in names the file doesn't use; `--vault` is registered as `default` only if that name is free. The active vault is the config file's `is_default` vault, otherwise the one the cache last had active.
+Vaults from the config file and `--vault` (registered as `default`) are never saved to the registry. They're registered from the configuration on every start, so changing a configured vault's folder or settings takes effect on the next start, even when the registry holds a vault of the same name from an earlier session. `--vault` takes the place of a config file vault named `default`. Registry vaults fill in the names the configuration doesn't use.
+
+The active vault at startup is the one the configuration names: the `--vault` vault, or else the config file vault marked `is_default: true`. With neither, it's the one the registry remembers as active last time, if it's still registered, and otherwise the first vault registered: the config file's first vault, then the registry's. What the configuration says always wins over what an earlier session left active, so an agent that switched vaults in one conversation doesn't move the next one. `--vault` overrides a config file `is_default`. Marking more than one vault `is_default` stops startup with an error naming them. The server logs which vault is active at startup and why.
 
 ## Isolation
 

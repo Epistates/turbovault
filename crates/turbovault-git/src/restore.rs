@@ -158,17 +158,31 @@ impl VaultRepo {
         paths: &[String],
         message: impl Into<String>,
     ) -> Result<Option<ChangePlan>> {
+        let target_tree = self.git().find_commit(target_commit)?.tree_id();
+        self.restore_plan(Some(target_tree), paths, message)
+    }
+
+    /// [`Self::build_restore_changeset`] to the tree `target_tree`, or to
+    /// nothing at all (every path removed) when it is `None`.
+    pub(crate) fn restore_plan(
+        &self,
+        target_tree: Option<Oid>,
+        paths: &[String],
+        message: impl Into<String>,
+    ) -> Result<Option<ChangePlan>> {
         let head_oid = self
             .head_oid()
             .ok_or_else(|| Error::other("cannot restore: branch is unborn"))?;
         let head_tree = self.git().find_commit(head_oid)?.tree_id();
-        let target_tree = self.git().find_commit(target_commit)?.tree_id();
 
         let mut txn = ChangePlan::new(message);
         let mut any = false;
         for path in paths {
             let current = self.blob_oid_at(head_tree, path)?;
-            let target = self.blob_oid_at(target_tree, path)?;
+            let target = match target_tree {
+                Some(tree) => self.blob_oid_at(tree, path)?,
+                None => None,
+            };
             if current == target {
                 continue; // already at target state
             }

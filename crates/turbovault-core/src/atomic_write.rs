@@ -26,12 +26,63 @@ use std::path::Path;
 ///
 /// This blocks. Call it from `spawn_blocking` in async code.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let parent = match path.parent() {
+    let parent = parent_of(path);
+    fs::create_dir_all(parent)?;
+    replace_file(parent, path, contents)
+}
+
+/// [`write_atomic`] for a file inside `root`, a folder that has to be there
+/// already.
+///
+/// Folders missing between `root` and the file are created; `root` itself
+/// never is. A vault on a removable drive or a network share loses its folder
+/// when the volume goes away, and a write that rebuilt the folder would leave
+/// a new, nearly empty vault where the real one will be again. With `root`
+/// missing this fails with [`io::ErrorKind::NotFound`] and creates nothing.
+/// `path` must lie under `root`.
+///
+/// This blocks. Call it from `spawn_blocking` in async code.
+pub fn write_atomic_under(root: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = parent_of(path);
+    create_dir_all_under(root, parent)?;
+    replace_file(parent, path, contents)
+}
+
+/// Create `dir` and any folder missing between it and `root`, but never
+/// `root` itself: with `root` missing this fails with
+/// [`io::ErrorKind::NotFound`] and creates nothing. `dir` must be `root` or
+/// lie under it.
+pub fn create_dir_all_under(root: &Path, dir: &Path) -> io::Result<()> {
+    let below = dir.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not under {}", dir.display(), root.display()),
+        )
+    })?;
+    let mut current = root.to_path_buf();
+    for component in below.components() {
+        current.push(component);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The folder `path` is in: its parent, or the current folder for a bare
+/// file name.
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
-    };
-    fs::create_dir_all(parent)?;
+    }
+}
 
+/// Write `contents` to a temp file in `parent`, which must exist, and rename
+/// it over `path`.
+fn replace_file(parent: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
     let temp = parent.join(temp_name());
     let written = (|| {
         let mut file = OpenOptions::new()
@@ -155,6 +206,41 @@ mod tests {
             "{:?}",
             leftovers(dir.path())
         );
+    }
+
+    #[test]
+    fn a_write_under_a_root_creates_the_folders_below_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a/b/note.md");
+        write_atomic_under(dir.path(), &path, b"one").unwrap();
+        write_atomic_under(dir.path(), &path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        write_atomic_under(dir.path(), &dir.path().join("top.md"), b"top").unwrap();
+        assert_eq!(fs::read(dir.path().join("top.md")).unwrap(), b"top");
+    }
+
+    /// The root is somebody's drive or share. When it is gone, a write must
+    /// fail rather than start a new folder where it was.
+    #[test]
+    fn a_write_under_a_missing_root_creates_nothing() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("volume/vault");
+        for path in [root.join("note.md"), root.join("a/b/note.md")] {
+            let error = write_atomic_under(&root, &path, b"text").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        }
+        assert!(!dir.path().join("volume").exists());
+    }
+
+    #[test]
+    fn a_path_outside_the_root_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let error =
+            write_atomic_under(&root, &dir.path().join("other/note.md"), b"text").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(!dir.path().join("other").exists());
     }
 
     #[cfg(unix)]

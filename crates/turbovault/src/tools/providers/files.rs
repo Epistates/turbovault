@@ -60,6 +60,22 @@ struct WrittenPayload {
     status: &'static str,
     bytes: usize,
     mode: String,
+    /// The note's `hash` now, as read_note would report it. The next change
+    /// to the note can pass it as `expected_hash` without another read.
+    hash: String,
+}
+
+/// Response payload for `edit_note`.
+///
+/// [`turbovault_vault::EditResult`] is flattened in. `hash` is added here
+/// rather than there because that struct is public and callers build it.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct EditedPayload {
+    #[serde(flatten)]
+    edit: turbovault_vault::EditResult,
+    /// The note's `hash` now, as read_note would report it: `new_hash` after
+    /// an edit, and still `old_hash` after a dry run, which writes nothing.
+    hash: String,
 }
 
 /// Response payload for `delete_note`.
@@ -79,8 +95,8 @@ pub(super) struct MovedPayload {
     pub(super) to: String,
     /// Always `moved`.
     pub(super) status: &'static str,
-    /// Notes whose links were rewritten to follow it. `move_file` leaves
-    /// links alone and omits this.
+    /// Notes and canvases whose links were rewritten to follow it. Absent
+    /// when the move was asked to leave links alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) link_sources_updated: Option<Vec<String>>,
 }
@@ -91,7 +107,7 @@ impl FileProvider {
 
     /// Read the contents of a note, optionally only part of it
     #[tool(
-        description = "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
+        description = "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Those tools return the note's new `hash` in turn, so a note doesn't have to be read again between changes. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
         title = "Read Note",
         tags = ["read"],
         read_only = true,
@@ -185,7 +201,7 @@ impl FileProvider {
 
     /// Write or update a note with optional mode (overwrite, append, prepend)
     #[tool(
-        description = "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
+        description = "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash, so a change made since isn't lost; creating needs none. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
         title = "Write Note",
         tags = ["write"],
         read_only = false,
@@ -197,7 +213,7 @@ impl FileProvider {
     async fn write_note(
         &self,
         #[description(
-            "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. Missing folders are created."
+            "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. A path with no extension is refused. Missing folders are created."
         )]
         path: String,
         #[description("The markdown to write, frontmatter included if the note has any.")]
@@ -207,7 +223,7 @@ impl FileProvider {
         )]
         mode: Option<String>,
         #[description(
-            "The note's `hash` from your last read_note. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet."
+            "The note's `hash` from your last read_note of it or write to it. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet. Omit it to append or prepend to whatever is there now."
         )]
         expected_hash: Option<String>,
         #[description(
@@ -216,6 +232,14 @@ impl FileProvider {
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let write_mode = WriteMode::from_str_opt(mode.as_deref()).map_err(to_mcp_error)?;
+        // A file with no extension isn't a note: nothing indexes it, and no
+        // note tool can read it back. Another extension is the caller's
+        // explicit choice and is written as asked.
+        if std::path::Path::new(&path).extension().is_none() {
+            return Err(to_mcp_error(turbovault_core::Error::invalid_path(format!(
+                "'{path}' has no extension, so it would not be a note. Add `.md`, as in '{path}.md'."
+            ))));
+        }
         let prepared = self
             .prepare_complete_note_write(&path, commit_message, "write_note")
             .await?;
@@ -255,8 +279,8 @@ impl FileProvider {
                 ),
             )));
         }
-        files
-            .write_file_with_mode(&path, &content, write_mode, precondition, &message)
+        let written = files
+            .write_note(&path, &content, write_mode, precondition, &message)
             .await
             .map_err(to_mcp_error)?;
 
@@ -274,6 +298,7 @@ impl FileProvider {
                 status: "written",
                 bytes: content.len(),
                 mode: mode.unwrap_or_else(|| "overwrite".to_string()),
+                hash: written.hash,
             },
         )
         .with_write_next_steps()
@@ -282,14 +307,14 @@ impl FileProvider {
 
     /// Edit note using SEARCH/REPLACE blocks
     #[tool(
-        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must match once in the note; close matches (whitespace, indentation) are accepted and reported as warnings.",
+        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed, and its `hash` is the note's new hash for your next change to it.",
         title = "Edit Note",
         tags = ["write"],
         read_only = false,
         destructive = true,
         idempotent = false,
         open_world = false,
-        output_schema = StandardResponse<turbovault_vault::EditResult>,
+        output_schema = StandardResponse<EditedPayload>,
     )]
     async fn edit_note(
         &self,
@@ -298,25 +323,32 @@ impl FileProvider {
         )]
         path: String,
         #[description(
-            "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. To edit text containing a `=======` line, make all three markers 8 or more characters long."
+            "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. Copy the SEARCH text from the note as it is now, with enough lines that it matches one place. To insert text, put the line it should follow in SEARCH, and that line followed by the new text in REPLACE. To edit text containing a `=======` line, make all three markers 8 or more characters long."
         )]
         edits: String,
         #[description(
-            "The note's `hash` from your last read_note; the edit is refused if the note changed since. Omit to edit whatever is there now."
+            "The note's `hash` from your last read_note of it or write to it; the edit is refused if the note changed since. Omit to edit whatever is there now."
         )]
         expected_hash: Option<String>,
-        #[description("Report what the edit would change without writing it. Default false.")]
+        #[description(
+            "Report what the edit would change, as a unified diff in `diff_preview`, without writing it. Default false."
+        )]
         dry_run: Option<bool>,
         #[description(
-            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
+            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message, except on a dry run; otherwise derived from the path."
         )]
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let dry_run = dry_run.unwrap_or(false);
-        let message = self
-            .resolve_commit_message(commit_message, || format!("edit_note {path}"))
-            .await?;
+        // A dry run commits nothing, so a vault that requires a commit
+        // message doesn't require one for it.
+        let message = if dry_run {
+            format!("edit_note {path}")
+        } else {
+            self.resolve_commit_message(commit_message, || format!("edit_note {path}"))
+                .await?
+        };
         let result = FileTools::new(manager)
             .edit_file(
                 &path,
@@ -328,20 +360,31 @@ impl FileProvider {
             .await
             .map_err(to_mcp_error)?;
 
-        self.after_write_one(
-            &vault_name,
-            VaultChange::Modified { path: path.clone() },
-            WriteAttribution::host("edit_note"),
+        // A dry run wrote nothing, so there is no change to report and the
+        // note still has the hash it had.
+        let hash = if dry_run {
+            result.old_hash.clone()
+        } else {
+            self.after_write_one(
+                &vault_name,
+                VaultChange::Modified { path: path.clone() },
+                WriteAttribution::host("edit_note"),
+            )
+            .await;
+            result.new_hash.clone()
+        };
+        StandardResponse::new(
+            vault_name,
+            "edit_note",
+            EditedPayload { edit: result, hash },
         )
-        .await;
-        StandardResponse::new(vault_name, "edit_note", result)
-            .with_next_steps(&["read_note", "write_note"])
-            .to_json()
+        .with_next_steps(&["read_note", "write_note"])
+        .to_json()
     }
 
     /// Delete a note (confirmation-protected)
     #[tool(
-        description = "Delete a note. On a Git-backed vault it refuses when other notes link to it, unless on_backlinks is `rewrite-stale-callout` (strike those links through in the same commit) or force is true (leave them broken). On a plain-folder vault force defaults to true. get_links shows what links to it. A client that supports elicitation asks the user to confirm first. A note that is not there answers not found, so if a retried delete answers not found, the note is already gone.",
+        description = "Delete a note. When other notes or canvases link to it, it refuses unless on_backlinks is `rewrite-stale-callout` (strike those links through as part of the delete) or `force` (leave them broken), on every kind of vault. get_links shows what links to it. A client that supports elicitation asks the user to confirm first, saying how many notes link to it. A note that is not there answers not found, so if a retried delete answers not found, the note is already gone.",
         title = "Delete Note",
         tags = ["write", "delete"],
         read_only = false,
@@ -369,11 +412,11 @@ impl FileProvider {
         )]
         commit_message: Option<String>,
         #[description(
-            "Delete even when other notes link to it, leaving their links broken. Default false on a Git-backed vault, true on a plain-folder vault."
+            "Delete even when other notes link to it, leaving their links broken; the same as on_backlinks `force`. Default false. on_backlinks, when given, decides instead."
         )]
         force: Option<bool>,
         #[description(
-            "`rewrite-stale-callout` to strike through the links to it in other notes, as part of the same delete."
+            "What to do when other notes link to it: `refuse` (the default) refuses the delete, `rewrite-stale-callout` strikes those links through as part of the delete, and `force` deletes it and leaves them broken."
         )]
         on_backlinks: Option<String>,
         ctx: &RequestContext,
@@ -386,26 +429,48 @@ impl FileProvider {
             )));
         }
 
+        // The same rule on both backends, and the batch's: links to the note
+        // stop the delete unless the caller says what to do about them.
+        let mode = match on_backlinks.as_deref() {
+            Some(mode @ ("refuse" | "rewrite-stale-callout" | "force")) => mode,
+            Some(other) => {
+                return Err(McpError::invalid_params(format!(
+                    "delete_note: unknown on_backlinks '{other}'. Use `refuse`, `rewrite-stale-callout` or `force`."
+                )));
+            }
+            None if force == Some(true) => "force",
+            None => "refuse",
+        };
+
         let vault_name = self.get_active_vault_name().await?;
-        self.confirm_destructive(
-            ctx,
-            format!("Delete the note `{path}` from the vault `{vault_name}`?"),
-        )
-        .await?;
         let manager = self.get_active_vault_manager().await?;
-        let is_git = self.active_vault_is_git().await?;
+        // Not found before anything else, so a retried delete is told the
+        // note is gone rather than asked about.
+        manager
+            .ensure_exists(std::path::Path::new(&path))
+            .await
+            .map_err(to_mcp_error)?;
+        let backlinks = inbound_backlinks(&manager, &path).await?;
+        if mode == "refuse" && !backlinks.is_empty() {
+            return Err(McpError::invalid_params(format!(
+                "delete_note refused: '{path}' has {} inbound backlink(s): {}. Pass on_backlinks='rewrite-stale-callout' to strike them through, or force: true (the same as on_backlinks='force') to delete it and leave them broken.",
+                backlinks.len(),
+                backlinks
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        self.confirm_destructive(ctx, delete_question(&path, &vault_name, &backlinks, mode))
+            .await?;
         let message = self
             .resolve_commit_message(commit_message, || format!("delete_note {path}"))
             .await?;
-        let force = force.unwrap_or(!is_git);
         let files = FileTools::new(manager.clone());
-        let backlinks = if force {
-            Vec::new()
-        } else {
-            inbound_backlinks(&manager, &path).await?
-        };
 
-        let updated_sources = if backlinks.is_empty() || force {
+        let updated_sources = if backlinks.is_empty() || mode == "force" {
             files
                 .delete_file(
                     &path,
@@ -415,22 +480,11 @@ impl FileProvider {
                 .await
                 .map_err(to_mcp_error)?;
             Vec::new()
-        } else if on_backlinks.as_deref() == Some("rewrite-stale-callout") {
+        } else {
             BatchTools::new(manager)
                 .delete_file_with_link_rewrite_to_stale(&path, expected_hash.as_deref(), &message)
                 .await
                 .map_err(to_mcp_error)?
-        } else {
-            return Err(McpError::invalid_params(format!(
-                "delete_note refused: '{path}' has {} inbound backlink(s): {}. Pass on_backlinks='rewrite-stale-callout' or force=true.",
-                backlinks.len(),
-                backlinks
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
         };
 
         // The deletion itself plus every note whose links were rewritten to a
@@ -473,7 +527,7 @@ impl FileProvider {
 
     /// Move or rename a note
     #[tool(
-        description = "Move or rename a note. Git-backed vaults update inbound links (wikilinks, Markdown links and canvas references) atomically by default; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. For attachments and other files, use move_file.",
+        description = "Move or rename a note. By default the links to it in other notes and canvases (wikilinks, embeds, Markdown links and file cards) are rewritten to follow it, on every kind of vault, and on a Git-backed vault the move and the rewrites are one commit; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. Only notes: for attachments, canvases and other files, use move_file.",
         title = "Move Note",
         tags = ["write"],
         read_only = false,
@@ -508,35 +562,35 @@ impl FileProvider {
         )]
         commit_message: Option<String>,
         #[description(
-            "Rewrite links to the note in other notes so they follow it. Default true on a Git-backed vault, false on a plain-folder vault."
+            "Rewrite links to the note in other notes and canvases so they follow it. Default true; false leaves them pointing at the old path."
         )]
         update_backlinks: Option<bool>,
         ctx: &RequestContext,
     ) -> McpResult<serde_json::Value> {
+        // Only a note is this tool's to move. A file of any other kind goes
+        // to move_file, which renames it byte for byte.
+        if !turbovault_core::is_note(std::path::Path::new(&from)) {
+            return Err(to_mcp_error(turbovault_core::Error::validation_error(
+                format!(
+                    "'{from}' isn't a note. Use move_file to move an attachment, a canvas or any other file; it updates the links to it too."
+                ),
+            )));
+        }
         let vault_name = self.get_active_vault_name().await?;
         let manager = self.get_active_vault_manager().await?;
-        // Moving onto a note that's there replaces it, which the caller asked
-        // for with dest_expected_hash; the user is asked too.
-        let replaces = dest_expected_hash
-            .as_deref()
-            .is_some_and(|token| token != "absent")
-            && manager
-                .resolve_path(std::path::Path::new(&to))
-                .is_ok_and(|resolved| resolved.exists());
-        if replaces {
-            self.confirm_destructive(
-                ctx,
-                format!(
-                    "Move `{from}` to `{to}` in the vault `{vault_name}`, replacing the note already at `{to}`?"
-                ),
-            )
-            .await?;
-        }
-        let is_git = self.active_vault_is_git().await?;
+        self.confirm_move_replacing(
+            ctx,
+            &manager,
+            &vault_name,
+            &from,
+            &to,
+            dest_expected_hash.as_deref(),
+        )
+        .await?;
         let message = self
             .resolve_commit_message(commit_message, || format!("move_note {from} -> {to}"))
             .await?;
-        let update_backlinks = update_backlinks.unwrap_or(is_git);
+        let update_backlinks = update_backlinks.unwrap_or(true);
         let updated_sources = if update_backlinks {
             // `move_file_with_link_updates` flushes the reindex queue itself so
             // the backlink resolution reads a coherent link graph.
@@ -599,6 +653,44 @@ impl FileProvider {
                 .to_json()
         }
     }
+}
+
+/// What `delete_note` asks the user: which note goes, how many notes and
+/// canvases link to it, and what happens to those links (`mode`, the
+/// `on_backlinks` the delete runs with).
+fn delete_question(path: &str, vault_name: &str, backlinks: &[String], mode: &str) -> String {
+    let question = format!("Delete the note `{path}` from the vault `{vault_name}`?");
+    if backlinks.is_empty() {
+        return format!("{question} Nothing links to it.");
+    }
+    let canvases = backlinks
+        .iter()
+        .filter(|source| turbovault_tools::canvas_tools::is_canvas(source))
+        .count();
+    let notes = backlinks.len() - canvases;
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let linkers: Vec<String> = [
+        (notes > 0).then(|| count(notes, "note", "notes")),
+        (canvases > 0).then(|| count(canvases, "canvas", "canvases")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let verb = if backlinks.len() == 1 {
+        "links"
+    } else {
+        "link"
+    };
+    let outcome = if mode == "force" {
+        "those links will be left broken"
+    } else {
+        "the links in notes will be struck through"
+    };
+    format!(
+        "{question} {} {verb} to it, and {outcome}.",
+        linkers.join(" and ")
+    )
 }
 
 /// Vault-relative source paths whose wikilinks target `path` (inbound

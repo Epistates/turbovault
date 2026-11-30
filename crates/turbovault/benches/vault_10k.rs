@@ -24,7 +24,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use turbovault_core::{ConfigProfile, VaultConfig};
-use turbovault_tools::{FileTools, GraphTools, SearchEngine, SearchTools};
+use turbovault_tools::{FileTools, GraphTools, RelationshipTools, SearchEngine, SearchTools};
 use turbovault_vault::VaultManager;
 
 const FOLDERS: usize = 20;
@@ -190,6 +190,37 @@ fn bench_reads(c: &mut Criterion) {
         b.to_async(&rt)
             .iter(|| async { graph.quick_health_check().await.unwrap() })
     });
+    let relationships = RelationshipTools::new(manager.clone());
+    group.bench_function("centrality_ranking", |b| {
+        b.to_async(&rt)
+            .iter(|| async { relationships.get_centrality_ranking().await.unwrap() })
+    });
+    group.finish();
+}
+
+/// One note rewritten with different links each time: the write, and the
+/// link graph update that follows it.
+fn bench_writes(c: &mut Criterion) {
+    let rt = Runtime::new().unwrap();
+    let manager = manager(&rt);
+    let files = FileTools::new(manager.clone());
+    let path = note_path(note_count() / 2);
+    let mut round = 0usize;
+
+    let mut group = c.benchmark_group("vault_10k");
+    group.sample_size(20);
+    group.bench_function("write_note", |b| {
+        b.to_async(&rt).iter(|| {
+            round += 1;
+            let content = format!(
+                "# Rewritten\n\n[[{}]] [[{}]] [[missing{round:05}]]\n",
+                note_name(round % note_count()),
+                note_name((round * 7) % note_count()),
+            );
+            let (files, path) = (&files, &path);
+            async move { files.write_file(path, &content).await.unwrap() }
+        })
+    });
     group.finish();
 }
 
@@ -215,5 +246,5 @@ fn bench_search(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_init, bench_reads, bench_search);
+criterion_group!(benches, bench_init, bench_reads, bench_writes, bench_search);
 criterion_main!(benches);

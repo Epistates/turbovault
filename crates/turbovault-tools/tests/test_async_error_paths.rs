@@ -225,7 +225,9 @@ async fn test_batch_tools_partial_failure_rollback() {
         BatchOperation::WriteNote {
             path: "blocker.md/child.md".to_string(),
             content: "Never lands".to_string(),
-            expected_hash: None,
+            // `blind`: no precondition, so the gate passes and the write
+            // itself is what fails.
+            expected_hash: Some("blind".to_string()),
         },
         BatchOperation::WriteNote {
             path: "file3.md".to_string(),

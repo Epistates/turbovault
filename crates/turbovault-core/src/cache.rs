@@ -24,7 +24,9 @@ use crate::config::VaultConfig;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::fs;
 
 /// Cache metadata: which vault is active and when cache was last updated
@@ -50,6 +52,10 @@ pub struct VaultCache {
     metadata_file: PathBuf,
     project_id: String,
     working_dir: PathBuf,
+    /// The registry as this handle last read or wrote it. A save writes only
+    /// the vaults that differ from it, so a vault another process removed or
+    /// changed since is not put back as this process last saw it.
+    synced: Arc<Mutex<HashMap<String, VaultConfig>>>,
 }
 
 impl VaultCache {
@@ -75,6 +81,7 @@ impl VaultCache {
             metadata_file: project_cache_dir.join("metadata.json"),
             project_id,
             working_dir,
+            synced: Arc::default(),
         })
     }
 
@@ -108,6 +115,7 @@ impl VaultCache {
             metadata_file: project_cache_dir.join("metadata.json"),
             project_id,
             working_dir: project_root.to_path_buf(),
+            synced: Arc::default(),
         })
     }
 
@@ -209,16 +217,26 @@ impl VaultCache {
     }
 
     /// Record `vaults` in the project's registry, and `active_vault` as the
-    /// active one. Each vault is added, or replaces the entry of the same
-    /// name. Vaults already in the registry are kept, including ones another
-    /// process registered since this one started, so processes sharing a
-    /// project (one per Claude Desktop conversation) never drop each other's
-    /// vaults. [`Self::remove_vault`] removes one.
+    /// active one. Vaults already in the registry are kept, including ones
+    /// another process registered since this one started, so processes
+    /// sharing a project (one per Claude Desktop conversation) never drop
+    /// each other's vaults. [`Self::remove_vault`] removes one.
+    ///
+    /// Only what this process changed is written: a vault this handle read
+    /// from the registry (or last saved) and that is unchanged is left as
+    /// the registry has it now. So a vault another process removed since is
+    /// not put back, and one it changed is not reverted. A vault that is new
+    /// to this handle, or that it holds with other settings, is added or
+    /// replaces the entry of the same name.
     pub async fn save_vaults(&self, vaults: &[VaultConfig], active_vault: &str) -> Result<()> {
         let vaults = vaults.to_vec();
         let count = vaults.len();
+        let synced = self.synced_snapshot();
         self.update(active_vault, move |registry| {
             for vault in vaults {
+                if synced.get(&vault.name) == Some(&vault) {
+                    continue;
+                }
                 match registry.iter_mut().find(|known| known.name == vault.name) {
                     Some(known) => *known = vault,
                     None => registry.push(vault),
@@ -245,6 +263,22 @@ impl VaultCache {
         .await
     }
 
+    /// What this handle last read or wrote, by vault name.
+    fn synced_snapshot(&self) -> HashMap<String, VaultConfig> {
+        self.synced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Remember `registry` as what this handle last read or wrote.
+    fn remember(&self, registry: &[VaultConfig]) {
+        *self.synced.lock().unwrap_or_else(PoisonError::into_inner) = registry
+            .iter()
+            .map(|vault| (vault.name.clone(), vault.clone()))
+            .collect();
+    }
+
     /// Read the registry, apply `change`, and write it and the metadata back,
     /// all under the project's registry lock, so another process's update
     /// lands wholly before or after this one and is never lost between a read
@@ -265,7 +299,7 @@ impl VaultCache {
             working_dir: self.working_dir.to_string_lossy().to_string(),
         };
 
-        tokio::task::spawn_blocking(move || {
+        let registry = tokio::task::spawn_blocking(move || {
             let lock = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -283,10 +317,13 @@ impl VaultCache {
             crate::write_atomic(&vaults_file, vaults_yaml.as_bytes()).map_err(Error::io)?;
             let metadata_json = serde_json::to_string_pretty(&metadata)
                 .map_err(|e| Error::other(format!("Failed to serialize metadata: {}", e)))?;
-            crate::write_atomic(&metadata_file, metadata_json.as_bytes()).map_err(Error::io)
+            crate::write_atomic(&metadata_file, metadata_json.as_bytes()).map_err(Error::io)?;
+            Ok::<_, Error>(registry)
         })
         .await
-        .map_err(|e| Error::other(format!("vault cache update failed: {e}")))?
+        .map_err(|e| Error::other(format!("vault cache update failed: {e}")))??;
+        self.remember(&registry);
+        Ok(())
     }
 
     /// Load vault configurations from cache. A registry that can't be read
@@ -302,6 +339,7 @@ impl VaultCache {
                      next to it",
                 )
             })?;
+        self.remember(&vaults);
         tracing::debug!("Loaded vaults from project cache {}", self.project_id);
         Ok(vaults)
     }
@@ -558,6 +596,37 @@ mod tests {
             .collect();
         assert_eq!(names, ["b"]);
         assert_eq!(cache.load_metadata().await.unwrap().active_vault, "b");
+    }
+
+    /// A save carries only what the saving process changed: a vault it read
+    /// and another process removed or changed since stays as that process
+    /// left it, while one it added is saved.
+    #[tokio::test]
+    async fn a_save_does_not_undo_another_processs_change() {
+        let temp = TempDir::new().unwrap();
+        let first = make_cache(&temp).await;
+        let both = [
+            make_vault_config("a", &temp.path().join("a")),
+            make_vault_config("b", &temp.path().join("b")),
+        ];
+        first.save_vaults(&both, "a").await.unwrap();
+
+        let second = make_cache(&temp).await;
+        let held = second.load_vaults().await.unwrap();
+        first.remove_vault("a", "b").await.unwrap();
+        let mut moved = make_vault_config("b", &temp.path().join("b-moved"));
+        moved.is_default = true;
+        first.save_vaults(&[moved.clone()], "b").await.unwrap();
+
+        let mut held_and_new = held.clone();
+        held_and_new.push(make_vault_config("c", &temp.path().join("c")));
+        second.save_vaults(&held_and_new, "b").await.unwrap();
+
+        let mut registry = first.load_vaults().await.unwrap();
+        registry.sort_by(|x, y| x.name.cmp(&y.name));
+        let names: Vec<&str> = registry.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["b", "c"]);
+        assert_eq!(registry[0], moved);
     }
 
     /// A registry that can't be read is kept aside, not overwritten by the

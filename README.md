@@ -36,10 +36,8 @@ Other features: `http`, `websocket`, `tcp`, `full` (all cross-platform transport
 **Docker:** `ghcr.io/epistates/turbovault:<version>` (amd64 and arm64). Mount the vault at `/var/obsidian-vault`:
 
 ```bash
-docker run -i --rm -v "$HOME/Documents/Vault:/var/obsidian-vault" ghcr.io/epistates/turbovault:4.0.0
+docker run -i --rm -v "$HOME/Documents/Vault:/var/obsidian-vault" ghcr.io/epistates/turbovault:4
 ```
-
-**MCP Registry:** listed as `io.github.epistates/turbovault`, with cargo and OCI packages.
 
 ## Quick start
 
@@ -64,7 +62,7 @@ claude mcp add turbovault -- turbovault --vault ~/Documents/Vault
 
 Leave out `--vault` to start with no vault and let the agent register one with `add_vault`. Runtime-registered vaults are remembered across restarts. For several vaults, a Git backend or per-vault settings, use a config file: see [`config.example.yaml`](config.example.yaml) and the [configuration guide](docs/configuration/index.md).
 
-A good first call is `get_vault_context`: it returns the registered vaults, the active vault's counts and health, and the tools grouped by task.
+A good first call is `get_vault_context`: it returns the registered vaults, the active vault's counts and health (or those of the vault named in `vault`), and the tools grouped by task.
 
 ## Tools
 
@@ -73,16 +71,16 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 ### Notes (9)
 - `get_vault_context`: Start here: vault status, health, the markdown dialect and the tools by task
 - `read_note`: Note content (whole, or by lines and sections) with the hash for conflict detection
-- `write_note`: Create, overwrite, append or prepend (auto-creates directories)
-- `edit_note`: Surgical edits via SEARCH/REPLACE blocks
-- `delete_note`: Delete a note, refusing while other notes link to it (or striking their links through); a note that is not there answers not found, so a retried delete that answers not found means it is already gone
-- `move_note`: Rename or relocate a note; Git-backed vaults atomically rewrite incoming wikilinks, Markdown links and canvas references
-- `get_notes_info`: Existence, size, modified time, chosen frontmatter values and tags for several notes at once
-- `move_file` *(advanced)*: Move or rename any file, such as an image or PDF
-- `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version
+- `write_note`: Create, overwrite, append or prepend (auto-creates directories; refuses a path with no extension); returns the note's new hash
+- `edit_note`: Surgical edits via SEARCH/REPLACE blocks; the text to change has to be in the note as given (whitespace aside), and a miss shows the closest passage instead of editing it; returns a unified diff and the note's new hash
+- `delete_note`: Delete a note, refusing while other notes or canvases link to it unless asked to strike their links through or leave them broken, on every kind of vault; a note that is not there answers not found, so a retried delete that answers not found means it is already gone
+- `move_note`: Rename or relocate a note, rewriting the wikilinks, embeds, Markdown links and canvas references that point at it on every kind of vault (one commit on a Git-backed vault); never replaces a note unless asked to
+- `get_notes_info`: Existence, size, modified time, chosen frontmatter values, tags and hash for several notes at once
+- `move_file` *(advanced)*: Move or rename any file, such as an image, a PDF or a canvas, rewriting the links and embeds that point at it; never replaces a file unless asked to
+- `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version of the same note, with each rewritten line paired with its replacement
 
 ### Batch & Git Fanout (3)
-- `batch_execute`: One all-or-nothing commit with `write_backend: git`; direct stays sequential
+- `batch_execute`: One all-or-nothing commit with `write_backend: git`; direct stays sequential. Each operation reports its type, path, status and the note's new hash
 - `fanout` *(advanced)*: `begin`, `commit` or `abandon` an isolated Git worktree for long or parallel work
 - `list_orphan_fanouts` *(advanced)*: Worktrees left behind by interrupted sessions
 
@@ -90,44 +88,44 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `get_links`: A note's backlinks (`incoming`, canvases included) or outgoing links
 - `get_related_notes`: Multi-hop graph traversal
 - `graph_report`: One list about the graph: `hubs`, `centrality`, `dead_ends`, `isolated_clusters`, `cycles` or `broken_links`
-- `vault_health`: 0-100 health score with counts; `depth: full` adds dead-end and hub counts
+- `vault_health`: 0-100 health score with the counts it is made of, the same score at every depth; `depth: full` adds the hub count
 - `explain_vault`: Holistic overview of structure, health, hubs and next actions
 
 ### Search & Similarity (6)
-- `search`: BM25 search by keyword, narrowed by tags, frontmatter and folders, or `related_to` a note
-- `find_similar`: Notes about a topic or like a given note, by TF-IDF meaning rather than exact words
-- `query_metadata`: One frontmatter condition (`equals`, `contains`, `>`, `<`), with each match's frontmatter
-- `find_duplicates` *(advanced)*: Near-duplicate pairs across the vault
+- `search`: BM25 search by keyword, with the note named for the query first; narrowed by tags, folders and frontmatter, or `related_to` a note. Each result has the passage that matched, its line and its heading
+- `find_similar`: Notes that share the most distinctive words with a topic or a given note (TF-IDF over the words as written)
+- `query_metadata`: One frontmatter condition (equals, contains a list element or text, `>` and `<` over numbers and dates), with each match's frontmatter
+- `find_duplicates` *(advanced)*: Every pair of notes at or above a similarity threshold, most alike first
 - `compare_notes` *(advanced)*: How alike two notes are and how strongly the graph links them
 - `suggest_links` *(advanced)*: Notes a note could link to, with reasons
 
 ### Frontmatter & Tags (4)
-- `update_frontmatter`: Patch frontmatter fields (merge or replace)
-- `manage_tags`: Add or remove frontmatter tags
+- `update_frontmatter`: Set, add or remove frontmatter keys in place (merge, where `null` removes a key, or replace); every other key keeps its text and comments
+- `manage_tags`: Add or remove frontmatter tags, rewriting only the `tags` entry
 - `inspect_frontmatter` *(advanced)*: Frontmatter as SQL columns (feature: `sql`)
 - `query_frontmatter_sql` *(advanced)*: Read-only SQL over frontmatter, tags and links via GlueSQL (feature: `sql`)
 
 ### Canvases, Bases, Tasks & Periodic Notes (5)
 - `read_canvas`: Read a `.canvas` (JSON Canvas 1.0): nodes, edges and the notes it points at
 - `write_canvas`: Create or replace a canvas, validated against the spec and written the way Obsidian writes it
-- `query_base`: Run a `.base` file's filters, formulas, sort, grouping and limit over the vault's notes
-- `query_tasks`: Find tasks by status, due and scheduled dates, tag, folder, priority and text (Tasks plugin emoji and Dataview fields)
-- `get_periodic_note`: Find or create the daily, weekly, monthly, quarterly or yearly note, using the vault's Daily notes or Periodic Notes settings
+- `query_base`: Run a `.base` file's filters, formulas, sort, grouping (with `groupOrder`) and limit over the vault's notes
+- `query_tasks`: Find tasks by status (a custom checkbox character is `other`), due and scheduled dates, tag anywhere on the line, folder, priority and text (Tasks plugin emoji, including its alternates, and Dataview fields)
+- `get_periodic_note`: Find or create the daily, weekly, monthly, quarterly or yearly note, using the vault's Daily notes or Periodic Notes settings, and filling its template the way that plugin does
 
 ### Quality & Open Knowledge Format (8)
 - `validate_vault`: Problems Obsidian would trip on (pre-1.9 `tags`/`aliases`, bad frontmatter, broken links), by note and severity, for one note or the vault
-- `note_quality` *(advanced)*: Quality score for one note, or the vault-wide report
-- `find_stale_notes` *(advanced)*: Notes not modified within a threshold of days
+- `note_quality` *(advanced)*: Quality score for one note, or the vault-wide report; tags count from the frontmatter and the body, and Chinese and Japanese text counts a word per character
+- `find_stale_notes` *(advanced)*: Notes not modified within a threshold of days, each with its last modified time and age
 - `analyze_grounding` *(advanced)*: A note's claims and citations for an external judge, or the vault's uncited notes
-- `okf_validate` *(advanced)*: Validate the vault as an [OKF](https://github.com/GoogleCloudPlatform/knowledge-catalog) v0.1 bundle; usable as a CI gate
+- `okf_validate` *(advanced)*: Check the vault against the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) 0.3 and list its concepts; usable as a CI gate
 - `generate_index` *(advanced)*: Generate or refresh `index.md` files for progressive disclosure (idempotent)
 - `append_log_entry` *(advanced)*: Append a dated entry to a folder's `log.md` (OKF section 7)
 - `visualize` *(advanced)*: Render the graph as a self-contained HTML file
 
 ### Templates & OFM (4)
-- `list_templates`: Available templates with their fields, or one by `template_id`
-- `create_from_template`: Render and write a templated note
-- `find_notes_from_template` *(advanced)*: Notes created from a template
+- `list_templates`: Available templates with their fields, ordered by id, or one by `template_id`
+- `create_from_template`: Render and write a templated note; a field the body has no place for (such as `due_date` or `tags`) is written as a property, and a field left out takes its default
+- `find_notes_from_template` *(advanced)*: Notes created from a template, as sorted vault-relative paths
 - `get_ofm_guide`: The Obsidian Flavored Markdown `quick_ref`, full `syntax` guide or an `example` note
 
 ### Vaults (4)
@@ -140,22 +138,22 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `audit_log` *(advanced)*: Change log with operation ids, or `summary: true` for statistics and the hash-chain check
 - `rollback_preview` *(advanced)*: What a rollback would change (read-only)
 - `rollback_note` *(advanced)*: Undo a change by operation id (audited, itself undoable)
-- `export` *(advanced)*: A `health`, `broken_links`, `stats` or `analysis` report as JSON or CSV
+- `export` *(advanced)*: A `health`, `broken_links` (ordered by note, line and target), `stats` or `analysis` report as JSON or CSV
 
 ## Resources, prompts and confirmation
 
 - **Notes as resources.** Every note is `obsidian://note/{vault}/{path}`: listed, read as markdown, and subscribable. Subscribers hear when a note changes, whether TurboVault or another editor changed it.
 - **Prompts.** `triage_vault`, `repair_broken_links`, `review_period`, `summarize_note` and `ground_draft`, with completion for their arguments.
 - **Progress and cancellation.** Slow tools report progress, and a cancelled call stops before it writes anything.
-- **Confirmation.** `delete_note`, a `move_note` that replaces a note, a forced `rollback_note`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm when the client supports elicitation. `--no-confirm-destructive` turns this off.
+- **Confirmation.** `delete_note` (saying how many notes link to the note), a `move_note` or `move_file` that replaces what is at its destination, a forced `rollback_note`, a `batch_execute` that deletes or replaces notes, and `add_vault` ask the user to confirm when the client supports elicitation. `--no-confirm-destructive` turns this off.
 
 ## Writes and Git
 
-On the default (direct) backend, each write is a temp file and an atomic rename, held to the note's `expected_hash` so an edit made since the last read is never lost. A batch applies in order and reports exactly what landed if it stops partway.
+On the default (direct) backend, each write is a temp file and an atomic rename, held to the note's `expected_hash` so an edit made since the last read is never lost. Each write returns the note's new hash, so the next change can be held to it without another read. A batch applies in order and reports exactly what landed if it stops partway.
 
-On a Git-backed vault (`write_backend: git`), every write is one commit and every batch is one all-or-nothing commit, with compare-and-swap on the branch so concurrent processes can't interleave. TurboVault refuses to overwrite files with uncommitted changes, and if writing out a commit is interrupted, the next write or the next start finishes it. `fanout` gives an agent a private worktree for long or parallel work, merged back or thrown away as a unit.
+On a Git-backed vault (`write_backend: git`), every write is one commit and every batch is one all-or-nothing commit, with compare-and-swap on the branch so concurrent processes can't interleave. Commits are authored as `git.author` (TurboVault's own identity by default) and land only on `git.branch` when it's set. Notes are compared with Git's line-ending filters, so a CRLF checkout writes like any other. TurboVault never overwrites a change you haven't committed: a write is refused unless it was made from your current text, and then your change is committed first, on its own. If writing out a commit is interrupted, the next write or the next start finishes it. `fanout` gives an agent a private worktree for long or parallel work, merged back or thrown away as a unit; a fanout whose merge can't land, or that is open when the session ends, keeps its work.
 
-Every change is recorded in a hash-chained audit trail under `.turbovault/` (or as Git history), and `rollback_note` undoes one, refusing to discard a later edit unless forced.
+Every change is recorded: in a hash-chained audit trail under `.turbovault/` on a plain-folder vault, and as the branch's commits on a Git one. `audit_log` lists the changes on either, and `rollback_note` undoes one (a move included), or a whole batch by its `transaction_id`, refusing to discard a later edit unless forced.
 
 ## Security
 

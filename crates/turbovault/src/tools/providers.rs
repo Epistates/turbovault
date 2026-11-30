@@ -137,9 +137,12 @@ const UNSCOPED_TOOLS: &[&str] = &[
 ];
 
 /// What the `vault` argument every vault-scoped tool takes says to a caller.
-const VAULT_PARAMETER_DESCRIPTION: &str = "Name of a registered vault to run this call against \
-    (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, \
-    so concurrent sessions can each work on their own.";
+///
+/// Forty-odd tools carry it, so every word costs forty-odd times over in the
+/// catalog a client loads. What naming a vault does not do (change the
+/// active one) is in `list_vaults`'s description.
+const VAULT_PARAMETER_DESCRIPTION: &str =
+    "Registered vault to run against (see list_vaults). Default: the active vault.";
 
 /// `tool` with an optional `vault` argument naming the vault the call runs
 /// against. The dispatcher takes it back out before the tool sees its
@@ -583,6 +586,11 @@ pub struct ObsidianMcpServer {
     prompt_routes: Arc<HashMap<String, String>>,
     /// Core tools that take the optional `vault` argument.
     vault_scoped: Arc<std::collections::HashSet<String>>,
+    /// The tools a client is shown, once the binary has applied its
+    /// visibility rules ([`Self::set_listed_tools`]). Results never point a
+    /// caller at a tool outside it: a client lets a model call only what it
+    /// listed. Unset, nothing is filtered.
+    listed_tools: Arc<std::sync::OnceLock<std::collections::HashSet<String>>>,
     #[cfg(feature = "plugin-api")]
     hooks: HookBus,
     /// Mounted plugins, retained so the server can start and stop each
@@ -882,6 +890,7 @@ impl ObsidianMcpServer {
             resource_templates: Arc::new(resource_templates),
             prompts: Arc::new(prompts),
             tool_routes: Arc::new(tool_routes),
+            listed_tools: Arc::new(std::sync::OnceLock::new()),
             resource_routes: Arc::new(resource_routes),
             prompt_routes: Arc::new(prompt_routes),
             vault_scoped: Arc::new(vault_scoped),
@@ -929,6 +938,21 @@ impl ObsidianMcpServer {
         self.core.init_cache().await
     }
 
+    /// The vaults saved in the registry and the vault it remembers as active,
+    /// read through the handle later saves go through. `None` without a
+    /// registry.
+    pub(crate) async fn load_saved_vaults(
+        &self,
+    ) -> Option<Result<(Vec<turbovault_core::VaultConfig>, String)>> {
+        self.core.load_saved_vaults().await
+    }
+
+    /// Record the vaults `--vault` and the config file registered, which are
+    /// never saved to the registry.
+    pub(crate) fn set_configured_vaults(&self, names: impl IntoIterator<Item = String>) {
+        self.core.set_configured_vaults(names);
+    }
+
     /// Restrict which directories `add_vault` accept.
     pub fn set_vault_root_policy(&self, policy: turbovault_tools::VaultRootPolicy) {
         self.core.set_vault_root_policy(policy);
@@ -961,7 +985,8 @@ impl ObsidianMcpServer {
         self.core.log_orphan_fanouts_warnings().await;
     }
 
-    /// Best-effort cleanup for fanout worktrees during graceful shutdown.
+    /// At shutdown, let go of the fanouts this process opened, keeping their
+    /// worktrees and branches for `list_orphan_fanouts` to find.
     pub async fn shutdown_fanouts_best_effort(&self) {
         self.core.shutdown_fanouts_best_effort().await;
     }
@@ -971,7 +996,8 @@ impl ObsidianMcpServer {
     ///
     /// Closes the plugin hook bus so subscribers observe
     /// `turbovault_plugin_api::HookRecvError::Closed` instead of waiting
-    /// forever, then abandons fanout worktrees registered by this process.
+    /// forever, then lets go of the fanouts opened by this process. Their
+    /// work stays on disk; see [`Self::shutdown_fanouts_best_effort`].
     pub async fn shutdown(&self) {
         #[cfg(feature = "plugin-api")]
         {
@@ -1068,11 +1094,78 @@ impl ObsidianMcpServer {
     }
 }
 
+impl ObsidianMcpServer {
+    /// Tell the server which tools its clients are shown, after visibility
+    /// rules (hidden, disabled, advanced) are applied. From then on the tool
+    /// names a result suggests (`next_steps`, the tool groups
+    /// `get_vault_context` returns) are only listed ones. Takes effect once;
+    /// later calls change nothing.
+    pub fn set_listed_tools(&self, names: impl IntoIterator<Item = String>) {
+        let _ = self.listed_tools.set(names.into_iter().collect());
+    }
+
+    /// `result` with every tool name it suggests that isn't listed taken
+    /// out: `next_steps`, and the tool groups and OKF tools in
+    /// `get_vault_context`.
+    fn without_unlisted_tools(&self, mut result: ToolResult) -> ToolResult {
+        let Some(listed) = self.listed_tools.get() else {
+            return result;
+        };
+        let Some(structured) = result.structured_content.as_mut() else {
+            return result;
+        };
+        let keep = |names: &mut serde_json::Value| {
+            if let Some(names) = names.as_array_mut() {
+                names.retain(|name| name.as_str().is_none_or(|name| listed.contains(name)));
+            }
+        };
+        if let Some(next_steps) = structured.get_mut("next_steps") {
+            keep(next_steps);
+        }
+        if let Some(data) = structured.get_mut("data") {
+            if let Some(groups) = data.get_mut("tools").and_then(|g| g.as_object_mut()) {
+                groups.values_mut().for_each(keep);
+            }
+            if let Some(tools) = data.get_mut("okf").and_then(|okf| okf.get_mut("tools")) {
+                keep(tools);
+            }
+        }
+        result
+    }
+}
+
 impl Default for ObsidianMcpServer {
     fn default() -> Self {
         Self::new().expect("Failed to create default ObsidianMcpServer")
     }
 }
+
+/// See [`McpHandler::instructions`] on [`ObsidianMcpServer`].
+const SERVER_INSTRUCTIONS: &str = "\
+TurboVault gives you an Obsidian vault: Markdown notes that link to each other with [[wikilinks]]. \
+Use it to read, search, write and maintain notes and knowledge bases.
+
+Start with get_vault_context. It names the vault, its size and health, the folders it keeps \
+immutable and, when the vault has a conventions note (AGENTS.md), how its owner wants it \
+organized and written. Follow those conventions when you write there.
+
+Reading: search finds notes by keyword, tag, folder or frontmatter. read_note returns a note, \
+whole or by section, with its hash. get_links and get_related_notes follow the links between \
+notes.
+
+Writing: pass the hash from read_note as expected_hash, so an edit someone made since you read \
+is never overwritten. edit_note changes part of a note and is the safest way to change one. \
+write_note creates, replaces or appends. batch_execute makes several changes as one step. \
+move_note and delete_note keep the links between notes intact. Link notes with [[wikilinks]] \
+rather than file paths, and give a note frontmatter when the vault's other notes have it.
+
+In an immutable folder you can read, link to and add files, but not change, move or delete them. \
+Put what you write about a source in a note outside the folder, and link to the source.
+
+validate_vault lists what is broken or needs upkeep, most serious first: run it after a batch of \
+changes, and when asked to tidy or lint a vault.
+
+Every tool takes an optional `vault` naming a registered vault. Without it the active vault is used.";
 
 #[allow(clippy::manual_async_fn)]
 impl McpHandler for ObsidianMcpServer {
@@ -1093,6 +1186,17 @@ impl McpHandler for ObsidianMcpServer {
             ));
         }
         info
+    }
+
+    /// What an agent needs to know before its first call, sent once at
+    /// `initialize`. Clients put it in front of the model, and a client that
+    /// loads tool definitions on demand may show the model nothing else
+    /// about this server until it asks, so it says what the server is for
+    /// and how its tools fit together. It names only tools that are always
+    /// listed, and never anything from a vault: a vault's own guidance comes
+    /// back from `get_vault_context`, as data.
+    fn instructions(&self) -> Option<String> {
+        Some(SERVER_INSTRUCTIONS.to_string())
     }
 
     /// Advertise only what TurboVault actually implements.
@@ -1349,45 +1453,63 @@ impl ObsidianMcpServer {
             user_id: ctx.user_id.clone(),
             session_id: ctx.session_id.clone(),
         };
-        // A vault the call names in `vault` is the vault it runs against; the
-        // tool itself never sees the argument.
+        // The vault the call runs against is settled once, here: the one it
+        // names in `vault`, or else the vault active as it begins. Pinned for
+        // the whole call, a `set_active_vault` landing midway (while the user
+        // is asked to confirm a delete, say) can't move the rest of the call
+        // to another vault. The tool itself never sees the argument.
         let mut args = args;
-        let requested_vault = if self.vault_scoped.contains(name) {
+        let pinned_vault = if self.vault_scoped.contains(name) {
             match args.as_object_mut().and_then(|args| args.remove("vault")) {
-                None | Some(serde_json::Value::Null) => None,
+                None | Some(serde_json::Value::Null) => {
+                    Some(self.core.multi_vault().get_active_vault().await)
+                        .filter(|active| !active.is_empty())
+                }
+                // A vault that isn't registered is the call's mistake, and
+                // answered as the tool's error, like any other bad argument.
                 Some(serde_json::Value::String(vault)) => {
-                    Some(self.core.registered_vault(&vault).await?)
+                    match self.core.registered_vault(&vault).await {
+                        Ok(vault) => Some(vault),
+                        Err(error) => return Ok(error.to_tool_result()),
+                    }
                 }
                 Some(other) => {
-                    return Err(McpError::invalid_params(format!(
-                        "vault must be a vault name, not {other}"
-                    )));
+                    return Ok(McpError::invalid_params(format!(
+                        "vault must be the name of a registered vault, not {other}. Registered \
+                         vaults: {}",
+                        self.core.registered_vault_names().await
+                    ))
+                    .to_tool_result());
                 }
             }
         } else {
             None
         };
-        let call = self.composite.call_tool(routed, args, ctx);
-        let call: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
-            match requested_vault {
-                Some(vault) => Box::pin(super::in_requested_vault(vault, call)),
-                None => Box::pin(call),
-            };
-        let call = std::panic::AssertUnwindSafe(audit_context.scope(call));
-        let result = call.catch_unwind().await.unwrap_or_else(|panic| {
-            let detail = turbovault_core::panic_message(panic.as_ref());
-            tracing::error!("tool {name:?} panicked: {detail}");
-            Err(McpError::internal(format!(
-                "tool {name:?} failed with an internal error: {detail}"
-            )))
-        })?;
-        let result = self.core.polish_error_result(result).await;
+        let call = async {
+            let call = self.composite.call_tool(routed, args, ctx);
+            let call = std::panic::AssertUnwindSafe(audit_context.scope(call));
+            let result = call.catch_unwind().await.unwrap_or_else(|panic| {
+                let detail = turbovault_core::panic_message(panic.as_ref());
+                tracing::error!("tool {name:?} panicked: {detail}");
+                Err(McpError::internal(format!(
+                    "tool {name:?} failed with an internal error: {detail}"
+                )))
+            })?;
+            // In the call's vault, so a missing note's suggestions come from
+            // the vault it was looked for in.
+            McpResult::Ok(self.core.polish_error_result(result).await)
+        };
+        let result = match pinned_vault {
+            Some(vault) => super::in_requested_vault(vault, call).await,
+            None => call.await,
+        }?;
         // A plugin's text block is the plugin's to word; it need not be
         // a copy of its structured result.
         #[cfg(feature = "plugin-api")]
         if self.plugin_owning_name(name).is_some() {
             return Ok(result);
         }
+        let result = self.without_unlisted_tools(result);
         let result = CoreToolHandler::compact_json_text(result);
         if RESOURCE_LINK_TOOLS.contains(&name) {
             return Ok(with_note_links(result));
@@ -1944,6 +2066,47 @@ mod tests {
         #[cfg(feature = "plugin-api")]
         for tool in server.list_tools() {
             validate_mcp_tool_name(&tool.name).expect("core tool name must conform to MCP SEP-986");
+        }
+    }
+
+    /// The instructions go in front of a model before it has seen any tool,
+    /// and on a client that loads tools on demand they may be all it sees.
+    /// So they must be there, short enough that no client cuts them, and
+    /// name only tools every client is shown.
+    #[test]
+    fn instructions_are_short_and_name_only_listed_tools() {
+        let server = ObsidianMcpServer::new().expect("provider composition");
+        let instructions = server
+            .instructions()
+            .expect("the server sends instructions");
+        assert!(
+            instructions.len() < 2_500,
+            "instructions are {} bytes; clients cut long ones",
+            instructions.len()
+        );
+        assert!(!instructions.contains('\u{2014}'));
+
+        let listed: Vec<&str> = server
+            .tool_routes
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !crate::tool_visibility::ADVANCED_TOOLS.contains(name))
+            .collect();
+        let named: Vec<&str> = instructions
+            .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+            .filter(|word| word.contains('_'))
+            .collect();
+        assert!(named.contains(&"get_vault_context"), "{named:?}");
+        for name in named {
+            // `expected_hash` is a parameter, the one word with an
+            // underscore that isn't a tool.
+            if name == "expected_hash" {
+                continue;
+            }
+            assert!(
+                listed.contains(&name),
+                "instructions name `{name}`, which the default tool list doesn't show"
+            );
         }
     }
 

@@ -568,10 +568,16 @@ async fn e2e_fanout_scratch_worktree_is_private() {
     assert!(worktree.is_dir(), "{}", worktree.display());
     let mode = std::fs::metadata(&container).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "scratch directory is shared: {mode:o}");
-    let name = container.file_name().unwrap().to_string_lossy();
+    // Unguessable: a random 128-bit suffix, new for every fanout. (Checking
+    // that the name doesn't contain the process id failed now and then, as
+    // random hex does contain a short run of digits by chance.)
+    let name = container.file_name().unwrap().to_string_lossy().to_string();
+    let suffix = name
+        .strip_prefix("turbovault-fanout-")
+        .unwrap_or_else(|| panic!("scratch directory name: {name}"));
     assert!(
-        !name.contains(&std::process::id().to_string()),
-        "scratch directory name is predictable: {name}"
+        suffix.len() == 32 && suffix.chars().all(|c| c.is_ascii_hexdigit()),
+        "scratch directory name is not random: {name}"
     );
 
     call(&server, "fanout", serde_json::json!({"action": "abandon"})).await;
@@ -580,4 +586,17 @@ async fn e2e_fanout_scratch_worktree_is_private() {
         "{} was left behind",
         container.display()
     );
+
+    let again = call(&server, "fanout", serde_json::json!({"action": "begin"})).await;
+    let next = std::path::PathBuf::from(again["data"]["worktree_path"].as_str().unwrap());
+    assert_ne!(
+        next.parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        name,
+        "each fanout gets a new directory name"
+    );
+    call(&server, "fanout", serde_json::json!({"action": "abandon"})).await;
 }

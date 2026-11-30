@@ -66,7 +66,7 @@ impl TemplateProvider {
 
     /// Create note from template
     #[tool(
-        description = "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. Refuses to replace an existing note unless expected_hash says so.",
+        description = "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. A field left out takes its default, and a field the body has no place for is written as a property. Refuses to replace an existing note unless expected_hash says so.",
         title = "Create Note from Template",
         tags = ["write", "template"],
         read_only = false,
@@ -140,7 +140,7 @@ impl TemplateProvider {
 
     /// Find notes created from template
     #[tool(
-        description = "List the notes created from a template, found by the template id create_from_template records in their frontmatter.",
+        description = "List the notes created from a template, found by the template id create_from_template records in their frontmatter, as sorted vault-relative paths.",
         title = "Find Notes from Template",
         tags = ["read", "template"],
         read_only = true,

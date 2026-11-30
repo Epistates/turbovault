@@ -3,41 +3,41 @@ git,write_note,Blind,Ok,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,Co
 git,write_note,Absent,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,write_note,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,write_note,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
-git,write_note,Workdir,N/A,SKIP:Head,SKIP:Index,ConcurrencyError,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,write_note,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,write_note,Wrong,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
-git,edit_note,Exists,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,edit_note,Exists,NoFile,Ok,ConcurrencyError,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,Ok
 git,edit_note,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,edit_note,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
-git,edit_note,Workdir,N/A,SKIP:Head,SKIP:Index,ConcurrencyError,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,edit_note,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,edit_note,Wrong,NoFile,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,delete_note,Blind,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,delete_note,Exists,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,delete_note,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,delete_note,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
-git,delete_note,Workdir,N/A,SKIP:Head,SKIP:Index,ConcurrencyError,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,delete_note,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,delete_note,Wrong,NoFile,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
-git,update_frontmatter,Exists,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,update_frontmatter,Exists,NoFile,Ok,ConcurrencyError,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,Ok
 git,update_frontmatter,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,update_frontmatter,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
-git,update_frontmatter,Workdir,N/A,SKIP:Head,SKIP:Index,ConcurrencyError,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,update_frontmatter,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,update_frontmatter,Wrong,NoFile,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
-git,manage_tags,Exists,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,manage_tags,Exists,NoFile,Ok,ConcurrencyError,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,Ok
 git,manage_tags,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,manage_tags,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
-git,manage_tags,Workdir,N/A,SKIP:Head,SKIP:Index,ConcurrencyError,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,manage_tags,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,manage_tags,Wrong,NoFile,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,create_from_template,Blind,Ok,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,create_from_template,Absent,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
-git,move_note | src,Exists,NoFile,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,move_note | src,Exists,NoFile,Ok,ConcurrencyError,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,Ok
 git,move_note | src,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,move_note | src,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
-git,move_note | src,Workdir,N/A,SKIP:Head,SKIP:Index,ConcurrencyError,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,move_note | src,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,move_note | src,Wrong,NoFile,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,move_note | dest,Blind,Ok,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,move_note | dest,Absent,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 git,move_note | dest,Head,N/A,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,N/A,N/A,N/A,N/A
 git,move_note | dest,Index,N/A,N/A,ConcurrencyError,N/A,ConcurrencyError,ConcurrencyError,N/A,ConcurrencyError,N/A
-git,move_note | dest,Workdir,N/A,SKIP:Head,SKIP:Index,ConcurrencyError,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,ConcurrencyError
+git,move_note | dest,Workdir,N/A,SKIP:Head,SKIP:Index,Ok,ConcurrencyError,SKIP:Index,ConcurrencyError,ConcurrencyError,Ok
 git,move_note | dest,Wrong,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError
 direct,write_note,Blind,Ok,Ok,Ok,Ok,Ok,Ok,Ok,Ok,Ok
 direct,write_note,Absent,Ok,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError,ConcurrencyError

@@ -43,7 +43,7 @@ Building needs Rust 1.90 or later.
 
 ## Docker
 
-Multi-arch images (amd64, arm64) are published to GitHub Container Registry with each release, tagged with the version (`4.0.0`, `4.0` and `4`):
+Multi-arch images (amd64, arm64) are published to GitHub Container Registry with each release, tagged with the version (`4.1.0`, `4.1` and `4`):
 
 ```bash
 docker run -i --rm -v /path/to/vault:/var/obsidian-vault ghcr.io/epistates/turbovault:4

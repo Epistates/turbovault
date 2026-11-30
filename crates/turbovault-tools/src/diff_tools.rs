@@ -146,57 +146,51 @@ impl DiffTools {
     }
 }
 
-/// Extract paired delete/insert changes and compute word-level diffs
+/// Changed lines and their word-level diffs. Within a run of deleted lines
+/// followed by a run of inserted ones, the i-th deleted line pairs with the
+/// i-th inserted line, so three lines rewritten in place are three changes.
+/// Lines beyond the shorter run are plain additions or removals.
 fn compute_inline_changes<'a>(line_diff: &TextDiff<'a, 'a, str>) -> Vec<InlineChange> {
     let mut inline_changes = Vec::new();
     let changes: Vec<_> = line_diff.iter_all_changes().collect();
 
     let mut i = 0;
-    let mut line_number = 0usize;
-
     while i < changes.len() {
-        let change = &changes[i];
-
-        match change.tag() {
-            ChangeTag::Equal => {
-                line_number += 1;
-                i += 1;
-            }
-            ChangeTag::Delete => {
-                line_number += 1;
-                // Look ahead for a matching Insert (changed line pair)
-                if i + 1 < changes.len() && changes[i + 1].tag() == ChangeTag::Insert {
-                    let old_text = change.to_string_lossy();
-                    let new_text = changes[i + 1].to_string_lossy();
-
-                    let word_diff = TextDiff::from_words(old_text.trim_end(), new_text.trim_end());
-                    let changed_words: Vec<WordChange> = word_diff
-                        .iter_all_changes()
-                        .map(|wc| WordChange {
-                            operation: match wc.tag() {
-                                ChangeTag::Insert => "insert".to_string(),
-                                ChangeTag::Delete => "delete".to_string(),
-                                ChangeTag::Equal => "equal".to_string(),
-                            },
-                            text: wc.to_string_lossy().to_string(),
-                        })
-                        .collect();
-
-                    inline_changes.push(InlineChange {
-                        line_number,
-                        old_text: old_text.trim_end().to_string(),
-                        new_text: new_text.trim_end().to_string(),
-                        changed_words,
-                    });
-
-                    i += 2; // skip the Insert
-                } else {
-                    i += 1; // pure deletion, no pair
-                }
-            }
-            ChangeTag::Insert => {
-                i += 1; // pure insertion (no preceding delete)
-            }
+        if changes[i].tag() != ChangeTag::Delete {
+            i += 1;
+            continue;
+        }
+        let deleted_start = i;
+        while i < changes.len() && changes[i].tag() == ChangeTag::Delete {
+            i += 1;
+        }
+        let inserted_start = i;
+        while i < changes.len() && changes[i].tag() == ChangeTag::Insert {
+            i += 1;
+        }
+        let deleted = &changes[deleted_start..inserted_start];
+        let inserted = &changes[inserted_start..i];
+        for (old, new) in deleted.iter().zip(inserted) {
+            let old_text = old.to_string_lossy();
+            let new_text = new.to_string_lossy();
+            let word_diff = TextDiff::from_words(old_text.trim_end(), new_text.trim_end());
+            let changed_words: Vec<WordChange> = word_diff
+                .iter_all_changes()
+                .map(|wc| WordChange {
+                    operation: match wc.tag() {
+                        ChangeTag::Insert => "insert".to_string(),
+                        ChangeTag::Delete => "delete".to_string(),
+                        ChangeTag::Equal => "equal".to_string(),
+                    },
+                    text: wc.to_string_lossy().to_string(),
+                })
+                .collect();
+            inline_changes.push(InlineChange {
+                line_number: old.old_index().map_or(0, |index| index + 1),
+                old_text: old_text.trim_end().to_string(),
+                new_text: new_text.trim_end().to_string(),
+                changed_words,
+            });
         }
     }
 
@@ -240,6 +234,39 @@ mod tests {
         assert_eq!(result.inline_changes.len(), 1);
         assert_eq!(result.inline_changes[0].old_text, "Line two");
         assert_eq!(result.inline_changes[0].new_text, "Line modified");
+    }
+
+    #[test]
+    fn rewritten_lines_pair_in_order() {
+        let left = "# T\n\nalpha one\nbravo one\ncharlie one\n\nend\n";
+        let right = "# T\n\nalpha two\nbravo two\ncharlie two\n\nend\n";
+        let diff = DiffTools::diff_content(left, right, "a.md", "b.md");
+        let pairs: Vec<(usize, &str, &str)> = diff
+            .inline_changes
+            .iter()
+            .map(|c| (c.line_number, c.old_text.as_str(), c.new_text.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (3, "alpha one", "alpha two"),
+                (4, "bravo one", "bravo two"),
+                (5, "charlie one", "charlie two"),
+            ]
+        );
+        assert_eq!(diff.summary.lines_changed, 3);
+        assert_eq!(diff.summary.lines_added, 0);
+        assert_eq!(diff.summary.lines_removed, 0);
+    }
+
+    #[test]
+    fn uneven_runs_leave_the_rest_as_additions_or_removals() {
+        let diff = DiffTools::diff_content("a\nold 1\nold 2\nz\n", "a\nnew 1\nz\n", "l", "r");
+        assert_eq!(diff.inline_changes.len(), 1);
+        assert_eq!(diff.inline_changes[0].line_number, 2);
+        assert_eq!(diff.summary.lines_changed, 1);
+        assert_eq!(diff.summary.lines_removed, 1);
+        assert_eq!(diff.summary.lines_added, 0);
     }
 
     #[test]

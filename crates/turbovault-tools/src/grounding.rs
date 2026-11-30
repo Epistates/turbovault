@@ -103,7 +103,7 @@ impl GroundingTools {
         let claims_truncated = claim_count > MAX_CLAIMS;
         let claims: Vec<String> = all_claims.into_iter().take(MAX_CLAIMS).collect();
 
-        let citations = parse_citations(body);
+        let citations = self.citations_of(&vault_file).await;
         let citation_count = citations.len();
         let has_citations = citation_count > 0;
 
@@ -144,6 +144,53 @@ impl GroundingTools {
         })
     }
 
+    /// What a note cites: the `sources` in its frontmatter (OKF 0.2 and
+    /// later), the list under a `# Citations` heading (OKF 0.1), and the
+    /// captured sources it links to, which is how a page written in Obsidian
+    /// usually cites: a wikilink to the source after the claim.
+    async fn citations_of(&self, vault_file: &turbovault_core::VaultFile) -> Vec<Citation> {
+        let mut citations: Vec<Citation> = vault_file
+            .frontmatter
+            .iter()
+            .flat_map(|fm| fm.okf_sources())
+            .map(|source| Citation {
+                index: None,
+                text: source
+                    .title
+                    .or(source.id)
+                    .unwrap_or_else(|| source.resource.clone()),
+                url: source.resource,
+            })
+            .collect();
+        citations.extend(parse_citations(&vault_file.content));
+
+        let policy = self.manager.policy().unwrap_or_default();
+        if !policy.immutable.is_empty() {
+            let linked = self
+                .manager
+                .get_forward_links(&vault_file.path)
+                .await
+                .unwrap_or_default();
+            for target in linked {
+                let relative = self.rel(&target);
+                let already = citations.iter().any(|citation| {
+                    citation
+                        .url
+                        .trim_start_matches('/')
+                        .eq_ignore_ascii_case(&relative)
+                });
+                if policy.immutable_root(&relative).is_some() && !already {
+                    citations.push(Citation {
+                        index: None,
+                        text: relative.clone(),
+                        url: relative,
+                    });
+                }
+            }
+        }
+        citations
+    }
+
     /// Scan the vault for notes that make claims but cite no source.
     pub async fn find_ungrounded_notes(&self, limit: usize) -> Result<UngroundedReport> {
         // Cache-first: parsed notes validated against disk mtime, no re-scan.
@@ -151,10 +198,18 @@ impl GroundingTools {
         let mut total_notes = 0usize;
         let mut ungrounded: Vec<UngroundedNote> = Vec::new();
 
+        let policy = self.manager.policy().unwrap_or_default();
         for vault_file in &files {
+            // An index, a log and a captured source make no claims of their
+            // own to ground: they list, record and are cited.
+            if turbovault_core::okf::reserved_file(&vault_file.path).is_some()
+                || policy.immutable_root(&self.rel(&vault_file.path)).is_some()
+            {
+                continue;
+            }
             total_notes += 1;
             let body = &vault_file.content;
-            if parse_citations(body).is_empty() {
+            if self.citations_of(vault_file).await.is_empty() {
                 let claim_count = extract_claims(body).len();
                 if claim_count > 0 {
                     ungrounded.push(UngroundedNote {
@@ -194,13 +249,22 @@ fn extract_claims(body: &str) -> Vec<String> {
         let words = s.split_whitespace().count();
         if words >= MIN_CLAIM_WORDS
             && s.chars().any(|c| c.is_alphabetic())
-            && !s.starts_with("http://")
-            && !s.starts_with("https://")
+            && !turbovault_core::is_external_target(s.split_whitespace().next().unwrap_or(""))
+            && !is_citation_entry(s)
         {
             claims.push(s.to_string());
         }
     }
     claims
+}
+
+/// Whether a sentence is an entry of a `# Citations` list, `[1] Title`,
+/// rather than something the note claims.
+fn is_citation_entry(sentence: &str) -> bool {
+    sentence
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .is_some_and(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Append the plain-text prose of claim-bearing blocks to `out`.
