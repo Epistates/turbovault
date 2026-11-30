@@ -1662,22 +1662,24 @@ second new
     ///
     /// Uses a 200KB note (large vault MOC-sized) with a 500-char search block
     /// to simulate a realistic worst case. The old O(n·m³) sliding window
-    /// would hang for minutes; the O(n·m) semi-global DP finishes in <100ms.
+    /// hung for minutes. Checked without a wall-clock limit, which a busy
+    /// machine misses: the edit-distance search is skipped once the note and
+    /// the search together are past the work budget, and what still runs
+    /// grows in proportion to the note, measured as the ratio of two sizes in
+    /// the same run.
     #[test]
     fn test_no_match_returns_error_promptly() {
         let engine = EditEngine::new();
 
-        // 200KB note — representative of a large vault's biggest files.
-        // ~4,400 lines of mixed markdown content.
-        let content = "## Section heading\n\nThe quick brown fox jumps over the lazy dog. \
+        // ~4,400 lines of mixed markdown per 200KB.
+        let section = "## Section heading\n\nThe quick brown fox jumps over the lazy dog. \
             This is a paragraph with enough variation to make fuzzy matching work hard.\n\n\
             - bullet point with `inline code` and *emphasis*\n\
-            - another item [[with a wikilink]] and #tag\n\n"
-            .repeat(1_000);
+            - another item [[with a wikilink]] and #tag\n\n";
+        let small = section.repeat(250);
+        let large = section.repeat(1_000);
 
-        // 500-char search block that doesn't appear anywhere — long enough
-        // to hit the Levenshtein strategy on medium files while the budget
-        // guard correctly bails on this large one.
+        // 500-char search block that doesn't appear anywhere.
         let search = "fn completely_nonexistent_function() {\n    \
             let result = some_api::call_that_never_existed(param1, param2);\n    \
             match result {\n        \
@@ -1689,18 +1691,35 @@ second new
             }";
         let replace = "replacement";
 
-        let start = std::time::Instant::now();
-        let result = engine.find_and_replace(&content, search, replace);
-        let elapsed = start.elapsed();
-
         assert!(
-            result.is_err(),
+            engine.find_and_replace(&large, search, replace).is_err(),
             "Expected an error when SEARCH text has no match"
         );
+        // Past the budget, the quadratic search doesn't run at all.
+        assert!(matches!(
+            engine.closest_passage(&large, search),
+            Closest::NotLookedFor
+        ));
+
+        // What runs is linear: four times the note takes about four times as
+        // long, far from the sixteen a quadratic search would. The fastest
+        // of a few runs of each leaves out time the machine spent elsewhere.
+        let fastest = |content: &str| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = engine.find_and_replace(content, search, replace);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (small_time, large_time) = (fastest(&small), fastest(&large));
+        let ratio = large_time.as_secs_f64() / small_time.as_secs_f64().max(1e-9);
         assert!(
-            elapsed.as_millis() < 100,
-            "Non-matching SEARCH on 200KB content should return within 100ms, took {:?}",
-            elapsed
+            ratio < 10.0,
+            "4x the note took {ratio:.1}x as long ({small_time:?} -> {large_time:?}); \
+             the no-match path should grow linearly"
         );
     }
 
