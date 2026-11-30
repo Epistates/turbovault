@@ -95,11 +95,12 @@ impl Op<ManagerWorld> for WriteNote {
     }
 }
 
-// Batch-layer invoker (qae.9.3): wrap the write in a ONE-op batch. The
-// precondition picks the batch op that carries it — a strict create
-// (`CreateNote`, expect_absent) for `ExpectAbsent`, an upsert (`WriteNote`) for
-// `Blind`/`ExpectBlob`. `observe(w.apply_op(..))` is the same shape as the other
-// arms; batch-of-one == standalone.
+// Batch-layer invoker (qae.9.3): wrap the write in a ONE-op batch. A strict
+// create (`CreateNote`) carries `ExpectAbsent`; every other precondition rides
+// `WriteNote`'s `expected_hash` as the same sentinel-or-oid string the wire
+// uses. `Blind` is spelled `"blind"`: an omitted `expected_hash` is `write_note`'s
+// create-only default, not a blind write. `observe(w.apply_op(..))` is the same
+// shape as the other arms; batch-of-one == standalone.
 impl Op<BatchWorld> for WriteNote {
     async fn invoke(&self, w: &BatchWorld, rel: &str, pc: Precondition) -> Observed {
         let op = match pc {
@@ -108,16 +109,10 @@ impl Op<BatchWorld> for WriteNote {
                 content: CONTENT.to_string(),
                 force: None,
             },
-            Precondition::ExpectBlob(oid) => BatchOperation::WriteNote {
+            pc => BatchOperation::WriteNote {
                 path: rel.to_string(),
                 content: CONTENT.to_string(),
-                expected_hash: Some(oid),
-            },
-            // Blind (and the unreachable ExpectExists) → a no-precondition upsert.
-            _ => BatchOperation::WriteNote {
-                path: rel.to_string(),
-                content: CONTENT.to_string(),
-                expected_hash: None,
+                expected_hash: sentinel(&pc),
             },
         };
         observe(w.apply_op(op).await, w.vault().read(rel))
@@ -147,22 +142,24 @@ impl Op<WireWorld> for WriteNote {
 /// (token undefined for the state) and SKIP duplicates (WORKDIR == HEAD/INDEX)
 /// are omitted.
 ///
-/// `pending` = a cell current code gets wrong (the nbl.8 burndown); its reason is
-/// the trial-name-derived nbl.8 tag (`--include-ignored` is the source of truth).
-/// The `e---u`/Untracked cells split the git arm (pending burndown) from the
-/// direct arm (already correct → active): a single shared `pending` flag can't be
-/// right for both backends.
+/// On git a staged change refuses whatever the precondition, and so does an unstaged
+/// outside edit (`etc-u`, `e---u`) unless the caller proves its current bytes
+/// (`Workdir`): then the edit is committed first, on its own, and the write lands on
+/// top (`dirty-tree-policy.md`). `Blind`, the force hatch, is off by default. The
+/// `e---u`/Untracked cells split the two backends with DIFFERENT `expected` where the
+/// CSV's `backend` column says so: on git it is a dirty untracked tree, on direct
+/// merely a present file (direct is git-blind), and `just wss-audit` checks both arms.
 const CASES: &[Case] = &[
-    // ── Blind (no precondition) → OK in every state (git dirty states pending) ─
+    // ── Blind (no precondition) → OK on clean/absent; git dirty states refuse ──
     Case::new(P::Blind, S::Absent, O::Ok),
     Case::new(P::Blind, S::CleanCommitted, O::Ok),
-    Case::pending(P::Blind, S::CommittedStaged, O::Ok),
-    Case::pending(P::Blind, S::CommittedUnstaged, O::Ok),
-    Case::pending(P::Blind, S::CommittedStagedUnstaged, O::Ok),
-    Case::pending(P::Blind, S::NewStaged, O::Ok),
-    Case::pending(P::Blind, S::IntentToAdd, O::Ok),
-    Case::pending(P::Blind, S::NewStagedUnstaged, O::Ok),
-    Case::pending(P::Blind, S::Untracked, O::Ok).on(Backend::Git),
+    Case::new(P::Blind, S::CommittedStaged, O::ConcurrencyError),
+    Case::new(P::Blind, S::CommittedUnstaged, O::ConcurrencyError),
+    Case::new(P::Blind, S::CommittedStagedUnstaged, O::ConcurrencyError),
+    Case::new(P::Blind, S::NewStaged, O::ConcurrencyError),
+    Case::new(P::Blind, S::IntentToAdd, O::ConcurrencyError),
+    Case::new(P::Blind, S::NewStagedUnstaged, O::ConcurrencyError),
+    Case::new(P::Blind, S::Untracked, O::ConcurrencyError).on(Backend::Git),
     Case::new(P::Blind, S::Untracked, O::Ok).on(Backend::Direct),
     // ── ExpectAbsent (create-only) → OK on absent, else refuse ───────────────
     Case::new(P::Absent, S::Absent, O::Ok),
@@ -181,16 +178,16 @@ const CASES: &[Case] = &[
     Case::new(P::Head, S::CommittedUnstaged, O::ConcurrencyError),
     Case::new(P::Head, S::CommittedStagedUnstaged, O::ConcurrencyError),
     // ── ExpectBlob(INDEX) — defined iff staged ───────────────────────────────
-    Case::pending(P::Index, S::CommittedStaged, O::Ok),
+    Case::new(P::Index, S::CommittedStaged, O::ConcurrencyError),
     Case::new(P::Index, S::CommittedStagedUnstaged, O::ConcurrencyError),
-    Case::pending(P::Index, S::NewStaged, O::Ok),
+    Case::new(P::Index, S::NewStaged, O::ConcurrencyError),
     Case::new(P::Index, S::NewStagedUnstaged, O::ConcurrencyError),
     // ── ExpectBlob(WORKDIR) — proving the on-disk bytes; SKIP where ==HEAD/INDEX ─
-    Case::pending(P::Workdir, S::CommittedUnstaged, O::Ok),
-    Case::pending(P::Workdir, S::CommittedStagedUnstaged, O::Ok),
-    Case::pending(P::Workdir, S::IntentToAdd, O::Ok),
-    Case::pending(P::Workdir, S::NewStagedUnstaged, O::Ok),
-    Case::pending(P::Workdir, S::Untracked, O::Ok).on(Backend::Git),
+    Case::new(P::Workdir, S::CommittedUnstaged, O::Ok),
+    Case::new(P::Workdir, S::CommittedStagedUnstaged, O::ConcurrencyError),
+    Case::new(P::Workdir, S::IntentToAdd, O::ConcurrencyError),
+    Case::new(P::Workdir, S::NewStagedUnstaged, O::ConcurrencyError),
+    Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Git),
     Case::new(P::Workdir, S::Untracked, O::Ok).on(Backend::Direct),
     // ── ExpectBlob(WRONG) → refuse in every state ────────────────────────────
     Case::new(P::Wrong, S::Absent, O::ConcurrencyError),

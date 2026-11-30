@@ -24,7 +24,7 @@
 //!   working-tree edit that never advances HEAD is not seen (architecture
 //!   §8.4, unchanged limitation).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use turbovault_core::prelude::*;
@@ -82,6 +82,48 @@ pub struct ReindexQueue {
     /// other flush has popped a commit but not yet applied it — and then read
     /// a stale graph. Held across an entire drain+apply pass.
     flush_lock: tokio::sync::Mutex<()>,
+    /// Commits this process made, until the HEAD watcher has seen them go
+    /// by. The watcher sees every move of HEAD, including the ones the
+    /// commit hook already queued as [`CommitOrigin::Local`]; without this
+    /// it queued them a second time as [`CommitOrigin::External`], and the
+    /// change feed announced TurboVault's own writes as somebody else's.
+    own: Mutex<OwnCommits>,
+}
+
+/// The most recent commits this process made, oldest first, bounded so a
+/// vault whose watcher never runs can't grow it without end.
+#[derive(Debug, Default)]
+struct OwnCommits {
+    order: VecDeque<Oid>,
+    set: HashSet<Oid>,
+}
+
+impl OwnCommits {
+    /// How many of this process's commits are remembered. The watcher polls
+    /// every few seconds, so this only has to outlast one poll's writes.
+    const LIMIT: usize = 4096;
+
+    fn insert(&mut self, oid: Oid) {
+        if self.set.insert(oid) {
+            self.order.push_back(oid);
+            if self.order.len() > Self::LIMIT
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+
+    /// Whether `oid` was made here, forgetting it if so: each commit goes
+    /// by the watcher once.
+    fn take(&mut self, oid: Oid) -> bool {
+        if self.set.remove(&oid) {
+            self.order.retain(|other| *other != oid);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl ReindexQueue {
@@ -93,7 +135,19 @@ impl ReindexQueue {
     /// Enqueue a commit. Called from the substrate's [`turbovault_git::CommitHook`].
     /// Wakes any background drainer (GWS.14a) currently parked on `notify`.
     pub fn push(&self, commit: Oid) {
+        self.own.lock().unwrap().insert(commit);
         self.push_with_origin(commit, CommitOrigin::Local);
+    }
+
+    /// Enqueue a commit the HEAD watcher saw arrive, unless this process
+    /// made it and [`Self::push`] already queued it. Returns whether it was
+    /// queued.
+    pub fn push_observed(&self, commit: Oid) -> bool {
+        if self.own.lock().unwrap().take(commit) {
+            return false;
+        }
+        self.push_external(commit);
+        true
     }
 
     /// Enqueue a commit this process did not make, seen by the HEAD-ref
@@ -222,11 +276,10 @@ impl ReindexQueue {
 /// (`VaultManager::ensure_fresh`) is what picks those up.
 ///
 /// Initial HEAD is snapshotted at startup, so the listener won't re-push
-/// commits that landed before it started. A commit advanced by THIS
-/// process (CommitHook already pushed) will also be observed by the
-/// listener and re-pushed — that's wasteful but idempotent in net effect
-/// (the drainer's `apply_commit_diff` is a function of `(parent, commit)`
-/// and produces the same delta on a replay).
+/// commits that landed before it started. A commit this process made is
+/// already queued by the commit hook, and is skipped here
+/// ([`ReindexQueue::push_observed`]), so it is never announced as an outside
+/// change.
 ///
 /// Runs forever; cancellation is via task abort — the owner stores the
 /// `JoinHandle` and calls `abort()` on drop (`VaultManager` aborts it in its
@@ -248,7 +301,7 @@ pub async fn watch_ref_changes(
                 // range — fall back to the tip alone (best-effort; the §8.4
                 // limitation, full coherence needs a restart).
                 for oid in first_parent_range_or_tip(&vault_path, last_oid, new).await {
-                    queue.push_external(oid);
+                    queue.push_observed(oid);
                 }
             }
             last_oid = current;
@@ -279,10 +332,18 @@ async fn first_parent_range_or_tip(
 /// Read HEAD's oid via libgit2 inside `spawn_blocking` (libgit2 is
 /// `!Sync`). Returns `None` for unborn branches or any error opening the
 /// repo (transient errors are skipped — the next poll retries).
+///
+/// Read under the repository's commit lock, so a write of this process is
+/// seen either before its ref moves or after its commit hook has queued it,
+/// never in between, where it would pass for an outside commit.
 async fn read_head_oid(vault_path: &std::path::Path) -> Option<Oid> {
     let path = vault_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        VaultRepo::open(&path).ok().and_then(|repo| repo.head_oid())
+        let repo = VaultRepo::open(&path).ok()?;
+        // A lock that can't be taken (a read-only repository) still leaves
+        // HEAD readable.
+        repo.with_commit_lock(|| Ok(repo.head_oid()))
+            .unwrap_or_else(|_| repo.head_oid())
     })
     .await
     .ok()
@@ -397,6 +458,35 @@ mod tests {
         assert_eq!(q.pop_front().map(|c| c.oid), Some(a));
         assert_eq!(q.pop_front().map(|c| c.oid), Some(b));
         assert_eq!(q.pop_front().map(|c| c.oid), None);
+    }
+
+    /// The HEAD watcher queues a commit this process made only once, from
+    /// the commit hook, and never as an outside one.
+    #[test]
+    fn an_observed_commit_of_our_own_is_not_queued_again() {
+        let q = ReindexQueue::new();
+        let ours = Oid::from_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let theirs = Oid::from_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        q.push(ours);
+        assert!(!q.push_observed(ours));
+        assert!(q.push_observed(theirs));
+        let queued: Vec<_> = std::iter::from_fn(|| q.pop_front()).collect();
+        assert_eq!(
+            queued,
+            [
+                PendingCommit {
+                    oid: ours,
+                    origin: CommitOrigin::Local
+                },
+                PendingCommit {
+                    oid: theirs,
+                    origin: CommitOrigin::External
+                },
+            ]
+        );
+        // Seen once, it is forgotten: the same id moving HEAD again later
+        // (a reset back to it) is an outside move.
+        assert!(q.push_observed(ours));
     }
 
     #[test]

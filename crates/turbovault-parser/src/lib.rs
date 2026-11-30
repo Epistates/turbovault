@@ -4,7 +4,7 @@
 //!
 //! This crate provides:
 //! - Fast markdown parsing via `pulldown-cmark` (CommonMark foundation)
-//! - Frontmatter extraction (YAML via pulldown-cmark metadata blocks)
+//! - Frontmatter extraction (YAML between `---` lines, TOML between `+++` lines)
 //! - Obsidian-specific syntax: wikilinks, embeds, callouts, tags
 //! - **Code block awareness**: patterns inside code blocks/inline code are excluded
 //! - Link extraction and resolution
@@ -14,12 +14,17 @@
 //!
 //! The parser uses a hybrid two-phase approach via unified `ParseEngine`:
 //!
+//! The front matter block is found first ([`frontmatter_block`]); both
+//! phases read the body after it.
+//!
 //! ### Phase 1: pulldown-cmark pass
-//! - Extracts CommonMark elements: headings, markdown links, tasks, frontmatter
+//! - Extracts what Markdown's block structure decides: headings, Markdown
+//!   links and embeds, tasks (one per list item) and callouts (a quote whose
+//!   first line is `[!type]`)
 //! - Builds excluded ranges (code blocks, inline code, HTML) for Phase 2
 //!
 //! ### Phase 2: Regex pass (OFM extensions)
-//! - Parses Obsidian-specific syntax: wikilinks `[[]]`, embeds `![[]]`, tags `#tag`, callouts
+//! - Parses Obsidian-specific inline syntax: wikilinks `[[]]`, embeds `![[]]`, tags `#tag`
 //! - **Skips excluded ranges** to avoid matching inside code blocks
 //!
 //! ### Performance optimizations
@@ -97,17 +102,22 @@
 //! - Aliases: `[[Note|Alias]]`
 //! - Block references: `[[Note#^blockid]]`
 //! - Heading references: `[[Note#Heading]]`
-//! - Embeds: `![[Note]]`
+//! - Embeds: `![[Note]]`, and the Markdown form `![alt](Note.md)`
 //! - Markdown links: `[text](url)`
+//! - Footnotes (`[^1]`) are footnotes, not links
 //!
 //! ### Frontmatter
-//! YAML frontmatter between `---` delimiters is extracted and parsed.
+//! The block that opens the document is extracted and parsed: YAML between
+//! `---` lines, or TOML between `+++` lines. A fence pair anywhere else is
+//! Markdown. A UTF-8 byte order mark before it is skipped.
 //!
 //! ### Elements
 //! - **Headings**: H1-H6 with level tracking
-//! - **Tasks**: Markdown checkboxes with completion status
-//! - **Tags**: Inline tags like `#important`
-//! - **Callouts**: Obsidian callout syntax `> [!TYPE]` with multi-line content
+//! - **Tasks**: every list item that opens with a checkbox, with any
+//!   character as its status (`[ ]`, `[x]`, `[/]`, `[?]`)
+//! - **Tags**: Inline tags like `#important`, in any script (`#café`, `#日本語`)
+//! - **Callouts**: Obsidian callout syntax `> [!TYPE]` with multi-line content,
+//!   nested callouts included
 //!
 //! ## Performance
 //!
@@ -132,13 +142,18 @@ mod standalone;
 // Main exports
 pub use canvas::{Canvas, CanvasEdge, CanvasNode, CanvasReference, parse_canvas};
 pub use engine::ReferenceDefinition;
-pub use frontmatter::{MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_DEPTH, parse_frontmatter_yaml};
+pub use frontmatter::{
+    FrontmatterBlock, FrontmatterFormat, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_DEPTH,
+    frontmatter_block, parse_frontmatter_toml, parse_frontmatter_yaml,
+};
 pub use models::TaskStatus;
 pub use parsers::Parser;
 pub use standalone::{ParseOptions, ParsedContent};
 
 // Block-level parsing (for treemd integration)
-pub use blocks::{MAX_LIST_DEPTH, parse_blocks, parse_blocks_from_line, slugify, to_plain_text};
+pub use blocks::{
+    MAX_DETAILS_DEPTH, MAX_LIST_DEPTH, parse_blocks, parse_blocks_from_line, slugify, to_plain_text,
+};
 
 // OKF citation parsing (`# Citations` convention)
 pub use parsers::citations::parse_citations;
@@ -176,7 +191,8 @@ pub fn parse_wikilinks(content: &str) -> Vec<turbovault_core::Link> {
     engine.parse(&opts).wikilinks
 }
 
-/// Parse embeds from content.
+/// Parse embeds from content: `![[Note]]`, and a Markdown-style embed of
+/// a file in the vault, `![alt](Note.md)`. An image at a URL is not a link.
 ///
 /// # Example
 /// ```
@@ -184,6 +200,10 @@ pub fn parse_wikilinks(content: &str) -> Vec<turbovault_core::Link> {
 ///
 /// let embeds = parse_embeds("![[image.png]] and ![[Note]]");
 /// assert_eq!(embeds.len(), 2);
+///
+/// let embeds = parse_embeds("![chart](assets/chart.png) ![logo](https://example.com/logo.png)");
+/// assert_eq!(embeds.len(), 1);
+/// assert_eq!(embeds[0].target, "assets/chart.png");
 /// ```
 pub fn parse_embeds(content: &str) -> Vec<turbovault_core::Link> {
     let engine = engine::ParseEngine::new(content);
@@ -230,7 +250,9 @@ pub fn parse_reference_definitions(content: &str) -> Vec<ReferenceDefinition> {
     engine::reference_definitions(content)
 }
 
-/// Parse tags from content.
+/// Parse tags from content, by Obsidian's tag format: letters and numbers
+/// of any script, `_`, `-`, `/` for nesting, and emoji, with at least one
+/// character that is not a digit.
 ///
 /// # Example
 /// ```
@@ -239,6 +261,10 @@ pub fn parse_reference_definitions(content: &str) -> Vec<ReferenceDefinition> {
 /// let tags = parse_tags("Has #tag and #nested/tag");
 /// assert_eq!(tags.len(), 2);
 /// assert!(tags[1].is_nested);
+///
+/// let tags = parse_tags("#café is a tag, #1984 is a number");
+/// assert_eq!(tags.len(), 1);
+/// assert_eq!(tags[0].name, "café");
 /// ```
 pub fn parse_tags(content: &str) -> Vec<turbovault_core::Tag> {
     let engine = engine::ParseEngine::new(content);
@@ -268,7 +294,10 @@ pub fn parse_headings(content: &str) -> Vec<turbovault_core::Heading> {
     engine.parse(&opts).headings
 }
 
-/// Parse tasks from content.
+/// Parse tasks from content: every list item that opens with a checkbox,
+/// in the order they are written. Any single character is a status, and a
+/// task's text is the first paragraph of its item, so a subtask is a task
+/// of its own.
 ///
 /// # Example
 /// ```
@@ -278,6 +307,10 @@ pub fn parse_headings(content: &str) -> Vec<turbovault_core::Heading> {
 /// assert_eq!(tasks.len(), 2);
 /// assert!(!tasks[0].is_completed);
 /// assert!(tasks[1].is_completed);
+///
+/// let tasks = parse_tasks("- [/] Parent\n  - [?] Child");
+/// assert_eq!((tasks[0].status, tasks[0].content.as_str()), ('/', "Parent"));
+/// assert_eq!((tasks[1].status, tasks[1].content.as_str()), ('?', "Child"));
 /// ```
 pub fn parse_tasks(content: &str) -> Vec<turbovault_core::TaskItem> {
     let engine = engine::ParseEngine::new(content);
@@ -289,6 +322,9 @@ pub fn parse_tasks(content: &str) -> Vec<turbovault_core::TaskItem> {
 }
 
 /// Parse callouts from content (header only, no multi-line content).
+///
+/// A callout is a block quote whose first line opens with `[!type]`. One
+/// nested in another is reported too, after the one that holds it.
 ///
 /// # Example
 /// ```
@@ -307,7 +343,8 @@ pub fn parse_callouts(content: &str) -> Vec<turbovault_core::Callout> {
     engine.parse(&opts).callouts
 }
 
-/// Parse callouts with full multi-line content extraction.
+/// Parse callouts with full multi-line content extraction. A callout's
+/// content is the quote's lines after the first, without their `>` markers.
 ///
 /// # Example
 /// ```

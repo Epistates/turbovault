@@ -11,8 +11,17 @@
 //! Lists nest no deeper than [`MAX_LIST_DEPTH`] now, in the document and in a
 //! quote alike, and an item past that depth contributes its text to the
 //! deepest one kept instead of opening a level of its own.
+//!
+//! `<details>` blocks had the same shape of problem twice over. Each opening
+//! tag searched the rest of the note for its closing tag, so a note of tags
+//! that were never closed took time quadratic in its size, and what a block
+//! holds is parsed again as a document of its own, once per level of
+//! nesting. Tags are paired in one pass now, and blocks nest no deeper than
+//! [`MAX_DETAILS_DEPTH`].
 
-use turbovault_parser::{ContentBlock, ListItem, MAX_LIST_DEPTH, parse_blocks};
+use turbovault_parser::{
+    ContentBlock, ListItem, MAX_DETAILS_DEPTH, MAX_LIST_DEPTH, parse_blocks, to_plain_text,
+};
 
 /// Deepest run of lists nested inside one another anywhere in `blocks`,
 /// looking through quotes.
@@ -159,6 +168,67 @@ fn a_checkbox_past_the_limit_leaves_the_kept_item_alone() {
     assert!(deepest.content.ends_with("past"), "{:?}", deepest.content);
 }
 
+/// Deepest run of `<details>` blocks nested inside one another in `blocks`.
+fn details_depth(blocks: &[ContentBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Details { blocks, .. } => 1 + details_depth(blocks),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// `count` `<details>` blocks, each inside the last, around `text`.
+fn nested_details(count: usize, text: &str) -> String {
+    format!(
+        "{}{text}{}",
+        "<details>".repeat(count),
+        "</details>".repeat(count)
+    )
+}
+
+#[test]
+fn deep_details_stay_within_the_limit() {
+    let blocks = parse_blocks(&nested_details(DEEP, "deepest"));
+    assert_eq!(details_depth(&blocks), MAX_DETAILS_DEPTH);
+    // Past the limit the tags are HTML, and the text inside them is kept.
+    assert_eq!(to_plain_text(&nested_details(DEEP, "deepest")), "deepest");
+}
+
+#[test]
+fn details_up_to_the_limit_are_unchanged() {
+    let blocks = parse_blocks(&nested_details(MAX_DETAILS_DEPTH, "deepest"));
+    assert_eq!(details_depth(&blocks), MAX_DETAILS_DEPTH);
+    let blocks = parse_blocks(&nested_details(3, "deepest"));
+    assert_eq!(details_depth(&blocks), 3);
+}
+
+/// Opening tags that are never closed open nothing, however many there are,
+/// and one closing tag closes only the block nearest to it.
+#[test]
+fn unclosed_details_tags_open_nothing() {
+    let blocks = parse_blocks(&"<details>\n".repeat(DEEP));
+    assert_eq!(details_depth(&blocks), 0);
+
+    let markdown = format!("{}</details>\n\nafter\n", "<details>x".repeat(DEEP));
+    let blocks = parse_blocks(&markdown);
+    assert_eq!(details_depth(&blocks), 1);
+    let closed: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Details { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, ["x"]);
+    assert!(
+        matches!(blocks.last(), Some(ContentBlock::Paragraph { content, .. }) if content == "after"),
+        "the text after the block is still a paragraph"
+    );
+}
+
 /// Wall-clock cover for the shapes above and for a long flat quote, whose
 /// every block used to recount the lines of everything before it. Timing is
 /// only meaningful in an optimized build, so this is opt-in:
@@ -174,6 +244,16 @@ fn adversarial_nesting_parses_in_linear_time() {
         ("- ", format!("# T\n\n{}x\n", "- ".repeat(50_000))),
         ("- > ", format!("# T\n\n{}x\n", "- > ".repeat(50_000))),
         ("flat quote", "> a\n>\n".repeat(50_000)),
+        ("unclosed details", "<details>\n".repeat(50_000)),
+        (
+            "details closed once",
+            format!("{}</details>", "<details>x".repeat(50_000)),
+        ),
+        ("nested details", nested_details(20_000, "x")),
+        (
+            "closed details",
+            "<details><summary>s</summary>b</details>\n".repeat(10_000),
+        ),
     ];
     for (name, markdown) in cases {
         let started = std::time::Instant::now();

@@ -262,6 +262,10 @@ async fn workflow_prompts_list_and_build() {
         "review_period",
         "summarize_note",
         "ground_draft",
+        "ingest_source",
+        "ask_vault",
+        "lint_vault",
+        "start_knowledge_base",
     ] {
         assert!(names.contains(&name.to_string()), "{name}: {names:?}");
     }
@@ -438,8 +442,10 @@ async fn a_cancelled_call_stops_before_it_changes_anything() {
     );
 }
 
+/// `Notes.md` has a link to it from `projects/Plan.md`, so these deletes say
+/// what to do about it.
 fn delete_args(path: &str) -> Value {
-    json!({"path": path, "confirm_path": path})
+    json!({"path": path, "confirm_path": path, "on_backlinks": "rewrite-stale-callout"})
 }
 
 #[tokio::test]
@@ -480,11 +486,11 @@ async fn the_user_confirms_a_delete_through_the_client() {
     let requests = session.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].0, "elicitation/create");
+    let question = requests[0].1["message"].as_str().unwrap();
+    assert!(question.contains("Notes.md"), "{question}");
     assert!(
-        requests[0].1["message"]
-            .as_str()
-            .unwrap()
-            .contains("Notes.md")
+        question.contains("1 note links to it, and the links in notes will be struck through"),
+        "{question}"
     );
 }
 
@@ -570,6 +576,104 @@ async fn a_replacing_move_asks_and_a_plain_one_does_not() {
             .unwrap()
             .starts_with("# Plan")
     );
+}
+
+fn move_file_args(from: &str, to: &str) -> Value {
+    json!({"from": from, "to": to, "confirm_from": from, "confirm_to": to})
+}
+
+/// move_file used to replace whatever was at the destination without a word.
+/// It keeps move_note's guard: a taken destination is refused unless
+/// dest_expected_hash allows it, and then the user is asked.
+#[tokio::test]
+async fn move_file_never_replaces_a_file_unless_asked_to_and_confirmed() {
+    let (vault, server) = server_with_vault().await;
+    std::fs::write(vault.path().join("other.png"), b"other").unwrap();
+    let session = RecordingSession::eliciting(json!({"action": "decline"}));
+    let ctx = context(&session);
+
+    let refused = server
+        .call_tool(
+            "move_file",
+            move_file_args("picture.png", "other.png"),
+            &ctx,
+        )
+        .await;
+    let refused = match refused {
+        Ok(result) => result.is_error(),
+        Err(_) => true,
+    };
+    assert!(refused, "a taken destination is refused by default");
+    assert!(session.requests.lock().unwrap().is_empty(), "nobody asked");
+    assert_eq!(
+        std::fs::read(vault.path().join("other.png")).unwrap(),
+        b"other"
+    );
+
+    let mut replacing = move_file_args("picture.png", "other.png");
+    replacing["dest_expected_hash"] = json!("blind");
+    let declined = server.call_tool("move_file", replacing.clone(), &ctx).await;
+    let declined = match declined {
+        Ok(result) => result.is_error(),
+        Err(_) => true,
+    };
+    assert!(declined);
+    {
+        let requests = session.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "replacing asks");
+        assert!(
+            requests[0].1["message"]
+                .as_str()
+                .unwrap()
+                .contains("replacing the file already at `other.png`")
+        );
+    }
+    assert!(vault.path().join("picture.png").exists(), "nothing changed");
+    assert_eq!(
+        std::fs::read(vault.path().join("other.png")).unwrap(),
+        b"other"
+    );
+
+    let accepted =
+        RecordingSession::eliciting(json!({"action": "accept", "content": {"confirm": true}}));
+    let result = server
+        .call_tool("move_file", replacing, &context(&accepted))
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error(),
+        "{}",
+        result.first_text().unwrap_or_default()
+    );
+    assert!(!vault.path().join("picture.png").exists());
+    assert_eq!(
+        std::fs::read(vault.path().join("other.png")).unwrap(),
+        [0x89, b'P', b'N', b'G']
+    );
+}
+
+/// move_note is for notes. On an image it used to try to read the file as
+/// one; it now says which tool moves it.
+#[tokio::test]
+async fn move_note_points_a_file_that_is_not_a_note_at_move_file() {
+    let (vault, server) = server_with_vault().await;
+    let result = server
+        .call_tool(
+            "move_note",
+            json!({"from": "picture.png", "to": "img/picture.png"}),
+            &RequestContext::new(),
+        )
+        .await;
+    let message = match result {
+        Ok(result) => {
+            assert!(result.is_error());
+            result.first_text().unwrap_or_default().to_string()
+        }
+        Err(error) => error.to_string(),
+    };
+    assert!(message.contains("move_file"), "{message}");
+    assert!(vault.path().join("picture.png").exists());
+    assert!(!vault.path().join("img/picture.png").exists());
 }
 
 #[tokio::test]

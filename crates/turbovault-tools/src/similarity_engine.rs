@@ -1,9 +1,13 @@
-//! TF-IDF cosine similarity engine for semantic note search
+//! TF-IDF cosine similarity between notes
 //!
-//! Builds TF-IDF document vectors for all vault notes and enables:
-//! - Finding notes semantically similar to a query string
-//! - Finding notes most similar to a given note
+//! Builds a TF-IDF vector for every note in the vault and enables:
+//! - Finding the notes that share the most distinctive words with a query
+//! - Finding the notes most like a given note
+//! - Finding every pair of notes at least as alike as a threshold
 //! - Explainable results via shared term reporting
+//!
+//! It compares the words notes use, as written. Two notes about one subject
+//! in different words score nothing, and it knows nothing of meaning.
 //!
 //! # Memory model
 //!
@@ -25,13 +29,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
 
-use crate::duplicate_tools::compute_simhash;
 use crate::plain_text::note_text;
 use crate::search_engine::is_stopword;
+use crate::tokenizer;
 
 /// Similarity search result
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,8 +60,6 @@ pub(crate) struct NoteSummary {
     pub(crate) path: PathBuf,
     /// The first heading, or the file name without its extension.
     pub(crate) title: String,
-    /// SimHash of the note's plain text, for duplicate detection.
-    pub(crate) simhash: u64,
     /// Whitespace-separated words in the note's plain text.
     pub(crate) word_count: usize,
     /// Seconds since the epoch, from the filesystem.
@@ -78,6 +80,25 @@ struct Document {
 pub struct SimilarityEngine {
     manager: Arc<VaultManager>,
     corpus: RwLock<Corpus>,
+}
+
+/// The corpus with its norms current, under the lock that made them so.
+enum Current<'a> {
+    /// They were current already.
+    Read(RwLockReadGuard<'a, Corpus>),
+    /// They were refreshed, and the write lock that took is still held.
+    Refreshed(RwLockWriteGuard<'a, Corpus>),
+}
+
+impl std::ops::Deref for Current<'_> {
+    type Target = Corpus;
+
+    fn deref(&self) -> &Corpus {
+        match self {
+            Self::Read(corpus) => corpus,
+            Self::Refreshed(corpus) => corpus,
+        }
+    }
 }
 
 /// A term key for word `w` alone. Bigram keys put a real word id in the
@@ -142,7 +163,6 @@ fn tokenize_note(rel_path: PathBuf, file: &VaultFile) -> Tokenized {
         summary: NoteSummary {
             path: rel_path,
             title,
-            simhash: compute_simhash(&plain),
             word_count: plain.split_whitespace().count(),
             modified_at: file.metadata.modified_at,
         },
@@ -311,12 +331,17 @@ impl Corpus {
             .collect()
     }
 
-    /// The dot product of `vector` with document `index`, and the shared
-    /// term ids. Both are sorted by term id, so this is one merge.
-    fn dot(&self, vector: &[(u32, f64)], index: usize) -> (f64, Vec<(u32, f64)>) {
+    /// The dot product of `vector` with document `index`, calling `shared`
+    /// with each term they share and its weight in the document. Both are
+    /// sorted by term id, so this is one merge.
+    fn dot_with(
+        &self,
+        vector: &[(u32, f64)],
+        index: usize,
+        mut shared: impl FnMut(u32, f64),
+    ) -> f64 {
         let document = &self.documents[index];
         let mut dot = 0.0;
-        let mut shared = Vec::new();
         let (mut i, mut j) = (0, 0);
         while i < vector.len() && j < document.terms.len() {
             let (qid, qw) = vector[i];
@@ -328,14 +353,105 @@ impl Corpus {
                     let dw = weight(&self.idf_by_df, &self.df, document, did, count);
                     if dw > 0.0 {
                         dot += qw * dw;
-                        shared.push((did, dw));
+                        shared(did, dw);
                     }
                     i += 1;
                     j += 1;
                 }
             }
         }
+        dot
+    }
+
+    /// The dot product of `vector` with document `index`, and the shared
+    /// term ids.
+    fn dot(&self, vector: &[(u32, f64)], index: usize) -> (f64, Vec<(u32, f64)>) {
+        let mut shared = Vec::new();
+        let dot = self.dot_with(vector, index, |id, weight| shared.push((id, weight)));
         (dot, shared)
+    }
+
+    /// The terms of document `index` that any note at least `threshold` like
+    /// it must share one of: its rarest terms, taken until what is left of
+    /// its vector is too short to reach the threshold alone.
+    ///
+    /// A cosine is a dot product of unit vectors, and the part of it that
+    /// comes from the terms left out is at most the length of what is left
+    /// of this note's. Every note orders its terms the same way (by how many
+    /// notes have them, then by id), so the first term two notes share, in
+    /// that order, is in both their prefixes or in neither.
+    fn prefix(&self, index: usize, threshold: f64) -> Vec<u32> {
+        let norm = self.norms[index];
+        if norm < f64::EPSILON {
+            return Vec::new();
+        }
+        let document = &self.documents[index];
+        let mut squares: Vec<(u32, u32, f64)> = document
+            .terms
+            .iter()
+            .filter_map(|&(id, count)| {
+                let w = weight(&self.idf_by_df, &self.df, document, id, count);
+                (w > 0.0).then(|| (self.df[id as usize], id, (w / norm).powi(2)))
+            })
+            .collect();
+        squares.sort_unstable_by_key(|&(df, id, _)| (df, id));
+        // The squared length of the part of the unit vector not yet taken.
+        let mut left = 1.0f64;
+        let mut prefix = Vec::new();
+        for (_, id, square) in squares {
+            // Short of the threshold by more than rounding could account for.
+            if left.max(0.0).sqrt() < threshold - 1e-9 {
+                break;
+            }
+            prefix.push(id);
+            left -= square;
+        }
+        prefix
+    }
+
+    /// Every pair of notes whose cosine similarity is at least `threshold`
+    /// and that share a term, as `(index, index, score)` with the lower
+    /// index first.
+    ///
+    /// Candidates come from the TF-IDF vectors themselves: two notes are
+    /// compared when they share a term in their prefixes (see
+    /// [`Self::prefix`]), which no pair at or above the threshold can fail
+    /// to. Each candidate is then scored exactly.
+    fn similar_pairs(&self, threshold: f64) -> Vec<(usize, usize, f64)> {
+        let count = self.documents.len();
+        let prefixes: Vec<Vec<u32>> = (0..count)
+            .into_par_iter()
+            .map(|index| self.prefix(index, threshold))
+            .collect();
+        let mut holders: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (index, prefix) in prefixes.iter().enumerate() {
+            for &id in prefix {
+                holders.entry(id).or_default().push(index as u32);
+            }
+        }
+        (0..count)
+            .into_par_iter()
+            .flat_map_iter(|index| {
+                let mut candidates: Vec<u32> = prefixes[index]
+                    .iter()
+                    .flat_map(|id| holders[id].iter().copied())
+                    .filter(|&other| other as usize > index)
+                    .collect();
+                candidates.sort_unstable();
+                candidates.dedup();
+                let vector = if candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    self.document_vector(index)
+                };
+                candidates.into_iter().filter_map(move |other| {
+                    let other = other as usize;
+                    let dot = self.dot_with(&vector, other, |_, _| {});
+                    let score = cosine(dot, self.norms[index], self.norms[other]);
+                    (dot > 0.0 && score >= threshold).then_some((index, other, score))
+                })
+            })
+            .collect()
     }
 
     /// Names of the shared terms, most heavily weighted in the document
@@ -366,7 +482,7 @@ impl Corpus {
             .filter(|&index| Some(index) != exclude && self.norms[index] >= f64::EPSILON)
             .filter_map(|index| {
                 let (dot, _) = self.dot(vector, index);
-                (dot > 0.0).then(|| (dot / (query_norm * self.norms[index]), index))
+                (dot > 0.0).then(|| (cosine(dot, query_norm, self.norms[index]), index))
             })
             .collect();
         scored.sort_by(|a, b| {
@@ -395,6 +511,13 @@ impl Corpus {
             })
             .collect()
     }
+}
+
+/// The cosine similarity of two vectors from their dot product and norms.
+/// Their weights are never negative, so it is at least 0, and it is held to
+/// at most 1.0: two copies of a note can round a hair above it.
+fn cosine(dot: f64, a_norm: f64, b_norm: f64) -> f64 {
+    (dot / (a_norm * b_norm)).clamp(0.0, 1.0)
 }
 
 /// A term's TF-IDF weight in `document`.
@@ -479,18 +602,27 @@ impl SimilarityEngine {
     }
 
     /// The corpus with norms current.
-    fn read(&self) -> RwLockReadGuard<'_, Corpus> {
+    ///
+    /// When a change left them stale they are refreshed under the write
+    /// lock, and the caller reads under that same hold of it. Letting go of
+    /// it to take the read lock would let another change in between, which
+    /// moves documents without their norms, and the caller would then rank
+    /// one note by another's norm.
+    fn read(&self) -> Current<'_> {
         {
             let corpus = self.corpus.read().unwrap_or_else(|p| p.into_inner());
             if corpus.norms_current {
-                return corpus;
+                return Current::Read(corpus);
             }
         }
-        self.write().refresh_norms();
-        self.corpus.read().unwrap_or_else(|p| p.into_inner())
+        let mut corpus = self.write();
+        if !corpus.norms_current {
+            corpus.refresh_norms();
+        }
+        Current::Refreshed(corpus)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Corpus> {
+    fn write(&self) -> RwLockWriteGuard<'_, Corpus> {
         // Every mutation leaves the corpus whole between statements, so a
         // panic elsewhere can't have left it half-updated.
         self.corpus.write().unwrap_or_else(|p| p.into_inner())
@@ -520,7 +652,7 @@ impl SimilarityEngine {
             return None;
         }
         let (dot, shared) = corpus.dot(&corpus.document_vector(a), b);
-        (dot > 0.0).then(|| (dot / (a_norm * b_norm), corpus.shared_names(shared)))
+        (dot > 0.0).then(|| (cosine(dot, a_norm, b_norm), corpus.shared_names(shared)))
     }
 
     /// Find notes similar to a query string
@@ -532,30 +664,59 @@ impl SimilarityEngine {
         }
     }
 
-    /// Find notes most similar to a given note
+    /// Find notes most similar to a given note, or none when there is no
+    /// such note: [`Self::similar_to`] without the error.
     pub fn find_similar_notes(&self, path: &str, limit: usize) -> Vec<SimilarityResult> {
+        self.similar_to(path, limit).unwrap_or_default()
+    }
+
+    /// Find the notes most similar to the note at `path`, most alike first.
+    ///
+    /// `path` is resolved the way reading a note resolves it, so `./a.md`,
+    /// or `A.md` where the filesystem ignores case, is the note `a.md`. A
+    /// path with no file behind it is [`Error::FileNotFound`]. A file the
+    /// engine holds no note for (an attachment, say) is like nothing.
+    pub fn similar_to(&self, path: &str, limit: usize) -> Result<Vec<SimilarityResult>> {
+        let full_path = self.manager.resolve_path(Path::new(path))?;
+        let rel_path = self.manager.relative_path(&full_path);
         let corpus = self.read();
-        let Some(&index) = corpus.by_path.get(Path::new(path)) else {
-            return vec![];
+        let Some(&index) = corpus.by_path.get(Path::new(&rel_path)) else {
+            return match full_path.try_exists() {
+                Ok(true) => Ok(vec![]),
+                _ => Err(Error::file_not_found(rel_path)),
+            };
         };
         let norm = corpus.norms[index];
         if norm < f64::EPSILON {
-            return vec![];
+            return Ok(vec![]);
         }
-        corpus.rank(&corpus.document_vector(index), norm, Some(index), limit)
+        Ok(corpus.rank(&corpus.document_vector(index), norm, Some(index), limit))
     }
 
-    /// Every note the engine holds, in path order, with what duplicate
-    /// detection needs of it.
-    pub(crate) fn note_summaries(&self) -> Vec<NoteSummary> {
+    /// Every pair of notes at least `threshold` alike that share a term,
+    /// with the score to four decimal places: most alike first, then by
+    /// path, the two notes of a pair in path order. A note with no words
+    /// (properties only, say) is in no pair.
+    pub(crate) fn similar_pairs(&self, threshold: f64) -> Vec<(NoteSummary, NoteSummary, f64)> {
         let corpus = self.read();
-        let mut summaries: Vec<NoteSummary> = corpus
-            .documents
-            .iter()
-            .map(|document| document.summary.clone())
+        let mut pairs: Vec<(&NoteSummary, &NoteSummary, f64)> = corpus
+            .similar_pairs(threshold)
+            .into_iter()
+            .map(|(a, b, score)| {
+                let (a, b) = (&corpus.documents[a].summary, &corpus.documents[b].summary);
+                let (a, b) = if a.path <= b.path { (a, b) } else { (b, a) };
+                (a, b, (score * 10000.0).round() / 10000.0)
+            })
             .collect();
-        summaries.sort_by(|a, b| a.path.cmp(&b.path));
-        summaries
+        pairs.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.0.path.cmp(&b.0.path))
+                .then_with(|| a.1.path.cmp(&b.1.path))
+        });
+        pairs
+            .into_iter()
+            .map(|(a, b, score)| (a.clone(), b.clone(), score))
+            .collect()
     }
 
     /// Get the document count (for diagnostics): notes with at least one term.
@@ -568,25 +729,30 @@ impl SimilarityEngine {
     }
 }
 
-/// The words a text is indexed by: split on whitespace and ASCII
-/// punctuation, at least three bytes long, lowercased, stopwords dropped.
+/// The words a text is indexed by: split the way search splits them (runs
+/// of letters and digits, and each character of Chinese, Japanese and
+/// Korean text on its own), lower-cased, stopwords dropped.
+///
+/// A word is kept whatever its length. Dropping words under three bytes cost
+/// `Go`, `AI` and `UX`, and what counts is how rare a word is, which the
+/// weights already measure.
 fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
-        .filter(|w| w.len() >= 3)
-        .map(|w| w.to_lowercase())
-        .filter(|w| !is_stopword(w))
+    tokenizer::terms(&mut tokenizer::words(), text)
+        .into_iter()
+        .filter(|word| !is_stopword(word))
         .collect()
 }
 
-/// Tokenize text into lowercase terms, filtering stopwords and short words.
-/// Generates both unigrams and bigrams for better semantic capture. The
+/// Tokenize text into lowercase terms, filtering stopwords. Generates both
+/// unigrams and bigrams, so notes that share a pair of words in a row score
+/// higher than notes that share the two words apart. The
 /// engine builds the same terms as keys; this spells them out for tests.
 #[cfg(test)]
 pub(crate) fn tokenize(text: &str) -> Vec<String> {
     let words = words(text);
     let mut tokens = words.clone();
 
-    // Add bigrams for better semantic matching
+    // Add bigrams
     for pair in words.windows(2) {
         tokens.push(format!("{}_{}", pair[0], pair[1]));
     }
@@ -620,13 +786,24 @@ mod tests {
         assert!(tokens.contains(&"learning_algorithms".to_string()));
     }
 
+    /// A word is kept whatever its length: only stopwords go.
     #[test]
-    fn test_tokenize_filters_short_words() {
-        let tokens = tokenize("I am a ok fine yes no do go");
-        // Most of these are <3 chars or stopwords
-        assert!(!tokens.contains(&"am".to_string()));
-        assert!(!tokens.contains(&"ok".to_string()));
-        assert!(tokens.contains(&"fine".to_string()));
+    fn test_tokenize_keeps_short_words() {
+        let tokens = tokenize("Go and AI are fine, as is UX on k8s");
+        for kept in ["go", "ai", "fine", "ux", "k8s"] {
+            assert!(tokens.contains(&kept.to_string()), "{kept}: {tokens:?}");
+        }
+        for dropped in ["and", "are", "is", "on"] {
+            assert!(!tokens.contains(&dropped.to_string()), "{dropped}");
+        }
+    }
+
+    /// Text written without spaces is compared character by character, and
+    /// by pairs of characters in a row.
+    #[test]
+    fn test_tokenize_unspaced_scripts() {
+        let tokens = tokenize("図書館");
+        assert_eq!(tokens, ["図", "書", "館", "図_書", "書_館"]);
     }
 
     #[test]

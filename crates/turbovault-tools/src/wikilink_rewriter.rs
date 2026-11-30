@@ -21,6 +21,8 @@
 //!   escaping, and a fragment or title after the path is kept as written
 //! - Reference:     `[x][ref]`, `[ref][]` and `[ref]` take their destination
 //!   from a definition, `[ref]: old.md`, which is rewritten the same way
+//! - Embed:         `![x](old.md)` -> `![x](new.md)`, in each of the forms
+//!   above
 //!
 //! Links are found by the parser, not by a pattern over the text, so a
 //! link inside code is never touched and every edit lands on a span the
@@ -29,19 +31,22 @@
 //! case-insensitively like Obsidian; the move and delete paths pass
 //! [`links_in`] filtered through the link graph's own resolution, so they
 //! rewrite exactly the links the graph reported as backlinks.
+//! [`retarget_links`] picks the links written as one target and writes
+//! another in its place, which is the batch `UpdateLinks` operation.
 
 use std::collections::HashSet;
 use std::ops::Range;
 
-use turbovault_core::okf::normalize_link_target;
+use turbovault_core::okf::{escape_link_path, normalize_link_target, unescape_link_path};
 use turbovault_core::{Link, LinkType};
 use turbovault_parser::parsers::link_utils::{
     link_destination_end, markdown_link_path, markdown_link_target,
 };
 
-/// Every wikilink, embed and internal Markdown link in `content`, with the
-/// spans the parser reports. Links inside code are not links and are not
-/// returned, and neither are external URLs or same-note anchors.
+/// Every wikilink, embed, internal Markdown link and Markdown image in
+/// `content`, with the spans the parser reports. Links inside code are not
+/// links and are not returned, and neither are external URLs or same-note
+/// anchors.
 pub fn links_in(content: &str) -> Vec<Link> {
     let mut links = turbovault_parser::parse_wikilinks(content);
     links.extend(turbovault_parser::parse_embeds(content));
@@ -76,6 +81,50 @@ pub fn rewrite_wikilinks(content: &str, old_vault_path: &str, new_vault_path: &s
 pub fn wrap_wikilinks_as_stale(content: &str, deleted_vault_path: &str) -> String {
     let links = links_named(content, deleted_vault_path);
     wrap_links_as_stale(content, &links)
+}
+
+/// Re-point every link in `content` whose target is written as `old_target`
+/// at `new_target`: `[[Plan]]`, `[[Plan|shown]]`, `![[Plan#Part]]` and
+/// `[x](Plan.md)` for the target `Plan`. Only links the parser finds are
+/// touched, so the same word in prose, a heading, code or a longer link
+/// (`[[Planning Poker]]`) is left alone.
+///
+/// The targets are compared as link paths: without regard to case, to a
+/// `.md` extension or to a leading `./`. A link keeps its form: its alias,
+/// fragment, embed marker, and `.md` extension if it had one.
+pub fn retarget_links(content: &str, old_target: &str, new_target: &str) -> String {
+    let old = written_key(old_target);
+    let new_path = strip_md(new_target.trim());
+    let links: Vec<Link> = links_in(content)
+        .into_iter()
+        .filter(|link| {
+            let path = link.target.split('#').next().unwrap_or_default();
+            written_key(path) == old
+        })
+        .collect();
+    repath(content, &links, |written| {
+        (written_key(written.path) == old).then(|| {
+            let extension = if has_md_extension(written.path.trim_end()) {
+                ".md"
+            } else {
+                ""
+            };
+            format!("{new_path}{extension}")
+        })
+    })
+}
+
+/// A link path as [`retarget_links`] compares it: lowercased, with `/`
+/// separators, and without a leading `./` or a `.md` extension. A leading
+/// `/` or `../` stays, since it changes which note the path names. A `#` a
+/// Markdown link's path carries as `%23` is read as `#`.
+fn written_key(path: &str) -> String {
+    let path = unescape_link_path(path.trim());
+    let mut path = path.replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_string();
+    }
+    strip_md(&path).to_lowercase()
 }
 
 /// Rewrite exactly `links`, which must be spans of `content` as the parser
@@ -123,13 +172,245 @@ fn rewrite(
     old_vault_path: &str,
     new_vault_path: &str,
 ) -> String {
-    let old_parts = parts_of(old_vault_path);
-    let new_path = strip_md(new_vault_path);
-    let new_base = basename(&new_path).to_string();
+    let moved = Moved {
+        old: old_vault_path,
+        new: new_vault_path,
+        // Without the link graph there is nothing to ask, so the name is
+        // taken to be the note's alone, as `links_named` takes it.
+        name_reaches_it: true,
+    };
+    match source_vault_path {
+        Some(source) => rewrite_links_to_moved(source, content, links, &moved),
+        None => {
+            let old_parts = parts_of(moved.old);
+            let new_path = strip_md(moved.new);
+            repath(content, links, |written| {
+                moved_path(written, None, &old_parts, &new_path, moved.name_reaches_it)
+            })
+        }
+    }
+}
 
-    // A reference link, `[x][ref]`, holds no destination of its own; the
-    // definition it goes through, `[ref]: old.md`, does. Rewriting that
-    // definition re-points every link through it at once.
+/// A move, as the rewriter is told of it.
+pub(crate) struct Moved<'a> {
+    /// The vault path the note had.
+    pub old: &'a str,
+    /// The vault path it has now.
+    pub new: &'a str,
+    /// Whether the new name on its own (`[[new]]`, `[x](new.md)`), written
+    /// in the note being rewritten, reaches the moved note. When another
+    /// note answers to the same name it may not, and a link by name alone
+    /// is then written with the note's vault path instead, which is
+    /// Obsidian's "shortest path when possible".
+    pub name_reaches_it: bool,
+}
+
+/// [`rewrite_links_from`] for a caller that has asked the link graph what
+/// the new name would resolve to ([`Moved::name_reaches_it`]).
+pub(crate) fn rewrite_links_to_moved(
+    source_vault_path: &str,
+    content: &str,
+    links: &[Link],
+    moved: &Moved,
+) -> String {
+    let old_parts = parts_of(moved.old);
+    let new_path = strip_md(moved.new);
+    let source_dir = folder_of(source_vault_path);
+    repath(content, links, |written| {
+        moved_path(
+            written,
+            Some(&source_dir),
+            &old_parts,
+            &new_path,
+            moved.name_reaches_it,
+        )
+    })
+}
+
+/// What [`rewrite_own_links`] asks about the links a moved note holds
+/// itself. The answers are the link graph's and the vault's, which the
+/// rewriter doesn't hold.
+pub(crate) struct OwnLinks<'a> {
+    /// The move. [`Moved::name_reaches_it`] is for the note's new name
+    /// written in the note itself.
+    pub moved: Moved<'a>,
+    /// The vault path of the note a link target written in the moved note
+    /// resolved to before the move, read from where the note was.
+    pub before: &'a dyn Fn(&str) -> Option<String>,
+    /// The same once the note has moved, read from where it is now.
+    pub after: &'a dyn Fn(&str) -> Option<String>,
+    /// Whether a vault path names a file that is there. Asked only about
+    /// the paths [`folder_relative_candidates`] lists.
+    pub exists: &'a dyn Fn(&str) -> bool,
+}
+
+/// The content of a moved note with its own links brought along:
+///
+/// - a link to the note itself, by its old name or path, takes the new one
+///   (`[[old#Part]]` in `old.md` would name nothing once it is `new.md`);
+/// - a link written as a path from the note's folder (`./sib.md`,
+///   `../top.md`, or `sub/deep.md` where that names a file from the folder)
+///   is written from the new folder, so it names the same file;
+/// - a link by name that would mean another note from the new place (the
+///   name is shared, and which note it means can depend on where the link
+///   is) takes the vault path of the note it meant.
+///
+/// Everything else is left as written: a name that is one note's alone, or
+/// a path from the vault root, means the same wherever the note is.
+pub(crate) fn rewrite_own_links(content: &str, own: &OwnLinks) -> String {
+    let old_parts = parts_of(own.moved.old);
+    let new_path = strip_md(own.moved.new);
+    let old_dir = folder_of(own.moved.old);
+    let new_dir = folder_of(own.moved.new);
+    let links = links_in(content);
+    repath(content, &links, |written| {
+        let target = written.path;
+        let before = (own.before)(target);
+        if before.as_deref() == Some(own.moved.old) {
+            return moved_path_between(
+                written,
+                Some(&old_dir),
+                Some(&new_dir),
+                &old_parts,
+                &new_path,
+                own.moved.name_reaches_it,
+            );
+        }
+        if old_dir != new_dir
+            && let Some(rebased) = rebased_path(written, &old_dir, &new_dir, own.exists)
+        {
+            return (rebased != target).then_some(rebased);
+        }
+        // A link by name, to another note.
+        let before = before?;
+        if (own.after)(target).as_deref() == Some(before.as_str()) {
+            return None;
+        }
+        let extension = if has_md_extension(target.trim_end()) {
+            ".md"
+        } else {
+            ""
+        };
+        Some(format!("{}{extension}", strip_md(&before)))
+    })
+}
+
+/// The vault paths the Markdown links in the note at `vault_path` name if
+/// read as paths from the note's own folder: `sub/deep.md` in `wiki/old.md`
+/// names `wiki/sub/deep.md`. Such a link is a path from the folder only if
+/// that file exists; otherwise it is a path from the vault root, or a name.
+/// The caller checks which, and answers [`OwnLinks::exists`] with it.
+pub(crate) fn folder_relative_candidates(content: &str, vault_path: &str) -> Vec<String> {
+    let dir = folder_of(vault_path);
+    links_in(content)
+        .iter()
+        .filter(|link| !is_wikilink(content, link))
+        .filter_map(|link| {
+            let path = link.target.split('#').next().unwrap_or_default();
+            let path = unescape_link_path(path);
+            (names_folders(&path) && !is_dotted(&path) && !path.starts_with('/'))
+                .then(|| from_folder(&dir, &path))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Where a link written as a path from the folder `old_dir` points when it
+/// is written from `new_dir` instead. `None` for a link that isn't such a
+/// path: a name, a path from the vault root, or a path with folders in it
+/// that names no file from `old_dir`.
+fn rebased_path(
+    written: &Written,
+    old_dir: &[&str],
+    new_dir: &[&str],
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let path = if written.markdown {
+        unescape_link_path(written.path)
+    } else {
+        std::borrow::Cow::Borrowed(written.path)
+    };
+    if path.starts_with('/') {
+        return None;
+    }
+    let named = from_folder(old_dir, &path)?;
+    if !is_dotted(&path) && !(written.markdown && names_folders(&path) && exists(&named)) {
+        return None;
+    }
+    let relative = relative_path(new_dir, &named);
+    Some(if path.starts_with("./") && !relative.starts_with("../") {
+        format!("./{relative}")
+    } else {
+        relative
+    })
+}
+
+/// Whether a link path is written relative to its note's folder in so many
+/// words.
+fn is_dotted(path: &str) -> bool {
+    path.starts_with("./") || path.starts_with("../")
+}
+
+/// Whether a link path has a folder in it, rather than being a name alone.
+fn names_folders(path: &str) -> bool {
+    path.trim_matches('/').contains('/')
+}
+
+/// The vault path `path` names when read from the folder `dir`, or `None`
+/// when its `..` climb out of the vault.
+fn from_folder(dir: &[&str], path: &str) -> Option<String> {
+    let mut named: Vec<&str> = dir.to_vec();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                named.pop()?;
+            }
+            segment => named.push(segment),
+        }
+    }
+    Some(named.join("/"))
+}
+
+/// Whether `link` is written as a wikilink or embed, `[[x]]` or `![[x]]`.
+fn is_wikilink(content: &str, link: &Link) -> bool {
+    let end = link.position.offset + link.position.length;
+    content
+        .get(link.position.offset..end)
+        .is_some_and(|span| open_bracket(span).is_some())
+}
+
+/// The folders a vault path's file is in, outermost first.
+fn folder_of(vault_path: &str) -> Vec<&str> {
+    let mut folder: Vec<&str> = vault_path.split('/').filter(|s| !s.is_empty()).collect();
+    folder.pop();
+    folder
+}
+
+/// The path of one link, as it is written and as [`repath`] hands it to the
+/// caller's policy: `Folder/Note`, `./note.md`, `/wiki/My Note.md`. Without
+/// any `#fragment`, alias or title, and with a Markdown link's percent
+/// escapes decoded.
+struct Written<'a> {
+    path: &'a str,
+    /// A Markdown link destination, inline or in a reference definition,
+    /// rather than the inside of a wikilink or embed.
+    markdown: bool,
+}
+
+/// Give each of `links`, which must be spans of `content` as the parser
+/// reported them, the path `new_path` returns for the one it has now. `None`
+/// leaves a link as it is.
+///
+/// This is the mechanical half of every rewrite: finding the path inside
+/// the link, keeping what surrounds it (the embed marker, a fragment, an
+/// alias, a title) as written, and writing the new path the way that kind of
+/// link carries one. Which path to write is the policy's.
+///
+/// A reference link, `[x][ref]`, holds no destination of its own; the
+/// definition it goes through, `[ref]: old.md`, does. Rewriting that
+/// definition re-points every link through it at once.
+fn repath(content: &str, links: &[Link], new_path: impl Fn(&Written) -> Option<String>) -> String {
     let mut spans = link_spans(links);
     let referenced: HashSet<&str> = links
         .iter()
@@ -145,61 +426,68 @@ fn rewrite(
         );
     }
 
-    splice(content, spans, |span, kind| {
+    // A link in a property sits inside a YAML scalar, and the new path has
+    // to be written the way that scalar is quoted.
+    let properties = turbovault_parser::frontmatter_block(content)
+        .filter(|block| block.format == turbovault_parser::FrontmatterFormat::Yaml)
+        .map(|block| block.content);
+    let quoting_at = |start: usize| match &properties {
+        Some(yaml) if yaml.contains(&start) => {
+            Quoting::at(&content[yaml.clone()], start - yaml.start)
+        }
+        _ => Quoting::None,
+    };
+    let edit = |span: &str, start: usize, kind: Span| {
+        let quoting = quoting_at(start);
         if kind == Span::Destination {
-            return rewrite_destination(span, source_vault_path, &old_parts, &new_path);
+            return repath_destination(span, quoting, &new_path);
         }
         let Some((open, inner)) = open_bracket(span) else {
-            return rewrite_markdown_link(span, source_vault_path, &old_parts, &new_path);
+            let (start, end) = markdown_destination(span)?;
+            let destination = repath_destination(&span[start..end], quoting, &new_path)?;
+            return Some(format!("{}{destination}{}", &span[..start], &span[end..]));
         };
         let inner = inner.strip_suffix("]]")?;
         let path_end = path_end(inner);
-        let path = &inner[..path_end];
-        let parts = normalize_link_target(path)?;
-
-        let replacement = if parts.len() == 1 && Some(&parts[0]) == old_parts.last() {
-            new_base.clone()
-        } else if parts.len() > 1 && old_parts.ends_with(&parts) {
-            let root = if path.starts_with('/') { "/" } else { "" };
-            format!("{root}{new_path}")
-        } else {
-            return None;
-        };
-        let extension = if has_md_extension(path.trim_end()) {
-            ".md"
-        } else {
-            ""
-        };
+        let path = new_path(&Written {
+            path: &inner[..path_end],
+            markdown: false,
+        })?;
         Some(format!(
-            "{open}{replacement}{extension}{}]]",
+            "{open}{}{}]]",
+            quoting.escape(path),
             &inner[path_end..]
         ))
-    })
+    };
+
+    let rewritten = splice(content, spans.clone(), edit);
+    // The quoting above is read off the text, not parsed. Should a rewrite
+    // ever leave properties that parsed unreadable, the links in them stay
+    // as they were: a stale link is one broken link, and broken YAML costs
+    // the note every property and tag it has.
+    let Some(yaml) = &properties else {
+        return rewritten;
+    };
+    let parses = |note: &str| {
+        turbovault_parser::frontmatter_block(note).is_none_or(|block| {
+            turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(&note[block.content])
+                .is_ok()
+        })
+    };
+    if parses(&rewritten) || !parses(content) {
+        return rewritten;
+    }
+    spans.retain(|(span, _)| !yaml.contains(&span.start));
+    splice(content, spans, edit)
 }
 
-/// Re-point a Markdown link span, `[text](destination "title")`, from the
-/// note `old_parts` names to `new_path` (a vault path without `.md`), keeping
-/// the form it was written in. `None` leaves the span as it is.
-fn rewrite_markdown_link(
-    span: &str,
-    source_vault_path: Option<&str>,
-    old_parts: &[String],
-    new_path: &str,
-) -> Option<String> {
-    let (start, end) = markdown_destination(span)?;
-    let destination =
-        rewrite_destination(&span[start..end], source_vault_path, old_parts, new_path)?;
-    Some(format!("{}{destination}{}", &span[..start], &span[end..]))
-}
-
-/// Re-point a Markdown link destination as written, `old.md`,
-/// `My%20Old.md#Part` or `<My Old.md>`, the way [`rewrite_markdown_link`]
-/// does. `None` leaves it as it is.
-fn rewrite_destination(
+/// [`repath`] for a Markdown link destination as written: `old.md`,
+/// `My%20Old.md#Part` or `<My Old.md>`. The new path is escaped the way the
+/// old one was, and a fragment is kept as written.
+fn repath_destination(
     destination: &str,
-    source_vault_path: Option<&str>,
-    old_parts: &[String],
-    new_path: &str,
+    quoting: Quoting,
+    new_path: &impl Fn(&Written) -> Option<String>,
 ) -> Option<String> {
     let (angled, written) = match destination.strip_prefix('<') {
         Some(inner) => (true, inner.strip_suffix('>')?),
@@ -213,7 +501,165 @@ fn rewrite_destination(
         markdown_link_target(written_path)
     };
 
-    let parts = normalize_link_target(&path)?;
+    let new_destination = new_path(&Written {
+        path: &path,
+        markdown: true,
+    })?;
+    Some(if angled {
+        format!("<{}{fragment}>", quoting.escape(new_destination))
+    } else {
+        format!(
+            "{}{fragment}",
+            quoting.escape(markdown_link_path(&new_destination))
+        )
+    })
+}
+
+/// How the YAML scalar a link sits in is quoted, which decides how text
+/// written into it has to be escaped. A new note name holding the quote
+/// character would otherwise end the scalar early, and the note's whole
+/// front matter would stop parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quoting {
+    /// Not in front matter, or in a plain or block scalar, where text is
+    /// written as it is.
+    None,
+    /// In a single-quoted scalar, where `'` is written `''`.
+    Single,
+    /// In a double-quoted scalar, where `"` and `\` take a backslash.
+    Double,
+}
+
+impl Quoting {
+    /// `text`, as this kind of scalar writes it.
+    fn escape(self, text: String) -> String {
+        match self {
+            Quoting::None => text,
+            Quoting::Single => text.replace('\'', "''"),
+            Quoting::Double => text.replace('\\', "\\\\").replace('"', "\\\""),
+        }
+    }
+
+    /// The quoting of the scalar holding byte `at` of `yaml`, the text of a
+    /// YAML front matter block.
+    ///
+    /// This reads only as much YAML as that takes: where a quoted scalar
+    /// opens and closes, comments, and block scalars (`|`, `>`), whose text
+    /// is literal. A quote opens a scalar only where a value can start, so
+    /// the apostrophe in `title: Parent's notes` is text.
+    fn at(yaml: &str, at: usize) -> Self {
+        let mut quoting = Quoting::None;
+        // The indentation of the line that opened a block scalar, inside one.
+        let mut block: Option<usize> = None;
+        let mut line_start = 0;
+        for line in yaml.split_inclusive('\n') {
+            let text = line.trim_end_matches(['\n', '\r']);
+            let indent = text.len() - text.trim_start_matches(' ').len();
+            if quoting == Quoting::None
+                && let Some(parent) = block
+            {
+                if text.trim().is_empty() || indent > parent {
+                    if at < line_start + line.len() {
+                        return Quoting::None;
+                    }
+                    line_start += line.len();
+                    continue;
+                }
+                block = None;
+            }
+
+            let mut value_start = true;
+            let mut chars = text.char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if line_start + i >= at {
+                    return quoting;
+                }
+                let next = chars.peek().map(|&(_, next)| next);
+                match quoting {
+                    Quoting::Single if c == '\'' && next == Some('\'') => {
+                        chars.next();
+                    }
+                    Quoting::Single if c == '\'' => quoting = Quoting::None,
+                    Quoting::Double if c == '\\' => {
+                        chars.next();
+                    }
+                    Quoting::Double if c == '"' => quoting = Quoting::None,
+                    Quoting::Single | Quoting::Double => {}
+                    Quoting::None => match c {
+                        '\'' if value_start => quoting = Quoting::Single,
+                        '"' if value_start => quoting = Quoting::Double,
+                        '|' | '>' if value_start && opens_block_scalar(&text[i..]) => {
+                            block = Some(indent);
+                            break;
+                        }
+                        // A comment runs to the end of the line.
+                        '#' if i == 0 || text[..i].ends_with([' ', '\t']) => break,
+                        ' ' | '\t' => {}
+                        ',' | '[' | '{' => value_start = true,
+                        ':' | '-' | '?' if next.is_none_or(|next| next == ' ' || next == '\t') => {
+                            value_start = true
+                        }
+                        _ => value_start = false,
+                    },
+                }
+            }
+            line_start += line.len();
+            if at < line_start {
+                return quoting;
+            }
+        }
+        quoting
+    }
+}
+
+/// Whether `rest`, from a `|` or `>` to the end of its line, is a block
+/// scalar header: the indicator, an optional chomping sign and indentation
+/// digit in either order, then nothing but a comment.
+fn opens_block_scalar(rest: &str) -> bool {
+    let header = rest[1..].split(" #").next().unwrap_or_default().trim();
+    header.len() <= 2
+        && header
+            .chars()
+            .all(|c| c == '+' || c == '-' || c.is_ascii_digit())
+}
+
+/// The path a link that names the note `old_parts` takes once the note is at
+/// `new_path` (a vault path without `.md`), in the form it was written in.
+/// `None` for a link that names another note, and for a relative Markdown
+/// link when the folder it is relative to (`source_dir`) isn't known.
+///
+/// A link by name alone stays one only while `name_reaches_it` (see
+/// [`Moved::name_reaches_it`]); otherwise it takes the vault path.
+fn moved_path(
+    written: &Written,
+    source_dir: Option<&[&str]>,
+    old_parts: &[String],
+    new_path: &str,
+    name_reaches_it: bool,
+) -> Option<String> {
+    moved_path_between(
+        written,
+        source_dir,
+        source_dir,
+        old_parts,
+        new_path,
+        name_reaches_it,
+    )
+}
+
+/// [`moved_path`] for a link in a note that is itself moving: the link was
+/// written to be read from `read_dir`, and is rewritten to be read from
+/// `write_dir`. For every other note the two are the same folder.
+fn moved_path_between(
+    written: &Written,
+    read_dir: Option<&[&str]>,
+    write_dir: Option<&[&str]>,
+    old_parts: &[String],
+    new_path: &str,
+    name_reaches_it: bool,
+) -> Option<String> {
+    let path = written.path;
+    let parts = normalize_link_target(path)?;
     let names_old = if parts.len() == 1 {
         old_parts.last() == parts.first()
     } else {
@@ -222,66 +668,76 @@ fn rewrite_destination(
     if !names_old {
         return None;
     }
-
     let extension = if has_md_extension(path.trim_end()) {
         ".md"
     } else {
         ""
     };
-    let source_dir: Option<Vec<&str>> = source_vault_path.map(|source| {
-        let mut dir: Vec<&str> = source.split('/').filter(|s| !s.is_empty()).collect();
-        dir.pop();
-        dir
-    });
-    let dotted = path.starts_with("./") || path.starts_with("../");
-    let from_source = source_dir
-        .as_deref()
-        .is_some_and(|dir| resolve_from(dir, &path) == old_parts);
+    let by_name = if name_reaches_it {
+        basename(new_path)
+    } else {
+        new_path
+    };
 
-    let new_destination = if path.starts_with('/') {
+    if !written.markdown {
+        return Some(if parts.len() == 1 {
+            format!("{by_name}{extension}")
+        } else {
+            let root = if path.starts_with('/') { "/" } else { "" };
+            format!("{root}{new_path}{extension}")
+        });
+    }
+
+    let dotted = path.starts_with("./") || path.starts_with("../");
+    let from_source = read_dir.is_some_and(|dir| resolve_from(dir, path) == old_parts);
+    Some(if path.starts_with('/') {
         format!("/{new_path}{extension}")
     } else if dotted || (parts.len() > 1 && from_source) {
-        let relative = relative_path(source_dir.as_deref()?, &format!("{new_path}{extension}"));
+        let relative = relative_path(write_dir?, &format!("{new_path}{extension}"));
         if path.starts_with("./") && !relative.starts_with("../") {
             format!("./{relative}")
         } else {
             relative
         }
     } else if parts.len() == 1 {
-        format!("{}{extension}", basename(new_path))
+        format!("{by_name}{extension}")
     } else {
         format!("{new_path}{extension}")
-    };
-
-    Some(if angled {
-        format!("<{new_destination}{fragment}>")
-    } else {
-        format!("{}{fragment}", markdown_link_path(&new_destination))
     })
 }
 
-/// Whether `link` is a reference link, `[x][ref]`, `[ref][]` or `[ref]`,
-/// whose destination is in a definition rather than in its span.
+/// Whether `link` is a reference link, `[x][ref]`, `[ref][]` or `[ref]`
+/// (or the same with a `!`, an embed), whose destination is in a definition
+/// rather than in its span.
 fn is_reference_link(content: &str, link: &Link) -> bool {
     let end = link.position.offset + link.position.length;
     content.get(link.position.offset..end).is_some_and(|span| {
-        span.starts_with('[')
+        is_markdown_link(span)
             && open_bracket(span).is_none()
             && markdown_destination(span).is_none()
     })
 }
 
+/// Whether `span` is written as a Markdown link, `[text]...`, or as a
+/// Markdown-style embed, `![alt]...`.
+fn is_markdown_link(span: &str) -> bool {
+    span.strip_prefix('!').unwrap_or(span).starts_with('[')
+}
+
 /// Byte range of the destination in a Markdown link span, angle brackets
-/// included: the `x.md` of `[text](x.md "title")`. `None` for a span with no
-/// inline destination, such as a reference link `[text][ref]`.
+/// included: the `x.md` of `[text](x.md "title")`, or of the embed
+/// `![alt](x.md)`. `None` for a span with no inline destination, such as a
+/// reference link `[text][ref]`.
 fn markdown_destination(span: &str) -> Option<(usize, usize)> {
+    // An embed is a link with a `!` in front.
+    let embed = usize::from(span.starts_with('!'));
     let bytes = span.as_bytes();
-    if bytes.first() != Some(&b'[') {
+    if bytes.get(embed) != Some(&b'[') {
         return None;
     }
     // The link text's closing bracket, past any nested or escaped ones.
     let mut depth = 0usize;
-    let mut i = 0;
+    let mut i = embed;
     let text_end = loop {
         match bytes.get(i)? {
             b'\\' => i += 1,
@@ -310,17 +766,19 @@ fn markdown_destination(span: &str) -> Option<(usize, usize)> {
 /// The note `path` names when read from the folder `dir`, as the lowercased,
 /// `.md`-stripped components [`parts_of`] gives a vault path.
 fn resolve_from(dir: &[&str], path: &str) -> Vec<String> {
-    let mut resolved: Vec<&str> = dir.to_vec();
+    // `dir` holds a vault path's names and `path` is a link's, which keeps a
+    // `#` in a name escaped. The folder's names are escaped to match.
+    let mut resolved: Vec<String> = dir.iter().map(|name| escape_link_path(name)).collect();
     for segment in path.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
                 resolved.pop();
             }
-            segment => resolved.push(segment),
+            segment => resolved.push(segment.to_string()),
         }
     }
-    parts_of(&resolved.join("/"))
+    normalize_link_target(&strip_md(&resolved.join("/"))).unwrap_or_default()
 }
 
 /// `target` (a vault path) as a path relative to the folder `dir`.
@@ -340,10 +798,11 @@ pub fn wrap_links_as_stale(content: &str, links: &[Link]) -> String {
         content.get(span.clone()).is_some()
             && !(content[..span.start].ends_with("~~") && content[span.end..].starts_with("~~"))
     });
-    splice(content, spans, |span, _| {
+    splice(content, spans, |span, _, _| {
         // A wikilink, embed or Markdown link of any form starts with a
-        // bracket; anything else is not a span the parser reported as a link.
-        if !span.starts_with('[') && open_bracket(span).is_none() {
+        // bracket, after the `!` of an embed; anything else is not a span
+        // the parser reported as a link.
+        if !is_markdown_link(span) {
             return None;
         }
         Some(format!("~~{span}~~"))
@@ -385,14 +844,15 @@ fn link_spans(links: &[Link]) -> Vec<(Range<usize>, Span)> {
         .collect()
 }
 
-/// Replace each span with `edit(text, kind)`, where it returns one. Spans
+/// Replace each span with `edit(text, start, kind)`, where it returns one
+/// (`start` is the span's byte offset in `content`). Spans
 /// are applied back to front so earlier offsets stay valid; a span that is
 /// not text of `content`, or that overlaps one already edited, is skipped
 /// rather than trusted.
 fn splice(
     content: &str,
     mut spans: Vec<(Range<usize>, Span)>,
-    edit: impl Fn(&str, Span) -> Option<String>,
+    edit: impl Fn(&str, usize, Span) -> Option<String>,
 ) -> String {
     spans.retain(|(span, _)| content.get(span.clone()).is_some());
     spans.sort_unstable_by_key(|(span, kind)| (span.start, span.end, *kind));
@@ -404,7 +864,7 @@ fn splice(
         if span.end > floor {
             continue;
         }
-        if let Some(replacement) = edit(&content[span.clone()], kind) {
+        if let Some(replacement) = edit(&content[span.clone()], span.start, kind) {
             floor = span.start;
             out.replace_range(span, &replacement);
         }
@@ -435,7 +895,9 @@ fn path_end(inner: &str) -> usize {
 /// A vault path as the lowercased, `.md`-stripped components the link graph
 /// resolves against.
 fn parts_of(vault_path: &str) -> Vec<String> {
-    normalize_link_target(&strip_md(vault_path)).unwrap_or_default()
+    // A `#` in a vault path is part of a name. Escaped, it isn't read as
+    // the start of a link's fragment.
+    normalize_link_target(&escape_link_path(&strip_md(vault_path))).unwrap_or_default()
 }
 
 fn has_md_extension(p: &str) -> bool {
@@ -703,6 +1165,250 @@ mod tests {
         assert_eq!(out, original);
     }
 
+    // ==================== Markdown images ====================
+
+    #[test]
+    fn markdown_images_are_rewritten_like_links() {
+        let content = "![d](assets/diagram.svg) ![d](<assets/diagram.svg> \"t\") ![r][i] [![d](diagram.svg)](https://example.com)\n\n[i]: ./assets/diagram.svg\n";
+        assert_eq!(
+            move_from(
+                "index.md",
+                content,
+                "assets/diagram.svg",
+                "assets/flow chart.svg"
+            ),
+            "![d](assets/flow%20chart.svg) ![d](<assets/flow chart.svg> \"t\") ![r][i] [![d](flow%20chart.svg)](https://example.com)\n\n[i]: ./assets/flow%20chart.svg\n"
+        );
+    }
+
+    #[test]
+    fn wrap_stale_markdown_image() {
+        let out = wrap_wikilinks_as_stale("![x](old.md) and `![x](old.md)`", "old.md");
+        assert_eq!(out, "~~![x](old.md)~~ and `![x](old.md)`");
+    }
+
+    // ==================== A name another note answers to ====================
+
+    #[test]
+    fn a_link_by_name_takes_the_vault_path_when_the_name_is_not_the_notes_alone() {
+        let content = "[[notes]] [[notes#Part|shown]] ![[notes.md]] [n](notes.md) [p](B/notes.md) [[B/notes]]";
+        let links = links_in(content);
+        let moved = |name_reaches_it| Moved {
+            old: "Projects/B/notes.md",
+            new: "Projects/B/README.md",
+            name_reaches_it,
+        };
+        assert_eq!(
+            rewrite_links_to_moved("index.md", content, &links, &moved(true)),
+            "[[README]] [[README#Part|shown]] ![[README.md]] [n](README.md) [p](Projects/B/README.md) [[Projects/B/README]]"
+        );
+        assert_eq!(
+            rewrite_links_to_moved("index.md", content, &links, &moved(false)),
+            "[[Projects/B/README]] [[Projects/B/README#Part|shown]] ![[Projects/B/README.md]] [n](Projects/B/README.md) [p](Projects/B/README.md) [[Projects/B/README]]"
+        );
+    }
+
+    // ==================== A moved note's own links ====================
+
+    /// `rewrite_own_links` for a vault of `notes` (vault paths), where a
+    /// name means the note of that name and a path the note at that path.
+    fn own_links(content: &str, old: &str, new: &str, notes: &[&str]) -> String {
+        let resolve = |from: &str, moved_to: Option<&str>, target: &str| -> Option<String> {
+            let path = target.trim_start_matches('/');
+            let dotted = is_dotted(path);
+            let wanted = if dotted {
+                from_folder(&folder_of(from), path)?
+            } else {
+                path.to_string()
+            };
+            let wanted = strip_md(&wanted).to_lowercase();
+            notes
+                .iter()
+                .map(|note| match moved_to {
+                    Some(to) if *note == old => to,
+                    _ => note,
+                })
+                .find(|note| {
+                    let note = strip_md(note).to_lowercase();
+                    if dotted || wanted.contains('/') {
+                        note == wanted
+                    } else {
+                        basename(&note) == wanted
+                    }
+                })
+                .map(|note| note.to_string())
+        };
+        rewrite_own_links(
+            content,
+            &OwnLinks {
+                moved: Moved {
+                    old,
+                    new,
+                    name_reaches_it: true,
+                },
+                before: &|target| resolve(old, None, target),
+                after: &|target| resolve(new, Some(new), target),
+                exists: &|path| notes.contains(&path),
+            },
+        )
+    }
+
+    #[test]
+    fn a_moved_notes_links_to_itself_take_its_new_name() {
+        let content =
+            "See [[old#Part]], [[wiki/old|me]], [above](old.md#Part) and [here](./old.md).";
+        assert_eq!(
+            own_links(content, "wiki/old.md", "wiki/new.md", &["wiki/old.md"]),
+            "See [[new#Part]], [[wiki/new|me]], [above](new.md#Part) and [here](./new.md)."
+        );
+        assert_eq!(
+            own_links(
+                content,
+                "wiki/old.md",
+                "archive/2024/new.md",
+                &["wiki/old.md"]
+            ),
+            "See [[new#Part]], [[archive/2024/new|me]], [above](new.md#Part) and [here](./new.md)."
+        );
+    }
+
+    #[test]
+    fn a_moved_notes_relative_links_are_written_from_its_new_folder() {
+        let notes = [
+            "wiki/old.md",
+            "wiki/sib.md",
+            "top.md",
+            "wiki/sub/deep.md",
+            "other/far.md",
+        ];
+        let content = "[s](./sib.md) [p](../top.md) [c](sub/deep.md#Part) [v](other/far.md) [n](sib.md) [[sib]] [[../top]]";
+        assert_eq!(
+            own_links(content, "wiki/old.md", "archive/2024/new.md", &notes),
+            "[s](../../wiki/sib.md) [p](../../top.md) [c](../../wiki/sub/deep.md#Part) [v](other/far.md) [n](sib.md) [[sib]] [[../../top]]"
+        );
+        // Up a folder: the paths get shorter, and `./` stays where it was.
+        assert_eq!(
+            own_links(content, "wiki/old.md", "new.md", &notes),
+            "[s](./wiki/sib.md) [p](top.md) [c](wiki/sub/deep.md#Part) [v](other/far.md) [n](sib.md) [[sib]] [[top]]"
+        );
+        // A rename in place moves no relative link.
+        assert_eq!(
+            own_links(content, "wiki/old.md", "wiki/new.md", &notes),
+            content
+        );
+    }
+
+    #[test]
+    fn folder_relative_candidates_are_markdown_paths_with_folders() {
+        let content = "[a](sub/deep.md#Part) [b](My%20Dir/x.md) [c](./sib.md) [d](sib.md) [[sub/wiki]] [e](/root/x.md)";
+        assert_eq!(
+            folder_relative_candidates(content, "wiki/old.md"),
+            ["wiki/sub/deep.md", "wiki/My Dir/x.md"]
+        );
+    }
+
+    // ==================== Links in properties ====================
+
+    #[test]
+    fn a_new_name_is_escaped_for_the_scalar_it_is_written_into() {
+        let content = "---\nup: '[[Parent]]'\nsee: \"[[Parent|shown]]\"\nsource: \"[Paper](Parent.md)\"\nplain: [[Parent]]\nnote: |\n  Text with '[[Parent]]' in it.\n---\nBody [[Parent]]\n";
+        assert_eq!(
+            move_from("child.md", content, "Parent.md", "Parent's \"big\" plan.md"),
+            "---\nup: '[[Parent''s \"big\" plan]]'\nsee: \"[[Parent's \\\"big\\\" plan|shown]]\"\nsource: \"[Paper](Parent's%20\\\"big\\\"%20plan.md)\"\nplain: [[Parent's \"big\" plan]]\nnote: |\n  Text with '[[Parent's \"big\" plan]]' in it.\n---\nBody [[Parent's \"big\" plan]]\n"
+        );
+    }
+
+    #[test]
+    fn rewritten_properties_still_parse() {
+        for (property, new_name) in [
+            ("up: '[[Parent]]'", "Parent's notes.md"),
+            ("up: \"[[Parent]]\"", "The \"big\" plan.md"),
+            ("up: \"[[Parent]]\"", "Back\\slash.md"),
+            (
+                "related:\n  - '[[Parent]]'\n  - \"[[Parent#Part]]\"",
+                "It's \"quoted\".md",
+            ),
+            (
+                "related: ['[[Parent]]', \"[[Parent]]\"]",
+                "It's \"quoted\".md",
+            ),
+        ] {
+            let content = format!("---\ntags: [project]\n{property}\n---\n# Child\n");
+            let rewritten = move_from("child.md", &content, "Parent.md", new_name);
+            assert_ne!(rewritten, content, "{property}");
+            let block = turbovault_parser::frontmatter_block(&rewritten).unwrap();
+            let parsed: serde_json::Value =
+                turbovault_parser::parse_frontmatter_yaml(&rewritten[block.content])
+                    .unwrap_or_else(|error| panic!("{rewritten}: {error}"));
+            assert_eq!(
+                parsed["tags"],
+                serde_json::json!(["project"]),
+                "{rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoting_follows_yaml_scalars() {
+        let yaml = "a: 'one'' two'\nb: \"x \\\" y\"\nc: it's plain # 'comment'\nd: >-\n  'folded'\ne: 'multi\n  line'\n";
+        let at = |needle: &str| Quoting::at(yaml, yaml.find(needle).unwrap());
+        assert_eq!(at("two"), Quoting::Single);
+        assert_eq!(at("y\""), Quoting::Double);
+        assert_eq!(at("plain"), Quoting::None);
+        assert_eq!(at("comment"), Quoting::None);
+        assert_eq!(at("folded"), Quoting::None);
+        assert_eq!(at("line"), Quoting::Single);
+        assert_eq!(at("e:"), Quoting::None);
+    }
+
+    // ==================== retarget_links ====================
+
+    #[test]
+    fn retarget_changes_links_and_nothing_else() {
+        let note = "\
+---
+title: Planning notes
+---
+# Planning
+
+See [[Plan]] and [[Plan|the plan]]. The Plan is due Friday.
+A different note: [[Planning Poker]].
+
+```sh
+cp Plan.md backup/
+```
+";
+        let expected = note
+            .replace("[[Plan]]", "[[Roadmap]]")
+            .replace("[[Plan|the plan]]", "[[Roadmap|the plan]]");
+        assert_eq!(retarget_links(note, "Plan", "Roadmap"), expected);
+    }
+
+    #[test]
+    fn retarget_keeps_each_links_form() {
+        let note =
+            "![[plan#Goals]] [a](Plan.md) [b](./plan.md#Goals) [c](<Plan.md> \"t\") [[PLAN.md]]";
+        assert_eq!(
+            retarget_links(note, "Plan", "Road Map"),
+            "![[Road Map#Goals]] [a](Road%20Map.md) [b](Road%20Map.md#Goals) [c](<Road Map.md> \"t\") [[Road Map.md]]"
+        );
+    }
+
+    #[test]
+    fn retarget_takes_the_target_as_written() {
+        // `wiki/Plan` and `../Plan` are other paths than `Plan`, and may be
+        // other notes.
+        let note = "[[Plan]] [[wiki/Plan]] [x](../Plan.md) [y][r]\n\n[r]: Plan.md\n";
+        assert_eq!(
+            retarget_links(note, "Plan.md", "Archive/Roadmap"),
+            "[[Archive/Roadmap]] [[wiki/Plan]] [x](../Plan.md) [y][r]\n\n[r]: Archive/Roadmap.md\n"
+        );
+        assert_eq!(
+            retarget_links(note, "wiki/Plan", "Roadmap"),
+            "[[Plan]] [[Roadmap]] [x](../Plan.md) [y][r]\n\n[r]: Plan.md\n"
+        );
+    }
+
     // ==================== Markdown links ====================
 
     /// `rewrite_links_from` over every link `links_in` finds, the way the move
@@ -826,6 +1532,51 @@ mod tests {
         assert_eq!(
             move_from("index.md", content, "old.md", "new.md"),
             "[[new]]\n\n[old]: https://example.com\n"
+        );
+    }
+
+    /// A Markdown-style embed, `![alt](old.md)`, is a link to the note it
+    /// embeds, so a move re-points it in the form it was written in.
+    #[test]
+    fn markdown_style_embed_keeps_its_form() {
+        let content = "![a](old.md) ![](wiki/old.md#Part) ![c](<old.md> \"Title\") ![[old]]";
+        assert_eq!(
+            move_from("index.md", content, "wiki/old.md", "archive/My New.md"),
+            "![a](My%20New.md) ![](archive/My%20New.md#Part) ![c](<My New.md> \"Title\") ![[My New]]"
+        );
+        assert_eq!(
+            move_from(
+                "wiki/index.md",
+                "![a](../wiki/old.md)",
+                "wiki/old.md",
+                "archive/new.md"
+            ),
+            "![a](../archive/new.md)"
+        );
+    }
+
+    #[test]
+    fn markdown_style_embed_is_rewritten_through_its_definition() {
+        let content = "![Full][r], ![r][] and ![r].\n\n[r]: wiki/old.md\n";
+        assert_eq!(
+            move_from("index.md", content, "wiki/old.md", "archive/new.md"),
+            "![Full][r], ![r][] and ![r].\n\n[r]: archive/new.md\n"
+        );
+    }
+
+    #[test]
+    fn other_images_are_left_alone() {
+        let content = "![web](https://example.com/old.md) ![other](other.png) ![old](old.png)";
+        assert_eq!(move_from("index.md", content, "old.md", "new.md"), content);
+    }
+
+    #[test]
+    fn wrap_stale_markdown_style_embed() {
+        let out =
+            wrap_wikilinks_as_stale("![x](old.md) ![r][] ![[old]]\n\n[r]: old.md\n", "old.md");
+        assert_eq!(
+            out,
+            "~~![x](old.md)~~ ~~![r][]~~ ~~![[old]]~~\n\n[r]: old.md\n"
         );
     }
 

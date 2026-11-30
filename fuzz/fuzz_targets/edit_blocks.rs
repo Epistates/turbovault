@@ -1,5 +1,6 @@
 //! The SEARCH/REPLACE edit engine an LLM drives with `edit_note`: parsing the
-//! blocks and applying them, fuzzy matching included, to a note.
+//! blocks and applying them to a note, the closest-passage search for a block
+//! that misses and the diff of the result included.
 //!
 //! Input is the note, a NUL byte, then the edit text.
 #![no_main]

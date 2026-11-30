@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
-use turbovault_tools::SearchResultInfo;
+use turbovault_tools::SearchMatch;
 
 use super::super::*;
 
@@ -24,8 +24,8 @@ impl Deref for DiscoveryProvider {
     }
 }
 
-/// One ranked note, as the search tools return it. Concise leaves out the
-/// fields marked below; the rest are always there.
+/// One note a search found, as the search tool returns it. Concise leaves
+/// out the fields marked below; the rest are there whenever they apply.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct SearchHit {
     path: String,
@@ -33,8 +33,23 @@ struct SearchHit {
     /// The first 200 characters of the note. Omitted when concise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preview: Option<String>,
+    /// Relevance from 0.0 to 1.0, highest first. 0.0 for every result when
+    /// the search had no query to rank by and lists its matches in path
+    /// order.
     score: f64,
+    /// The passage of the note that best matches the query, as written,
+    /// with `...` where it was cut inside a line. The note's opening line
+    /// when no word of the query is in its text (its name or a tag matched).
     snippet: String,
+    /// The line of the note the snippet starts on, counting from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+    /// The heading the match is under, without its `#` markers: what
+    /// read_note takes as `heading_equals`. Absent above the first heading
+    /// and in the properties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heading: Option<String>,
+    /// The note's tags, from its properties and its text.
     tags: Vec<String>,
     /// Omitted when concise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,14 +64,17 @@ struct SearchHit {
 }
 
 impl SearchHit {
-    fn new(result: SearchResultInfo, concise: bool) -> Self {
+    fn new(found: SearchMatch, concise: bool) -> Self {
         let detail = !concise;
+        let result = found.result;
         Self {
             path: result.path,
             title: result.title,
             preview: detail.then_some(result.preview),
             score: result.score,
             snippet: result.snippet,
+            line: found.line,
+            heading: found.heading,
             tags: result.tags,
             outgoing_links: detail.then_some(result.outgoing_links),
             backlink_count: result.backlink_count,
@@ -64,21 +82,6 @@ impl SearchHit {
             char_count: detail.then_some(result.char_count),
         }
     }
-}
-
-/// The results tantivy ranked, cut to the page asked for.
-fn ranked_page(
-    request: &PageRequest,
-    results: Vec<SearchResultInfo>,
-    response_format: Option<ResponseFormat>,
-) -> (Vec<SearchHit>, Page) {
-    let concise = ResponseFormat::is_concise(response_format);
-    let (results, page) = request.slice_ranked(results);
-    let hits = results
-        .into_iter()
-        .map(|result| SearchHit::new(result, concise))
-        .collect();
-    (hits, page)
 }
 
 /// What `inspect_frontmatter` returns. Only its schema is used: the SQL
@@ -130,9 +133,9 @@ struct SqlQueryResult {
 impl DiscoveryProvider {
     // ==================== Search (LLM Discovery) ====================
 
-    /// Search the vault by keyword, tag, frontmatter or content resemblance.
+    /// Search the vault by keyword, tag, folder, frontmatter or resemblance.
     #[tool(
-        description = "Find notes, ranked by relevance (BM25). Give `query` for keywords, narrow with `tags`, `frontmatter_filters` and `exclude_paths`, or give only filters to list every note that matches them. With `related_to` instead, find notes whose content resembles that note's. Each result has the path, title, a snippet, tags and links. For conditions, joins or aggregates over frontmatter use query_frontmatter_sql; for meaning rather than words, find_similar.",
+        description = "Find notes, best match first (BM25). `query` words are matched in each note's names (title, file name, aliases), text, tags and property values, in any letter case and whatever their endings (`plans` finds `plan`), and the note named for them ranks first. Narrow with `tags`, `paths`, `exclude_paths` and `frontmatter_filters`, or give only filters to list every note they match, in path order. With `related_to` instead, find the notes that share the most distinctive words with that note. Each result has the passage that matched (`snippet`), the `line` it starts on and the `heading` it is under; `meta.pagination.total` counts every match. A plain query that matches nothing is retried with words one typo away, and a warning names them. For conditions or aggregates over frontmatter use query_frontmatter_sql; to rank notes by shared wording, find_similar.",
         title = "Search Notes",
         tags = ["read", "search"],
         read_only = true,
@@ -147,43 +150,48 @@ impl DiscoveryProvider {
     async fn search(
         &self,
         #[description(
-            "Words to search for, in tantivy query syntax: `\"exact phrase\"`, `+required`, `-excluded`, `title:word`. Omit (or `*`) to match every note and rank by the filters alone."
+            "Words to search for. Any of them matches, and a note with more of them, or with them side by side, ranks higher. Tantivy query syntax narrows it: `\"exact phrase\"`, `+required`, `-excluded`, and `title:word`, `content:word` or `tags:word` to look in one place. Omit (or `*`) to match every note and list by the filters alone."
         )]
         query: Option<String>,
         #[description(
-            "Only notes carrying all of these tags, without `#`, such as `[\"project\", \"active\"]`."
+            "Only notes carrying all of these tags, such as `[\"project\", \"active\"]`. A tag matches in any letter case, with or without `#`, whether it is in the note's properties or its text, and matches the tags nested under it: `project` finds `project/web`."
         )]
         tags: Option<Vec<String>>,
         #[description(
-            "Only notes whose frontmatter matches every filter. Each filter is `{key, value}` and matches when the value contains `value`, such as `{\"key\": \"status\", \"value\": \"draft\"}`."
+            "Only notes whose frontmatter matches every filter. Each filter is `{key, value}` and matches when the property `key` holds every word of `value`, in any letter case, such as `{\"key\": \"status\", \"value\": \"draft\"}`. An empty `value` matches any note that has the property."
         )]
         frontmatter_filters: Option<Vec<FrontmatterFilter>>,
         #[description(
-            "Leave out notes under these vault-relative folders or paths, such as `[\"archive/\", \"templates/\"]`."
+            "Only notes under these vault-relative folders, or at these exact paths, such as `[\"projects/\", \"people/Ada.md\"]`. With no query, this lists a folder."
+        )]
+        paths: Option<Vec<String>>,
+        #[description(
+            "Leave out notes under these vault-relative folders, or at these exact paths, such as `[\"archive/\", \"templates/\"]`."
         )]
         exclude_paths: Option<Vec<String>>,
         #[description(
-            "Vault-relative path of a note: find notes whose content resembles it, instead of searching by keyword. Not combined with the other filters."
+            "Vault-relative path of a note: find the notes that share the most distinctive words with it, instead of searching by keyword. Not combined with the query or the filters."
         )]
         related_to: Option<String>,
         #[description("Most results to return. Default 10, maximum 100.")] limit: Option<usize>,
         #[description(
-            "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call."
+            "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
         #[description(
-            "`detailed` (default) or `concise`. Concise leaves out each result's `preview`, `outgoing_links`, `word_count` and `char_count`, keeping the path, title, score, snippet, tags and backlink count."
+            "`detailed` (default) or `concise`. Concise leaves out each result's `preview`, `outgoing_links`, `word_count` and `char_count`, keeping the path, title, score, snippet, line, heading, tags and backlink count."
         )]
         response_format: Option<ResponseFormat>,
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let engine = self.get_search_engine(&vault_name, &manager).await?;
-        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS);
+        let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS)?;
 
-        let results = if let Some(path) = related_to {
+        let search_query = if let Some(path) = related_to {
             let filtered = query.is_some()
                 || tags.is_some()
                 || frontmatter_filters.is_some()
+                || paths.is_some()
                 || exclude_paths.is_some();
             if filtered {
                 return Err(McpError::invalid_params(
@@ -192,38 +200,49 @@ impl DiscoveryProvider {
                         .to_string(),
                 ));
             }
-            engine
-                .find_related(&path, request.fetch())
-                .await
-                .map_err(to_mcp_error)?
+            SearchQuery::related_to(path)
         } else {
-            let query = query
-                .filter(|query| !query.trim().is_empty())
-                .unwrap_or_else(|| "*".to_string());
-            let mut search_query = SearchQuery::new(query).limit(request.fetch());
+            let mut search_query = SearchQuery::new(query.unwrap_or_default());
             if let Some(tags) = tags {
                 search_query = search_query.with_tags(tags);
             }
             for filter in frontmatter_filters.into_iter().flatten() {
                 search_query = search_query.with_frontmatter(filter.key, filter.value);
             }
+            if let Some(paths) = paths {
+                search_query = search_query.in_paths(paths);
+            }
             if let Some(excludes) = exclude_paths {
                 search_query = search_query.exclude(excludes);
             }
-            // A page of none is known without asking tantivy.
-            if request.limit == 0 {
-                Vec::new()
-            } else {
-                engine
-                    .advanced_search(search_query)
-                    .await
-                    .map_err(to_mcp_error)?
-            }
+            search_query
         };
-        let (result_data, page) = ranked_page(&request, results, response_format);
+        let found = engine
+            .search_page(search_query.offset(request.offset).limit(request.limit))
+            .await
+            .map_err(to_mcp_error)?;
 
-        StandardResponse::new(vault_name, "search", result_data)
-            .with_page(page)
+        let page = request.page_of(found.matches.len(), found.total);
+        let concise = ResponseFormat::is_concise(response_format);
+        let hits: Vec<SearchHit> = found
+            .matches
+            .into_iter()
+            .map(|found| SearchHit::new(found, concise))
+            .collect();
+        let mut response = StandardResponse::new(vault_name, "search", hits).with_page(page);
+        for correction in found.corrections {
+            response = response.with_warning(format!(
+                "No note has \"{}\". Searched for {} instead",
+                correction.written,
+                correction
+                    .used
+                    .iter()
+                    .map(|word| format!("\"{word}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        response
             .with_next_steps(&["read_note", "find_similar"])
             .to_json()
     }
@@ -264,7 +283,7 @@ impl DiscoveryProvider {
 
     /// Execute SQL query against frontmatter
     #[tool(
-        description = "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
+        description = "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
         title = "Query Frontmatter with SQL",
         tags = ["read", "frontmatter", "sql"],
         read_only = true,

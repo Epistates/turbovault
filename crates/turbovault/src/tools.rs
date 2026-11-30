@@ -14,10 +14,11 @@ use turbovault_core::events::{VaultChange, VaultEventSink, WriteAttribution};
 use turbovault_core::prelude::MultiVaultManager;
 use turbovault_tools::{
     AnalysisTools, AuditTools, BatchOperation, BatchTools, CommitLocks, DiffTools, DuplicateTools,
-    ExportTools, FanoutInfo, FileTools, GitMergeStrategy, GraphTools, GroundingTools,
-    MetadataTools, OkfTools, QualityTools, RelationshipTools, SearchEngine, SearchQuery,
-    SearchTools, SimilarityEngine, SliceResult, SliceSpec, TemplateEngine, VaultLifecycleTools,
-    VaultRepo, VaultRootPolicy, ViewerTools, WriteMode, obsidian_uri, slice_content,
+    ExportTools, FanoutInfo, FileTools, GitHistoryTools, GitMergeStrategy, GraphTools,
+    GroundingTools, MetadataTools, OkfTools, QualityTools, RelationshipTools, SearchEngine,
+    SearchQuery, SearchTools, SimilarityEngine, SliceResult, SliceSpec, TemplateEngine,
+    VaultLifecycleTools, VaultRepo, VaultRootPolicy, ViewerTools, WriteMode, obsidian_uri,
+    slice_content,
 };
 use turbovault_vault::{ChangeListener, CommitOrigin, VaultManager};
 
@@ -60,7 +61,7 @@ fn to_mcp_error(e: Error) -> McpError {
     let category = e.category();
     let text = e.to_string();
     let message = match error_hint(&e) {
-        Some(hint) => format!("{text}. {hint}"),
+        Some(hint) => format!("{}. {hint}", text.trim_end_matches('.')),
         None => text,
     };
     let mut data = serde_json::json!({ "category": category_name(category) });
@@ -95,7 +96,11 @@ fn category_name(category: ErrorCategory) -> &'static str {
 
 /// What a caller can do about `error`, for the ones where that is known.
 fn error_hint(error: &Error) -> Option<String> {
-    if matches!(error, Error::OperationNotAllowed { .. }) {
+    // Only the allowed_operations refusal needs this. A vault's own rules
+    // (immutable folders, its conventions note) say what to do instead.
+    if let Error::OperationNotAllowed { reason } = error
+        && reason.contains("allowed_operations")
+    {
         return Some(
             "The vault's allowed_operations setting permits only the operations listed. The \
              server's operator can change it; until then, use another vault for this change"
@@ -120,13 +125,83 @@ fn error_hint(error: &Error) -> Option<String> {
         Error::FileTooLarge { .. } => {
             "The server's max_file_size setting caps what the note tools read and write"
         }
-        Error::ConcurrencyError { .. } => {
-            "The note changed since you read it. Read it again for its current hash, then retry \
-             with that hash as expected_hash"
-        }
+        Error::ConcurrencyError { reason } => conflict_hint(reason)?,
         _ => return None,
     };
     Some(hint.to_string())
+}
+
+/// The next step for a conflict, which depends on what it was. A reason that
+/// already says what to do with `expected_hash` gets nothing more.
+fn conflict_hint(reason: &str) -> Option<&'static str> {
+    if reason.contains("expected_hash") {
+        None
+    } else if reason.contains("already exists") {
+        Some(
+            "To replace it, read it first and pass its hash as expected_hash; otherwise choose \
+             another path",
+        )
+    } else if reason.contains("differs from HEAD") || reason.contains("staged changes") {
+        Some(
+            "Nothing was written. Retry once the vault's Git working tree matches its last \
+             commit",
+        )
+    } else {
+        Some(
+            "The note changed since you read it. Read it again for its current hash, then retry \
+             with that hash as expected_hash",
+        )
+    }
+}
+
+/// `text` with the Rust type names serde puts in a malformed argument's
+/// error written the way the tool's schema says them, such as "expected
+/// usize" as "expected a whole number".
+fn plain_type_names(text: &str) -> String {
+    const WHOLE: [&str; 10] = [
+        "usize", "u64", "u32", "u16", "u8", "isize", "i64", "i32", "i16", "i8",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("expected ") {
+        let (before, after) = rest.split_at(at + "expected ".len());
+        out.push_str(before);
+        let word_end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let word = &after[..word_end];
+        let (replacement, consumed) = if WHOLE.contains(&word) {
+            ("a whole number", word_end)
+        } else if word == "f64" || word == "f32" {
+            ("a number", word_end)
+        } else if word == "struct" || word == "enum" {
+            // `struct Name` or `enum Name`: the Rust type's name says nothing
+            // to a caller.
+            let name = &after[word_end..];
+            let name_len = name
+                .strip_prefix(' ')
+                .map(|name| {
+                    1 + name
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(name.len())
+                })
+                .unwrap_or(0);
+            (
+                if word == "struct" {
+                    "an object"
+                } else {
+                    "one of the documented values"
+                },
+                word_end + name_len,
+            )
+        } else {
+            ("", 0)
+        };
+        out.push_str(replacement);
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `text` with every path under one of `roots` written relative to it.
@@ -230,9 +305,11 @@ const MAX_RANKED_OFFSET: usize = 1000;
 /// `meta.pagination`. Every list-returning tool takes the same two inputs:
 /// `limit` (how many to return, capped per tool) and `offset` (how many to
 /// skip, default 0). `next_offset` is the `offset` that returns the next
-/// page, and is absent on the last one. `total` is absent where counting
-/// every match would cost what the tool exists to avoid, such as a ranked
-/// search.
+/// page. It is absent on the last one, and where a ranked list goes on past
+/// the furthest it can be paged ([`MAX_RANKED_OFFSET`]): `truncated` is true
+/// there, and a warning says so. `total` is absent where counting every
+/// match would cost what the tool exists to avoid, such as ranking a note
+/// against every other.
 #[derive(serde::Serialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
 struct Page {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +328,9 @@ struct Page {
 struct PageRequest {
     offset: usize,
     limit: usize,
+    /// Whether the source is ranked, and so can't be paged past
+    /// [`MAX_RANKED_OFFSET`].
+    ranked: bool,
 }
 
 impl PageRequest {
@@ -258,16 +338,36 @@ impl PageRequest {
         Self {
             offset: offset.unwrap_or(0),
             limit: clamp_count(limit, default, max),
+            ranked: false,
         }
     }
 
     /// A request against a ranked source, which has to produce every item
-    /// up to the end of the page: the offset stops at [`MAX_RANKED_OFFSET`]
-    /// so no request can make it rank without bound.
-    fn ranked(offset: Option<usize>, limit: Option<usize>, default: usize, max: usize) -> Self {
-        let mut request = Self::new(offset, limit, default, max);
-        request.offset = request.offset.min(MAX_RANKED_OFFSET);
-        request
+    /// up to the end of the page. The offset can be at most
+    /// [`MAX_RANKED_OFFSET`], so no request can make it rank without bound,
+    /// and one past that is refused.
+    ///
+    /// It used to be lowered to the maximum without a word, so offset 1050
+    /// returned the page for 1000 and a `next_offset` of 1050: a caller
+    /// following it got the same page for ever.
+    fn ranked(
+        offset: Option<usize>,
+        limit: Option<usize>,
+        default: usize,
+        max: usize,
+    ) -> McpResult<Self> {
+        let request = Self::new(offset, limit, default, max);
+        if request.offset > MAX_RANKED_OFFSET {
+            return Err(McpError::invalid_params(format!(
+                "offset {} is past the furthest this list can be paged, {MAX_RANKED_OFFSET}. \
+                 Narrow the request so what you are looking for comes nearer the top",
+                request.offset
+            )));
+        }
+        Ok(Self {
+            ranked: true,
+            ..request
+        })
     }
 
     /// How many leading items a ranked source must produce to fill this
@@ -294,6 +394,16 @@ impl PageRequest {
         self.take(items, Some(total))
     }
 
+    /// The page a source cut to this request itself: `returned` items from
+    /// `offset` on, of the `total` there are.
+    fn page_of(&self, returned: usize, total: usize) -> Page {
+        self.page(
+            returned,
+            Some(total),
+            self.offset.saturating_add(returned) < total,
+        )
+    }
+
     /// Cut the array under `key` in `data` to this page. `ranked` says the
     /// array holds only the first [`Self::fetch`] items of a longer list.
     fn slice_field(&self, data: &mut serde_json::Value, key: &str, ranked: bool) -> Page {
@@ -314,15 +424,24 @@ impl PageRequest {
         let mut rest = items.into_iter().skip(self.offset);
         let page: Vec<T> = rest.by_ref().take(self.limit).collect();
         let more = rest.next().is_some();
-        let info = Page {
+        let info = self.page(page.len(), total, more);
+        (page, info)
+    }
+
+    /// Where a page of `returned` items sits, given whether `more` follow.
+    fn page(&self, returned: usize, total: Option<usize>, more: bool) -> Page {
+        let next = self.offset.saturating_add(self.limit);
+        // Past the furthest a ranked list can be paged there is no next
+        // page to offer: the offset would only be refused.
+        let reachable = !self.ranked || next <= MAX_RANKED_OFFSET;
+        Page {
             total,
             offset: self.offset,
             limit: self.limit,
-            returned: page.len(),
+            returned,
             truncated: more,
-            next_offset: more.then(|| self.offset + self.limit),
-        };
-        (page, info)
+            next_offset: (more && reachable).then_some(next),
+        }
     }
 }
 
@@ -354,7 +473,7 @@ fn okf_context_block(bundle: &turbovault_core::okf::BundleInfo) -> Option<OkfCon
         } else {
             "This vault is an OKF bundle but has no root index.md. Run generate_index to create progressive-disclosure entry points (OKF §6)."
         },
-        tools: ["okf_validate", "generate_index", "append_log_entry"],
+        tools: &["okf_validate", "generate_index", "append_log_entry"],
     })
 }
 
@@ -369,7 +488,7 @@ struct OkfContext {
     has_root_log: bool,
     top_types: Vec<OkfTypeCount>,
     guidance: &'static str,
-    tools: [&'static str; 3],
+    tools: &'static [&'static str],
 }
 
 /// One OKF concept `type` and how many notes carry it.
@@ -517,6 +636,16 @@ struct StatusPayload {
     status: &'static str,
 }
 
+/// What `remove_vault` returns.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct RemovedVaultPayload {
+    status: &'static str,
+    /// The active vault after the removal, which changes when the removed
+    /// vault was active. Absent when no vault is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_vault: Option<String>,
+}
+
 /// The outputSchema of a tool that returns one page of a list: the
 /// [`StandardResponse`] envelope with `meta.pagination` spelled out, which
 /// such a tool always sets. Only its schema is used; the field list mirrors
@@ -603,15 +732,22 @@ impl<T: serde::Serialize> StandardResponse<T> {
 
     /// Record which page of a longer list `data` is: `count` becomes the
     /// number returned, `meta.pagination` says where it sits in the whole,
-    /// and a cut list gets a warning naming the offset to continue from.
+    /// and a cut list gets a warning naming the offset to continue from, or
+    /// saying that it can't be paged any further.
     fn with_page(mut self, page: Page) -> Self {
         self.count = Some(page.returned);
+        let of = page
+            .total
+            .map_or_else(String::new, |total| format!(" of {total}"));
         if let Some(next) = page.next_offset {
-            let of = page
-                .total
-                .map_or_else(String::new, |total| format!(" of {total}"));
             self.warnings.push(format!(
                 "Showing {}{of}. Call again with offset {next} for more",
+                page.returned
+            ));
+        } else if page.truncated {
+            self.warnings.push(format!(
+                "Showing {}{of}. The list goes on, but it can't be paged past offset \
+                 {MAX_RANKED_OFFSET}: narrow the request to see the rest",
                 page.returned
             ));
         }
@@ -750,18 +886,25 @@ pub(super) struct CoreToolHandler {
     subscription_sweep: Arc<std::sync::atomic::AtomicBool>,
     /// Ask the user before a destructive call, when the client can ask.
     confirm_destructive: Arc<std::sync::atomic::AtomicBool>,
+    /// The vaults the operator configured with `--vault` or the config
+    /// file. They are registered from the configuration on every start, so
+    /// they are never saved to the registry, which keeps only the vaults
+    /// added at runtime.
+    configured_vaults: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
 }
 
 tokio::task_local! {
-    /// The vault a tool call named in its `vault` argument, for the length of
-    /// that call. Every vault-scoped tool resolves its vault through
+    /// The vault a tool call works on, for the length of that call: the one
+    /// it named in its `vault` argument, or the vault that was active when
+    /// it began. Every vault-scoped tool resolves its vault through
     /// `get_active_vault_name`, which answers with this when it's set.
     static REQUESTED_VAULT: String;
 }
 
-/// Run `call` against `vault_name` instead of the active vault. The server's
-/// active vault is untouched, so concurrent calls naming different vaults
-/// don't disturb each other or anyone relying on the active one.
+/// Run `call` against `vault_name`, whatever the active vault is or becomes
+/// meanwhile. The server's active vault is untouched, so concurrent calls
+/// naming different vaults don't disturb each other or anyone relying on the
+/// active one.
 pub(super) async fn in_requested_vault<F: std::future::Future>(
     vault_name: String,
     call: F,
@@ -830,6 +973,7 @@ impl CoreToolHandler {
             resource_hub: Arc::default(),
             subscription_sweep: Arc::default(),
             confirm_destructive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            configured_vaults: Arc::default(),
         })
     }
 
@@ -923,6 +1067,55 @@ impl CoreToolHandler {
         }
     }
 
+    /// Check a move's destination before anything is asked or written. A
+    /// taken destination is refused unless the caller allowed replacing
+    /// what is there (`dest_expected_hash` other than `absent`), and then the
+    /// user is asked to confirm. A rename by case, where the destination is
+    /// the source's own file under another spelling, is neither.
+    pub(super) async fn confirm_move_replacing(
+        &self,
+        ctx: &RequestContext,
+        manager: &VaultManager,
+        vault_name: &str,
+        from: &str,
+        to: &str,
+        dest_expected_hash: Option<&str>,
+    ) -> McpResult<()> {
+        let taken = manager
+            .resolve_path(std::path::Path::new(to))
+            .is_ok_and(|resolved| resolved.exists());
+        let same_file = || {
+            let stored = |path: &str| {
+                manager
+                    .resolve_path(std::path::Path::new(path))
+                    .map(|resolved| manager.file_key(&manager.relative_path(&resolved)))
+            };
+            matches!((stored(from), stored(to)), (Ok(a), Ok(b)) if a == b)
+        };
+        if !taken || same_file() {
+            return Ok(());
+        }
+        let what = if turbovault_core::is_note(std::path::Path::new(to)) {
+            "note"
+        } else {
+            "file"
+        };
+        if !dest_expected_hash.is_some_and(|token| token != "absent") {
+            return Err(to_mcp_error(Error::concurrency_error(format!(
+                "A {what} is already at '{to}', so nothing was moved. To replace it, pass \
+                 dest_expected_hash: its hash from read_note, or \"blind\" to replace it without \
+                 checking"
+            ))));
+        }
+        self.confirm_destructive(
+            ctx,
+            format!(
+                "Move `{from}` to `{to}` in the vault `{vault_name}`, replacing the {what} already at `{to}`?"
+            ),
+        )
+        .await
+    }
+
     /// Lifecycle tools that check paths against this server's root policy.
     pub(super) fn lifecycle_tools(&self) -> VaultLifecycleTools {
         VaultLifecycleTools::new(self.multi_vault_mgr.clone())
@@ -944,6 +1137,44 @@ impl CoreToolHandler {
         let mut cache_lock = self.persistent_cache.write().await;
         *cache_lock = Some(cache);
         Ok(())
+    }
+
+    /// The vaults saved in the registry, and the vault it remembers as
+    /// active (empty if none), read through the same registry handle that
+    /// later saves go through. `None` when there is no registry.
+    pub(crate) async fn load_saved_vaults(&self) -> Option<Result<(Vec<VaultConfig>, String)>> {
+        let cache = self.persistent_cache.read().await;
+        let cache = cache.as_ref()?;
+        tracing::info!(
+            "Vault registry for project {} at {}",
+            cache.project_id(),
+            cache.project_cache_dir().display()
+        );
+        Some(
+            async {
+                let vaults = cache.load_vaults().await?;
+                let active = cache.load_metadata().await?.active_vault;
+                Ok((vaults, active))
+            }
+            .await,
+        )
+    }
+
+    /// Record which vaults came from `--vault` and the config file, so they
+    /// are never saved to the registry.
+    pub(crate) fn set_configured_vaults(&self, names: impl IntoIterator<Item = String>) {
+        *self
+            .configured_vaults
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = names.into_iter().collect();
+    }
+
+    /// Whether `name` is a vault from `--vault` or the config file.
+    fn is_configured_vault(&self, name: &str) -> bool {
+        self.configured_vaults
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(name)
     }
 
     /// Get the multi-vault manager
@@ -976,10 +1207,13 @@ impl CoreToolHandler {
         Ok(())
     }
 
-    /// Helper to save vault state to cache. A fanout's transient vault is
-    /// not saved: it is gone once the fanout ends, and a restored one would
-    /// point at a scratch worktree that no longer exists. While one is
-    /// active, its base vault is saved as the active vault instead.
+    /// Save the vaults added at runtime, and the active vault, to the
+    /// registry. A vault from `--vault` or the config file is not saved:
+    /// the configuration registers it on every start. A fanout's transient
+    /// vault is not saved either: it is gone once the fanout ends, and a
+    /// restored one would point at a scratch worktree that no longer exists.
+    /// While one is active, its base vault is saved as the active vault
+    /// instead.
     async fn persist_vault_state(&self) -> Result<()> {
         if let Some(cache) = self.persistent_cache.read().await.as_ref() {
             let fanouts = self.active_fanouts.read().await;
@@ -994,7 +1228,9 @@ impl CoreToolHandler {
                 .list_vaults()
                 .await?
                 .into_iter()
-                .filter(|vault| base_of(&vault.name).is_none())
+                .filter(|vault| {
+                    base_of(&vault.name).is_none() && !self.is_configured_vault(&vault.name)
+                })
                 .map(|vault| vault.config)
                 .collect();
             let active_vault = self.multi_vault_mgr.get_active_vault().await;
@@ -1071,64 +1307,23 @@ impl CoreToolHandler {
         Ok(out)
     }
 
-    /// turbovault-84k: best-effort `abandon_fanout_by_info` over every
-    /// entry in `active_fanouts`. Called from the SIGTERM/SIGINT handler.
-    /// Logs each result, then clears the registry. Survives individual
-    /// failures so a slow vault can't block shutdown.
+    /// Let go of every fanout this process opened, at shutdown. The fanouts
+    /// themselves are kept: a session ends when its client closes stdin, so
+    /// abandoning them here deleted the work of every fanout open at the end
+    /// of a conversation. Each one's worktree and `wip/<id>` branch stay on
+    /// disk, `list_orphan_fanouts` lists them in the next session, and the
+    /// transient vaults that named them are unregistered.
     pub(crate) async fn shutdown_fanouts_best_effort(&self) {
-        let snapshot: Vec<(String, ActiveFanoutRecord)> = {
-            let guard = self.active_fanouts.read().await;
-            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
-        if snapshot.is_empty() {
-            return;
-        }
-        tracing::info!("shutdown: abandoning {} active fanout(s)", snapshot.len());
-        let vaults = match self.multi_vault_mgr.list_vaults().await {
-            Ok(list) => list,
-            Err(e) => {
-                tracing::warn!("shutdown: list_vaults: {}", e);
-                return;
-            }
-        };
-        for (base_vault, record) in snapshot {
-            let Some(base_cfg) = vaults
-                .iter()
-                .find(|v| v.config.name == base_vault)
-                .map(|v| v.config.clone())
-            else {
-                tracing::warn!(
-                    "shutdown: base vault {} disappeared, skipping abandon",
-                    base_vault
-                );
-                continue;
-            };
-            let locks = self.get_or_init_git_locks(&base_vault).await;
-            let info = record.info.clone();
-            let path = base_cfg.path.clone();
-            let join = tokio::task::spawn_blocking(move || -> Result<()> {
-                let repo = VaultRepo::open_with_locks(&path, locks)
-                    .map_err(|e| anyhow::anyhow!("open base vault: {}", e))?;
-                repo.abandon_fanout_by_info(&info)
-                    .map_err(|e| anyhow::anyhow!("abandon_fanout_by_info: {}", e))
-            })
-            .await;
-            match join {
-                Ok(Ok(())) => tracing::info!(
-                    "shutdown: abandoned fanout fanout_id={} on base vault {}",
-                    record.fanout_id,
-                    base_vault
-                ),
-                Ok(Err(e)) => tracing::warn!(
-                    "shutdown: failed to abandon fanout fanout_id={} on {}: {}",
-                    record.fanout_id,
-                    base_vault,
-                    e
-                ),
-                Err(e) => {
-                    tracing::warn!("shutdown: abandon task panicked for {}: {}", base_vault, e)
-                }
-            }
+        let records: Vec<(String, ActiveFanoutRecord)> =
+            self.active_fanouts.write().await.drain().collect();
+        for (base_vault, record) in records {
+            tracing::info!(
+                "shutdown: keeping fanout fanout_id={} of vault {} (branch {}, worktree {})",
+                record.fanout_id,
+                base_vault,
+                record.info.wip_branch,
+                record.info.worktree_path.display()
+            );
             if let Err(e) = self
                 .multi_vault_mgr
                 .remove_vault(&record.fanout_vault_name)
@@ -1141,7 +1336,6 @@ impl CoreToolHandler {
                 );
             }
         }
-        self.active_fanouts.write().await.clear();
     }
 
     /// turbovault-84k: startup hook — scan + log a warning per orphan
@@ -1193,8 +1387,14 @@ impl Default for CoreToolHandler {
 }
 
 impl CoreToolHandler {
-    /// Attach and cache audit state for a newly constructed vault manager.
-    async fn initialize_audit_for_manager(&self, vault_name: &str, manager: &mut VaultManager) {
+    /// Attach audit state to a newly constructed vault manager, and return it
+    /// for the vault's runtime. It is recorded there only when the manager
+    /// is published, so a manager that never is leaves nothing behind.
+    async fn initialize_audit_for_manager(
+        &self,
+        vault_name: &str,
+        manager: &mut VaultManager,
+    ) -> Option<(Arc<AuditLog>, Arc<SnapshotStore>)> {
         let vault_path = manager.vault_path().clone();
         match AuditLog::new(&vault_path).await {
             Ok(audit_log) => {
@@ -1209,11 +1409,22 @@ impl CoreToolHandler {
                         .with_retention(retention),
                 );
                 manager.set_audit_log(audit_log.clone(), snapshot_store.clone());
-
-                let mut runtimes = self.runtimes.write().await;
-                let runtime = runtimes.entry(vault_name.to_string()).or_default();
-                runtime.audit_log = Some(audit_log);
-                runtime.snapshot_store = Some(snapshot_store);
+                // Apply the retention limits when the vault opens, so a
+                // process that never writes a snapshot still prunes.
+                // In the background, so a large first pass doesn't hold up
+                // the vault opening.
+                let pruning = Arc::clone(&snapshot_store);
+                let vault = vault_name.to_string();
+                tokio::spawn(async move {
+                    match pruning.prune().await {
+                        Ok(0) => {}
+                        Ok(pruned) => tracing::info!(
+                            "Pruned {pruned} snapshots of vault '{vault}' past its snapshot_retention"
+                        ),
+                        Err(error) => tracing::warn!("Snapshot retention pass failed: {error}"),
+                    }
+                });
+                Some((audit_log, snapshot_store))
             }
             Err(error) => {
                 tracing::warn!(
@@ -1221,6 +1432,7 @@ impl CoreToolHandler {
                     vault_name,
                     error
                 );
+                None
             }
         }
     }
@@ -1258,7 +1470,7 @@ impl CoreToolHandler {
     /// Finish a failed tool result for the model that reads it. A path under
     /// a registered vault is written relative to it, so no absolute server
     /// path leaves the server, and a note that was not found gets up to
-    /// three close matches from the active vault. Other results pass through.
+    /// three close matches from the call's vault. Other results pass through.
     async fn polish_error_result(&self, mut result: ToolResult) -> ToolResult {
         if result.is_error != Some(true) {
             return result;
@@ -1266,7 +1478,7 @@ impl CoreToolHandler {
         let roots = self.vault_roots().await;
         for content in &mut result.content {
             if let Content::Text(text) = content {
-                text.text = relativize_paths(&text.text, &roots);
+                text.text = plain_type_names(&relativize_paths(&text.text, &roots));
             }
         }
 
@@ -1333,7 +1545,7 @@ impl CoreToolHandler {
         roots
     }
 
-    /// Up to three notes in the active vault whose names are closest to
+    /// Up to three notes in the call's vault whose names are closest to
     /// `missing`, for a not-found error.
     async fn closest_note_paths(&self, missing: &str) -> Vec<String> {
         let Ok(manager) = self.get_active_vault_manager().await else {
@@ -1362,14 +1574,14 @@ impl CoreToolHandler {
     /// search staleness never closes. Every new call site gets the wiring for
     /// free; there is no site left that could forget it.
     async fn activate_vault_manager(&self, vault_name: &str) -> McpResult<Arc<VaultManager>> {
-        let vault_config = self
+        let registered = self
             .multi_vault_mgr
             .get_vault_config(vault_name)
             .await
-            .map_err(|e| McpError::internal(format!("No config for vault '{vault_name}': {e}")))?;
+            .map_err(to_mcp_error)?;
 
         let mut server_config = self.multi_vault_mgr.server_config().clone();
-        let mut vault_config = vault_config;
+        let mut vault_config = registered.clone();
         vault_config.is_default = true; // Mark as default so VaultManager::new() can find it
         server_config.vaults = vec![vault_config];
 
@@ -1383,7 +1595,8 @@ impl CoreToolHandler {
         // and the `Arc`, which is exactly what used to force each call site
         // into its own multi-step publish. Owning the whole sequence here is
         // what resolves it.
-        self.initialize_audit_for_manager(vault_name, &mut manager)
+        let audit = self
+            .initialize_audit_for_manager(vault_name, &mut manager)
             .await;
 
         // Initialize vault (scan files and build link graph) on first access
@@ -1406,12 +1619,41 @@ impl CoreToolHandler {
 
         // Publish — double-check to handle concurrent initialization races
         let mut runtimes = self.runtimes.write().await;
+        // The vault may have been removed while it was being opened, and
+        // perhaps registered again at another folder. A manager published for
+        // the registration that's gone would serve the old folder under the
+        // name for as long as the server runs. `remove_vault` unregisters
+        // before it evicts, so checking under the runtimes lock is enough: a
+        // removal either shows here or evicts what is published.
+        if self
+            .multi_vault_mgr
+            .get_vault_config(vault_name)
+            .await
+            .ok()
+            .as_ref()
+            != Some(&registered)
+        {
+            if runtimes
+                .get(vault_name)
+                .is_none_or(|runtime| runtime.manager.is_none())
+            {
+                self.resource_hub.forget(vault_name);
+            }
+            return Err(McpError::unavailable(format!(
+                "The vault '{vault_name}' was removed or registered again while it was being \
+                 opened. Call list_vaults to see the vaults there are now"
+            )));
+        }
         let runtime = runtimes.entry(vault_name.to_string()).or_default();
         // Another task may have activated between our read-check and here; first writer wins
         if let Some(existing) = &runtime.manager {
             return Ok(existing.clone());
         }
         runtime.manager = Some(manager.clone());
+        if let Some((audit_log, snapshot_store)) = audit {
+            runtime.audit_log = Some(audit_log);
+            runtime.snapshot_store = Some(snapshot_store);
+        }
 
         Ok(manager)
     }
@@ -1640,22 +1882,29 @@ impl CoreToolHandler {
         {
             return Ok(vault_name.to_string());
         }
-        let names = self
+        Err(McpError::invalid_params(format!(
+            "no vault named {vault_name:?}. Registered vaults: {}",
+            self.registered_vault_names().await
+        )))
+    }
+
+    /// The registered vaults' names in order, comma-separated, or `none`,
+    /// for an error about a vault name that isn't one of them.
+    pub(super) async fn registered_vault_names(&self) -> String {
+        let mut names: Vec<String> = self
             .multi_vault_mgr
             .list_vaults()
             .await
-            .map(|vaults| {
-                vaults
-                    .into_iter()
-                    .map(|vault| vault.name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        Err(McpError::invalid_params(format!(
-            "no vault named {vault_name:?}. Registered vaults: {}",
-            if names.is_empty() { "none" } else { &names }
-        )))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|vault| vault.name)
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
     }
 
     /// The vault this call works on: the one it named in its `vault`
@@ -1675,12 +1924,24 @@ impl CoreToolHandler {
         Ok(vault_name)
     }
 
-    /// turbovault-5nn: true when the active vault is on the git backend AND has
-    /// `git.require_commit_message = true`. Only meaningful on git (the direct
-    /// backend produces no commits).
-    async fn active_vault_requires_commit_message(&self) -> bool {
+    /// The configuration of the vault this call works on: the one it named
+    /// in its `vault` argument, or else the active vault. Every decision
+    /// that depends on a vault's settings (its write backend, whether it
+    /// requires a commit message) reads them here, so a call naming a vault
+    /// is never decided by another vault's settings.
+    pub(super) async fn call_vault_config(&self) -> McpResult<VaultConfig> {
+        let vault_name = self.get_active_vault_name().await?;
         self.multi_vault_mgr
-            .get_active_vault_config()
+            .get_vault_config(&vault_name)
+            .await
+            .map_err(to_mcp_error)
+    }
+
+    /// Whether the call's vault is on the Git backend with
+    /// `git.require_commit_message` set. The direct backend makes no
+    /// commits, so it never requires a message.
+    async fn active_vault_requires_commit_message(&self) -> bool {
+        self.call_vault_config()
             .await
             .map(|c| {
                 matches!(c.write_backend, WriteBackend::Git)
@@ -1690,20 +1951,6 @@ impl CoreToolHandler {
                         .unwrap_or(false)
             })
             .unwrap_or(false)
-    }
-
-    /// write-substrate-layering M4d: true when the active vault is on the git
-    /// backend. The manager already dispatches the substrate per write; this is
-    /// only for the handlers' backend-dependent DEFAULTS (delete_note's
-    /// force-by-default, move_note's update-backlinks-by-default) which differ
-    /// by backend and must be preserved (R10).
-    async fn active_vault_is_git(&self) -> McpResult<bool> {
-        Ok(self
-            .multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map(|c| matches!(c.write_backend, WriteBackend::Git))
-            .unwrap_or(false))
     }
 
     /// turbovault-qae.5.2: check-only half of the commit-message gate —
@@ -1909,18 +2156,45 @@ impl CoreToolHandler {
             }
         }
 
+        let was_active = self.multi_vault_mgr.get_active_vault().await == name;
         VaultLifecycleTools::new(self.multi_vault_mgr.clone())
             .remove_vault(name)
             .await
             .map_err(to_mcp_error)?;
+        let active_vault =
+            Some(self.multi_vault_mgr.get_active_vault().await).filter(|active| !active.is_empty());
         self.evict_vault(name).await;
+        // Added again later, under this name, it is a runtime vault.
+        self.configured_vaults
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name);
 
         if let Err(error) = self.forget_vault_state(name).await {
             tracing::warn!("Failed to persist vault state after removal: {error}");
         }
-        StandardResponse::new(name, "remove_vault", StatusPayload { status: "removed" })
-            .with_next_step("list_vaults")
-            .to_json()
+        let mut response = StandardResponse::new(
+            name,
+            "remove_vault",
+            RemovedVaultPayload {
+                status: "removed",
+                active_vault: active_vault.clone(),
+            },
+        )
+        .with_next_step("list_vaults");
+        if was_active {
+            response = response.with_warning(match &active_vault {
+                Some(active) => format!(
+                    "'{name}' was the active vault, so '{active}' is active now. Call \
+                     set_active_vault to choose another"
+                ),
+                None => format!(
+                    "'{name}' was the active vault and no vault is left, so none is active. Call \
+                     add_vault to register one"
+                ),
+            });
+        }
+        response.to_json()
     }
 
     /// Test-only: expose the lazy `CommitLocks` initializer for tests
@@ -1957,34 +2231,7 @@ impl CoreToolHandler {
         self.active_fanouts.write().await.remove(base_vault);
     }
 
-    /// turbovault-8df / TV-009: legacy audit MCP tools (audit_log /
-    /// audit_stats / rollback_preview / rollback_note) are not wired to
-    /// the git substrate's history yet. On a git-backend vault they
-    /// would silently return empty / inert results, which is the worst
-    /// failure shape — looks like "nothing happened" but the writes did
-    /// happen via the substrate. Refuse loudly instead, naming the
-    /// alternative (git log) so callers know where to look.
-    ///
-    /// Phase A of the architecture §15.2 cutover plan; Phase B (wire
-    /// rollback_note/rollback_preview to git-history restore) is part
-    /// of GWS.15 cutover or a follow-on (turbovault-8df remediation
-    /// notes).
-    async fn refuse_audit_on_git_backend(&self, tool_name: &str) -> McpResult<()> {
-        let cfg = self
-            .multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map_err(|e| McpError::internal(format!("No active vault config: {}", e)))?;
-        if cfg.write_backend == WriteBackend::Git {
-            return Err(McpError::unavailable(format!(
-                "{} is not wired for the git substrate (turbovault-8df). Use `git log` / `git revert` / `git show` from the vault directory directly — every substrate write is one commit with a clear subject. Audit ergonomics through MCP are a planned cutover deliverable; until then this tool returns nothing useful for write_backend=git.",
-                tool_name
-            )));
-        }
-        Ok(())
-    }
-
-    /// Compute a content-version token in the active vault's backend-native
+    /// Compute a content-version token in the call's vault's backend-native
     /// format. Returned by `read_note`'s `hash` field and accepted by
     /// `write_note`/`edit_note`/`delete_note`/`move_note`'s `expected_hash`
     /// param. The token a read RETURNS must be the token CAS ACCEPTS — that
@@ -2002,17 +2249,13 @@ impl CoreToolHandler {
         Self::hash_for_backend(self.active_backend().await?, content)
     }
 
-    /// The active vault's write backend.
+    /// The call's vault's write backend.
     ///
     /// Split out from [`Self::hash_for_active_backend`] so a caller hashing
     /// many notes resolves the backend once instead of re-reading the vault
     /// config per note.
     async fn active_backend(&self) -> McpResult<WriteBackend> {
-        self.multi_vault_mgr
-            .get_active_vault_config()
-            .await
-            .map(|cfg| cfg.write_backend)
-            .map_err(|e| McpError::internal(format!("No active vault config: {}", e)))
+        Ok(self.call_vault_config().await?.write_backend)
     }
 
     /// Compute a content-version token in `backend`'s native format.
@@ -2082,6 +2325,19 @@ mod tests {
         assert!(!text.contains("Wrapped error"), "{text}");
     }
 
+    /// A vault's own rules refuse with their own next step, and aren't told
+    /// to use another vault.
+    #[test]
+    fn a_rule_of_the_vault_gets_no_allowed_operations_hint() {
+        let (kind, text, _) = kind_and_text(Error::operation_not_allowed(
+            "raw/a.md can't be changed: it is under `raw`, which this vault keeps immutable \
+             (.turbovault.yaml). Write what you need in a note outside `raw` and link to this one",
+        ));
+        assert_eq!(kind, "permission_denied");
+        assert!(!text.contains("allowed_operations"), "{text}");
+        assert!(!text.contains("another vault"), "{text}");
+    }
+
     #[test]
     fn a_stale_hash_is_a_conflict_with_a_retry_hint() {
         let (kind, text, data) =
@@ -2089,6 +2345,50 @@ mod tests {
         assert_eq!(kind, "invalid_params");
         assert_eq!(data["category"], "conflict");
         assert!(text.contains("Read it again"), "{text}");
+    }
+
+    /// Each kind of conflict gets its own next step.
+    #[test]
+    fn a_conflict_hint_fits_the_conflict() {
+        let (_, exists, _) = kind_and_text(Error::concurrency_error(
+            "File already exists at 'a.md'; expected it to be absent.",
+        ));
+        assert!(exists.contains("choose another path"), "{exists}");
+        assert!(!exists.contains("changed since you read it"), "{exists}");
+        assert!(!exists.contains(".."), "{exists}");
+
+        let (_, dirty, _) = kind_and_text(Error::concurrency_error(
+            "working-tree path 'a.md' differs from HEAD; commit, restore, or move the local \
+             change before retrying",
+        ));
+        assert!(dirty.contains("Nothing was written"), "{dirty}");
+        assert!(!dirty.contains("expected_hash"), "{dirty}");
+
+        let (_, named, _) = kind_and_text(Error::concurrency_error(
+            "'a.md' exists. Pass expected_hash to replace it",
+        ));
+        assert!(
+            named.ends_with("Pass expected_hash to replace it"),
+            "{named}"
+        );
+    }
+
+    #[test]
+    fn rust_type_names_are_written_plainly() {
+        assert_eq!(
+            plain_type_names(
+                "Invalid parameter 'limit': invalid type: string \"ten\", expected usize"
+            ),
+            "Invalid parameter 'limit': invalid type: string \"ten\", expected a whole number"
+        );
+        assert_eq!(
+            plain_type_names("invalid type: string \"x\", expected struct Canvas at line 1"),
+            "invalid type: string \"x\", expected an object at line 1"
+        );
+        assert_eq!(
+            plain_type_names("expected f64, expected a string, expected u8"),
+            "expected a number, expected a string, expected a whole number"
+        );
     }
 
     #[test]

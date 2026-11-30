@@ -23,9 +23,14 @@
 //!   the link-aware / metadata / template ops (translated via the domain
 //!   tools' `compute_*` helpers, per design §5.4)
 //!
-//! ### BatchResult
+//! ### BatchReport and BatchResult
 //!
-//! [`BatchResult`] describes an execution outcome:
+//! [`BatchReport`] is what the `batch_execute` tool returns: whether the
+//! batch landed, which operation stopped it, whether it stopped partway, and
+//! one compact [`OperationReport`] per operation (type, path,
+//! [`OperationStatus`] and the note's new hash, never its content).
+//!
+//! [`BatchResult`], the older shape, describes an execution outcome:
 //! - Overall success/failure status
 //! - Count of executed operations
 //! - First failure point (if any)
@@ -70,17 +75,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum BatchOperation {
-    /// Create a new note with content. Defaults to strict-create: the
-    /// substrate adds `expect_absent`, so the loser of a concurrent-create
-    /// race aborts the entire batch with `ConcurrencyError`
-    /// (turbovault-947 / 6fo §6 reconsideration domino).
+    /// Create a new note with content. A create only creates: the plan
+    /// carries `expect_absent`, so a note already at the path, or one that
+    /// appears before the batch applies, fails the whole batch with a
+    /// `ConcurrencyError`.
     ///
-    /// `force: Some(true)` disables `expect_absent`, falling back to
-    /// upsert semantics (caller-acknowledged blind create/overwrite —
-    /// equivalent to `WriteNote { expected_hash: None }`).
+    /// `force` once turned this into a blind write over whatever was there.
+    /// It no longer does: replacing a note is [`BatchOperation::WriteNote`]'s,
+    /// which takes the note's hash. The field is kept so existing callers
+    /// still deserialize.
     #[serde(rename = "CreateNote", alias = "CreateFile")]
     #[schemars(
-        description = "Create a note. Fails the batch if a note is already at the path, unless force is true."
+        description = "Create a note. Fails the batch if a note is already at the path; to replace a note, use WriteNote with expected_hash."
     )]
     CreateNote {
         /// Vault-relative path of the new note, such as `projects/Plan.md`.
@@ -91,19 +97,23 @@ pub enum BatchOperation {
         /// The note's markdown.
         #[schemars(description = "The note's markdown.")]
         content: String,
-        /// Disable the implicit `expect_absent` precondition. Default
-        /// false; pass true to acknowledge a blind create/overwrite.
-        #[schemars(description = "Replace a note already at the path. Default false.")]
+        /// No longer has any effect: a create never replaces a note.
+        #[schemars(
+            description = "No longer has any effect: CreateNote never replaces a note. Use WriteNote with expected_hash for that."
+        )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         force: Option<bool>,
     },
 
-    /// Write/overwrite a note. `expected_hash` (git blob OID hex on git
-    /// backend, SHA-256 on direct) carries an `expect_blob` precondition;
-    /// the whole batch aborts if the target file no longer matches the
-    /// expected pre-image (turbovault-c0e).
+    /// Write a note's whole content, by the rule `write_note` has. With no
+    /// `expected_hash` the write only creates. Replacing a note takes
+    /// `expected_hash`: the note's hash (git blob OID hex on the git backend,
+    /// SHA-256 on direct), which fails the whole batch if the note no longer
+    /// matches it, or `blind` to replace whatever is there.
     #[serde(rename = "WriteNote", alias = "WriteFile")]
-    #[schemars(description = "Write a note's whole content, creating it or replacing it.")]
+    #[schemars(
+        description = "Write a note's whole content. Creates the note; replacing an existing one needs expected_hash."
+    )]
     WriteNote {
         /// Vault-relative path of the note, such as `projects/Plan.md`.
         #[schemars(description = "Vault-relative path of the note, such as `projects/Plan.md`.")]
@@ -111,9 +121,12 @@ pub enum BatchOperation {
         /// The note's full markdown.
         #[schemars(description = "The note's full markdown.")]
         content: String,
-        /// Optional optimistic-concurrency precondition checked before any operation in the batch is applied.
+        /// Sentinel-or-hash guard on the note: omitted or `absent` creates
+        /// only, a hash replaces that exact version, `exists` replaces
+        /// whatever is there as long as something is, `blind` writes
+        /// regardless.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if the note changed since. Omit to write whatever is there."
+            description = "The note's `hash` from read_note. Required to replace an existing note, and the batch fails if the note changed since. `blind` replaces it without checking; omit to create a note that isn't there yet."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -202,27 +215,35 @@ pub enum BatchOperation {
         update_backlinks: Option<bool>,
     },
 
-    /// Update links in a note (find and replace link target).
-    /// `expected_hash` guards the source file from concurrent
-    /// modification — important when several batch ops update siblings
-    /// of the same renamed page.
+    /// In one note, re-point the links to one target at another. Only links
+    /// the parser finds are touched (wikilinks, embeds, Markdown links and
+    /// reference definitions), each keeping its alias, fragment and form;
+    /// the same text in prose, a heading or code is left alone.
+    /// `expected_hash` guards the note against a change made since it was
+    /// read.
     #[serde(rename = "UpdateLinks")]
-    #[schemars(description = "In one note, re-point every link to one target at another.")]
+    #[schemars(
+        description = "In one note, re-point every link to one target at another. Only links change; the same text elsewhere in the note is left alone."
+    )]
     UpdateLinks {
         /// Vault-relative path of the note whose links to change.
         #[schemars(description = "Vault-relative path of the note whose links to change.")]
         file: String,
-        /// The link target to replace, as written in the links, such as `Old Note`.
+        /// The link target to replace, as written in the links, such as
+        /// `Old Note` or `folder/Old Note`. Case and a `.md` extension don't
+        /// matter.
         #[schemars(
-            description = "The link target to replace, as written in the links, such as `Old Note`."
+            description = "The link target to replace, as written in the links, such as `Old Note` or `folder/Old Note`. Case and a `.md` extension don't matter."
         )]
         old_target: String,
         /// The target to put instead, such as `New Note`.
         #[schemars(description = "The target to put instead, such as `New Note`.")]
         new_target: String,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -247,9 +268,11 @@ pub enum BatchOperation {
             description = "SEARCH/REPLACE blocks in edit_note's format: `<<<<<<< SEARCH`, text to find, `=======`, replacement, `>>>>>>> REPLACE`."
         )]
         edits: String,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -277,9 +300,11 @@ pub enum BatchOperation {
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         merge: Option<bool>,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -302,9 +327,11 @@ pub enum BatchOperation {
         /// Tags without `#`, such as `["work", "project/alpha"]`.
         #[schemars(description = "Tags without `#`, such as `[\"work\", \"project/alpha\"]`.")]
         tags: Vec<String>,
-        /// The note's `hash` from read_note; the batch fails if it changed since.
+        /// The note's `hash` from read_note; the batch fails if it changed
+        /// since. Omitted, the note is held to the content the operation
+        /// read, so a change saved while the batch runs is never overwritten.
         #[schemars(
-            description = "The note's `hash` from read_note; the batch fails if it changed since."
+            description = "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs."
         )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_hash: Option<String>,
@@ -355,6 +382,37 @@ impl BatchOperation {
             Self::UpdateFrontmatter { path, .. } => vec![path.clone()],
             Self::ManageTags { path, .. } => vec![path.clone()],
             Self::CreateFromTemplate { path, .. } => vec![path.clone()],
+        }
+    }
+
+    /// The operation's `type`, as a batch names it on the wire.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::CreateNote { .. } => "CreateNote",
+            Self::WriteNote { .. } => "WriteNote",
+            Self::DeleteNote { .. } => "DeleteNote",
+            Self::MoveNote { .. } => "MoveNote",
+            Self::UpdateLinks { .. } => "UpdateLinks",
+            Self::EditNote { .. } => "EditNote",
+            Self::UpdateFrontmatter { .. } => "UpdateFrontmatter",
+            Self::ManageTags { .. } => "ManageTags",
+            Self::CreateFromTemplate { .. } => "CreateFromTemplate",
+        }
+    }
+
+    /// The note the operation is about, as it gives it: for a move, where
+    /// the note goes.
+    pub fn target(&self) -> &str {
+        match self {
+            Self::CreateNote { path, .. }
+            | Self::WriteNote { path, .. }
+            | Self::DeleteNote { path, .. }
+            | Self::EditNote { path, .. }
+            | Self::UpdateFrontmatter { path, .. }
+            | Self::ManageTags { path, .. }
+            | Self::CreateFromTemplate { path, .. } => path,
+            Self::MoveNote { to, .. } => to,
+            Self::UpdateLinks { file, .. } => file,
         }
     }
 
@@ -435,9 +493,91 @@ pub struct BatchResult {
     pub errors: Vec<String>,
     /// Execution records for each operation
     pub records: Vec<OperationRecord>,
-    /// Unique transaction ID
+    /// The batch's id. `audit_log` and `rollback_note` take it as
+    /// `transaction_id` to show or undo the whole batch in one step.
     pub transaction_id: String,
     /// Execution duration in milliseconds
+    pub duration_ms: u64,
+}
+
+/// What became of one operation in a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    /// It landed.
+    Applied,
+    /// It is the operation that stopped the batch.
+    Failed,
+    /// It didn't land: on a Git-backed vault, where a batch is all or
+    /// nothing, another operation failed. An operation the batch never
+    /// reached has no record.
+    NotApplied,
+}
+
+/// One operation of a batch as a [`BatchReport`] tells it: what it was,
+/// which note it was about and what became of it, without the content it
+/// carried.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OperationReport {
+    /// Its index in the batch.
+    pub operation_index: usize,
+    /// Its `type`, such as `WriteNote` or `MoveNote`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// What it does, in a line, such as `moved a.md -> b.md`.
+    pub operation: String,
+    /// The note it was about, vault-relative. For a move, where the note is
+    /// now; for one that didn't land, the path as the operation gave it.
+    pub path: String,
+    /// What became of it.
+    pub status: OperationStatus,
+    /// Whether it landed.
+    pub success: bool,
+    /// The note's hash once the batch applied, to pass as `expected_hash` to
+    /// a later write. Absent when the operation didn't land, deleted the
+    /// note, or moved a file that isn't a note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Other notes and canvases the operation rewrote: the ones whose links
+    /// followed a move, or were struck through by a delete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links_updated: Vec<String>,
+    /// Every file it changed: for a move, both its ends and every note whose
+    /// links it rewrote.
+    pub affected_files: Vec<String>,
+    /// Why it failed, naming the path the failure is about.
+    pub error: Option<String>,
+}
+
+/// What a batch did, one compact [`OperationReport`] per operation.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BatchReport {
+    /// Whether every operation landed.
+    pub success: bool,
+    /// How many operations landed.
+    pub executed: usize,
+    /// How many operations the batch has.
+    pub total: usize,
+    /// Index of the operation that stopped the batch, if one did and it is
+    /// known which.
+    pub failed_at: Option<usize>,
+    /// Whether the batch stopped partway with part of it applied. Only a
+    /// plain-folder vault does that: it applies operations in order and
+    /// rolls nothing back. A Git-backed vault's batch is all or nothing.
+    pub partial: bool,
+    /// Each operation that landed, in a line. Deprecated: read `records`,
+    /// whose `operation` holds the same line. Removed in 5.0.
+    #[schemars(extend("deprecated" = true))]
+    pub changes: Vec<String>,
+    /// What went wrong, each naming the operation and path it is about.
+    pub errors: Vec<String>,
+    /// The operations that ran, in order: those that landed and the one
+    /// that stopped the batch. The others show in `executed`, `total` and
+    /// `failed_at`.
+    pub records: Vec<OperationReport>,
+    /// Unique transaction ID.
+    pub transaction_id: String,
+    /// Execution duration in milliseconds.
     pub duration_ms: u64,
 }
 

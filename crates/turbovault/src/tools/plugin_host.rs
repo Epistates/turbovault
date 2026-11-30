@@ -77,10 +77,9 @@ impl VaultHost for PluginVaultHost {
             .map_err(map_host_error)?;
         let config = self
             .core
-            .multi_vault_mgr
-            .get_active_vault_config()
+            .call_vault_config()
             .await
-            .map_err(map_core_error)?;
+            .map_err(map_host_error)?;
         Ok(VaultDescriptor::new(name, config.write_backend.name()))
     }
 

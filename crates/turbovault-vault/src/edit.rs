@@ -28,13 +28,20 @@
 //! >>>>>>>> REPLACE
 //! ```
 //!
-//! ## Fuzzy Matching Strategy (aider-inspired):
-//! 1. Exact match (fastest)
-//! 2. Whitespace-insensitive match
-//! 3. Indentation-preserving match
-//! 4. Fuzzy match with Levenshtein distance
+//! ## How SEARCH text is matched
+//! 1. Exactly (fastest)
+//! 2. Line by line, ignoring differences in whitespace
+//! 3. Line by line, ignoring indentation
 //!
-//! This tolerates minor LLM errors while remaining safe.
+//! Each of these changes only how whitespace is compared, so the passage it
+//! finds has the words the caller gave. Text that is merely similar is never
+//! edited: SEARCH text is the caller's evidence of what it read, and a date,
+//! a number or a key name that differs means it read something else. When
+//! nothing matches, the edit fails and the error shows the closest passage
+//! (found by edit distance, within a work budget), its line and how similar
+//! it is, so the caller can send the edit again with the text as it stands.
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use turbovault_core::{Error, Result};
@@ -42,7 +49,8 @@ use turbovault_core::{Error, Result};
 /// A single SEARCH/REPLACE block
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchReplaceBlock {
-    /// Text to search for (will be fuzzy-matched)
+    /// Text to find. It has to be in the note, give or take whitespace and
+    /// indentation.
     pub search: String,
     /// Replacement text
     pub replace: String,
@@ -54,18 +62,25 @@ pub struct SearchReplaceBlock {
 pub struct EditResult {
     /// Whether edits were applied successfully
     pub success: bool,
-    /// Old content hash (SHA-256)
+    /// Hash of the content before the edit. The engine computes a SHA-256;
+    /// `VaultManager::edit_file` reports the vault backend's own version
+    /// token instead (a Git blob id on a Git-backed vault), the value a read
+    /// returns and a write accepts as `expected_hash`.
     pub old_hash: String,
-    /// New content hash (SHA-256)
+    /// Hash of the content after the edit, in the same form as `old_hash`.
+    /// On a dry run it is the hash the note would have.
     pub new_hash: String,
     /// Number of blocks successfully applied
     pub blocks_applied: usize,
     /// Total blocks attempted
     pub total_blocks: usize,
-    /// Preview of changes (if dry_run)
+    /// Unified diff of the change, with a few lines of context around each
+    /// changed passage: what was written, or on a dry run what would be.
+    /// Absent when the blocks leave the note as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_preview: Option<String>,
-    /// Warning messages (e.g., fuzzy match used)
+    /// Warning messages, such as a block that matched only once differences
+    /// in whitespace were ignored
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -73,8 +88,10 @@ pub struct EditResult {
 /// Configuration for edit engine behavior
 #[derive(Debug, Clone)]
 pub struct EditConfig {
-    /// Maximum allowed Levenshtein distance ratio (0.0-1.0)
-    /// 0.8 means search can differ by up to 20%
+    /// How similar a passage has to be to the SEARCH text, from 0.0 to 1.0,
+    /// to be shown as the closest candidate when the text isn't in the note.
+    /// 0.6 shows a passage that differs in up to 40% of its characters. No
+    /// passage is ever edited for being similar.
     pub max_fuzzy_distance: f32,
 
     /// Enable whitespace-insensitive matching
@@ -83,21 +100,23 @@ pub struct EditConfig {
     /// Enable indentation-preserving matching
     pub allow_indent_flex: bool,
 
-    /// Enable fuzzy Levenshtein matching
+    /// Look for the closest passage, by Levenshtein distance, to show in the
+    /// error when the SEARCH text isn't in the note
     pub allow_fuzzy_match: bool,
 
-    /// Maximum character-comparison budget for fuzzy matching (n × m).
-    /// Inputs exceeding this skip the Levenshtein strategy entirely.
+    /// Maximum character-comparison budget for the closest-passage search
+    /// (n × m). Inputs exceeding this skip it entirely.
     pub max_fuzzy_budget: usize,
 
-    /// Maximum search string length (in characters) for fuzzy matching.
+    /// Maximum search string length (in characters) for the closest-passage
+    /// search.
     pub max_search_len: usize,
 }
 
 impl Default for EditConfig {
     fn default() -> Self {
         Self {
-            max_fuzzy_distance: 0.85, // 85% similarity required
+            max_fuzzy_distance: 0.6,
             allow_whitespace_flex: true,
             allow_indent_flex: true,
             allow_fuzzy_match: true,
@@ -107,7 +126,7 @@ impl Default for EditConfig {
     }
 }
 
-/// Edit engine with cascading fuzzy matching
+/// Edit engine: applies SEARCH/REPLACE blocks to a note's text
 pub struct EditEngine {
     config: EditConfig,
 }
@@ -194,7 +213,7 @@ impl EditEngine {
                     return Err(Error::ParseError {
                         reason: format!(
                             "SEARCH/REPLACE block contains {divider_count} `{eq}` divider lines but the divider must appear exactly once. \
-                             If the matched content has a literal `{eq}` line, widen ALL three fence markers to {}+ characters (e.g. `{}` / `{}` / `{}`) so a {width}-character `=` line in your content is treated as content, not the divider (turbovault-u9w / turbovault-74v).",
+                             If the matched content has a literal `{eq}` line, widen ALL three fence markers to {}+ characters (e.g. `{}` / `{}` / `{}`) so a {width}-character `=` line in your content is treated as content, not the divider.",
                             width + 1,
                             "<".repeat(width + 1),
                             "=".repeat(width + 1),
@@ -254,8 +273,13 @@ impl EditEngine {
                         ));
                     }
                 }
-                Err(e) => {
-                    return Err(Error::Other(format!("Block {} failed: {}", idx + 1, e)));
+                // A block that can't be applied is something for the caller
+                // to fix in the block, not a fault in the server.
+                Err(reason) => {
+                    return Err(Error::validation_error(format!(
+                        "Block {} failed: {reason}",
+                        idx + 1
+                    )));
                 }
             }
         }
@@ -267,23 +291,23 @@ impl EditEngine {
     ///
     /// Returns `(EditResult, new_content)`. The caller can use `new_content`
     /// for writing without re-running `apply_blocks`.
+    ///
+    /// The result carries a unified diff of the change whether or not this
+    /// is a dry run, so the `dry_run` argument no longer changes what is
+    /// returned; it is kept for existing callers. Nothing is written here
+    /// either way: that is the caller's to do, or not.
     pub fn apply_edits(
         &self,
         content: &str,
         blocks: &[SearchReplaceBlock],
-        dry_run: bool,
+        _dry_run: bool,
     ) -> Result<(EditResult, String)> {
         let old_hash = compute_hash(content);
 
         // Apply blocks exactly once
         let (new_content, warnings) = self.apply_blocks(content, blocks)?;
 
-        let diff_preview = if dry_run {
-            Some(Self::generate_diff(content, &new_content))
-        } else {
-            None
-        };
-
+        let diff = Self::generate_diff(content, &new_content);
         let new_hash = compute_hash(&new_content);
 
         Ok((
@@ -293,32 +317,68 @@ impl EditEngine {
                 new_hash,
                 blocks_applied: blocks.len(),
                 total_blocks: blocks.len(),
-                diff_preview,
+                diff_preview: (!diff.is_empty()).then_some(diff),
                 warnings,
             },
             new_content,
         ))
     }
 
-    /// Find and replace using cascading fuzzy matching strategies
+    /// Find the search text with the first strategy that matches it, and
+    /// replace it.
+    ///
+    /// The error is the reason the block can't be applied, worded for the
+    /// caller that wrote it.
     fn find_and_replace(
         &self,
         content: &str,
         search: &str,
         replace: &str,
-    ) -> Result<(String, MatchType)> {
+    ) -> std::result::Result<(String, MatchType), String> {
+        // SEARCH text names the passage to change. With none there is no
+        // passage: an empty search used to match at byte 0, which put the
+        // replacement in front of the note's frontmatter and on its first
+        // line, and one of only spaces matched whichever blank line the
+        // whitespace-insensitive strategy came to first.
+        if search.trim().is_empty() {
+            return Err(
+                "the SEARCH text is empty, so there is no passage to change. To add text to \
+                 a note, use write_note with mode `append` or `prepend`. To insert text at a \
+                 particular place, put the line it should follow in SEARCH, and that line \
+                 followed by the new text in REPLACE"
+                    .to_string(),
+            );
+        }
+
         // Every strategy refuses a search that matches in more than one place
         // rather than editing whichever came first: the caller named one
         // passage, and there is no telling which of several it meant.
 
-        // Strategy 1: Exact match. An empty search matches everywhere and has
-        // always meant the start of the note, so it is not counted.
-        if let Some(pos) = content.find(search) {
-            if !search.is_empty() {
-                check_unique(count_exact(content, search), MatchType::Exact)?;
+        // Strategy 1: Exact match. Blocks arrive with their lines joined by
+        // `\n`, so in a note with Windows line endings a search of several
+        // lines is also looked for with `\r\n` between them. Both are the
+        // search text exactly as given.
+        let mut exact: Option<Found> = None;
+        for form in search_forms(content, search) {
+            let count = count_exact(content, &form);
+            if let Some(pos) = content.find(form.as_ref()) {
+                match &mut exact {
+                    Some(found) => found.count += count,
+                    None => {
+                        exact = Some(Found {
+                            span: (pos, form.len()),
+                            count,
+                        });
+                    }
+                }
             }
-            let new_content = Self::replace_at(content, pos, search.len(), replace);
-            return Ok((new_content, MatchType::Exact));
+        }
+        if let Some(found) = exact {
+            let (pos, len) = found.unique(MatchType::Exact)?;
+            return Ok((
+                Self::replace_at(content, pos, len, replace),
+                MatchType::Exact,
+            ));
         }
 
         // Strategy 2: Whitespace-insensitive
@@ -339,30 +399,65 @@ impl EditEngine {
             return Ok((new_content, MatchType::IndentationPreserving));
         }
 
-        // Strategy 4: Fuzzy Levenshtein
-        if self.config.allow_fuzzy_match
-            && let Some(found) = self.fuzzy_find_levenshtein(content, search)
-        {
-            let (pos, len) = found.unique(MatchType::FuzzyLevenshtein)?;
-            let new_content = Self::replace_at(content, pos, len, replace);
-            return Ok((new_content, MatchType::FuzzyLevenshtein));
-        }
-
-        // Quote a prefix by characters. A byte cut lands inside a character
-        // whenever byte 100 is not a boundary, which is ordinary in any text
-        // that is not ASCII, and panicked while reporting a plain miss.
-        let quoted: String = search.chars().take(100).collect();
-        Err(Error::Other(format!(
-            "Could not find search text (tried {} strategies). Search: {quoted:?}",
-            4
-        )))
+        // Nothing matched. The passage most like the search text is found
+        // for the error and never edited: text that differs in a digit, a
+        // date or a key name is other text, however alike it looks.
+        Err(self.not_in_the_note(content, search))
     }
 
-    /// Replace text at specific position
+    /// The reason for a SEARCH that matched nothing, with the closest passage
+    /// when there is one to show.
+    fn not_in_the_note(&self, content: &str, search: &str) -> String {
+        let mut reason = "the SEARCH text is not in the note, so nothing was changed.".to_string();
+        match self.closest_passage(content, search) {
+            Closest::Passage {
+                span: (pos, len),
+                similarity,
+                tied_elsewhere,
+            } => {
+                let (first_line, last_line, text) = whole_lines(content, pos, len);
+                let place = if first_line == last_line {
+                    format!("line {first_line}")
+                } else {
+                    format!("lines {first_line} to {last_line}")
+                };
+                reason.push_str(&format!(
+                    " The closest text is at {place} ({similarity}% similar):\n{text}\n"
+                ));
+                if tied_elsewhere {
+                    reason.push_str(
+                        "Another passage is just as close, so include more of the \
+                         surrounding lines. ",
+                    );
+                }
+                reason.push_str(
+                    "If that is the passage you meant, send the edit again with SEARCH copied \
+                     from it exactly. If it isn't, read the note again",
+                );
+            }
+            Closest::Nothing => reason.push_str(
+                " Nothing in the note is close to it. Read the note again and copy the text to \
+                 change into SEARCH exactly",
+            ),
+            Closest::NotLookedFor => reason
+                .push_str(" Read the note again and copy the text to change into SEARCH exactly"),
+        }
+        reason
+    }
+
+    /// Replace `len` bytes of `content` at `pos` with `replacement`, written
+    /// with the line ending the note uses there. A block's lines arrive
+    /// joined by `\n`, and putting that into a note with Windows line endings
+    /// left it with both kinds.
     fn replace_at(content: &str, pos: usize, len: usize, replacement: &str) -> String {
+        let replacement = if line_ending_at(content, pos) == "\r\n" {
+            Cow::Owned(with_crlf(replacement))
+        } else {
+            Cow::Borrowed(replacement)
+        };
         let mut result = String::with_capacity(content.len() + replacement.len());
         result.push_str(&content[..pos]);
-        result.push_str(replacement);
+        result.push_str(&replacement);
         result.push_str(&content[pos + len..]);
         result
     }
@@ -447,7 +542,9 @@ impl EditEngine {
         found
     }
 
-    /// Find using semi-global alignment DP (with size guards to prevent DoS).
+    /// The passage of `content` most like `search`, for the error that says
+    /// the search text isn't there. Semi-global alignment DP, with size
+    /// guards to prevent DoS.
     ///
     /// Uses a two-phase approach:
     /// 1. Forward pass: find the best end position where the search text aligns
@@ -455,7 +552,10 @@ impl EditEngine {
     ///
     /// Complexity: O(n * m) vs the previous sliding window O(n * m³)
     #[allow(clippy::needless_range_loop)] // DP loops index multiple arrays by j
-    fn fuzzy_find_levenshtein(&self, content: &str, search: &str) -> Option<Found> {
+    fn closest_passage(&self, content: &str, search: &str) -> Closest {
+        if !self.config.allow_fuzzy_match {
+            return Closest::NotLookedFor;
+        }
         let content_chars: Vec<char> = content.chars().collect();
         let search_chars: Vec<char> = search.chars().collect();
         let n = content_chars.len();
@@ -466,7 +566,7 @@ impl EditEngine {
             || m > self.config.max_search_len
             || n * m > self.config.max_fuzzy_budget
         {
-            return None;
+            return Closest::NotLookedFor;
         }
 
         let threshold = (m as f32 * (1.0 - self.config.max_fuzzy_distance)) as usize;
@@ -508,7 +608,9 @@ impl EditEngine {
             }
         }
 
-        let (end_char_idx, _) = best_end?;
+        let Some((end_char_idx, distance)) = best_end else {
+            return Closest::Nothing;
+        };
 
         // --- Phase 2: Backward DP to find optimal start position ---
         // Align reverse(search) against reverse(content[..end]) to find match length.
@@ -538,7 +640,9 @@ impl EditEngine {
             }
         }
 
-        let (match_char_len, _) = best_len?;
+        let Some((match_char_len, _)) = best_len else {
+            return Closest::Nothing;
+        };
         let start_char_idx = end_char_idx - match_char_len;
 
         // Convert character indices to byte positions
@@ -551,31 +655,36 @@ impl EditEngine {
             .map(|c| c.len_utf8())
             .sum();
 
-        Some(Found {
+        Closest::Passage {
             span: (start_byte, match_byte_len),
-            count: if tied_elsewhere { 2 } else { 1 },
-        })
+            // Rounded down, so only identical text would read as 100%.
+            similarity: (m - distance.min(m)) * 100 / m,
+            tied_elsewhere,
+        }
     }
 
-    /// Generate a unified-style diff preview from old and new content.
+    /// A unified diff from `old_content` to `new_content`: each changed
+    /// passage as a hunk with [`DIFF_CONTEXT_LINES`] unchanged lines either
+    /// side. Empty when the two are the same.
+    ///
+    /// This used to list every line of the note with a marker in front, so
+    /// the "diff" of a one-line edit to a long note was the whole note.
     fn generate_diff(old_content: &str, new_content: &str) -> String {
-        use similar::{ChangeTag, TextDiff};
-
-        let diff = TextDiff::from_lines(old_content, new_content);
-        let mut preview = String::new();
-
-        for change in diff.iter_all_changes() {
-            let sign = match change.tag() {
-                ChangeTag::Delete => "-",
-                ChangeTag::Insert => "+",
-                ChangeTag::Equal => " ",
-            };
-            preview.push_str(&format!("{} {}", sign, change));
-        }
-
-        preview
+        similar::TextDiff::configure()
+            .timeout(DIFF_TIME_LIMIT)
+            .diff_lines(old_content, new_content)
+            .unified_diff()
+            .context_radius(DIFF_CONTEXT_LINES)
+            .to_string()
     }
 }
+
+/// How many unchanged lines a diff shows either side of a change.
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// How long the diff may look for the smallest set of changes before it
+/// settles for a correct but coarser one.
+const DIFF_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Default for EditEngine {
     fn default() -> Self {
@@ -589,7 +698,6 @@ enum MatchType {
     Exact,
     WhitespaceInsensitive,
     IndentationPreserving,
-    FuzzyLevenshtein,
 }
 
 impl MatchType {
@@ -598,9 +706,57 @@ impl MatchType {
             Self::Exact => "exact",
             Self::WhitespaceInsensitive => "whitespace-insensitive",
             Self::IndentationPreserving => "indentation-preserving",
-            Self::FuzzyLevenshtein => "fuzzy (Levenshtein)",
         }
     }
+}
+
+/// What [`EditEngine::closest_passage`] found for a search that matched
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Closest {
+    /// The passage most like the search text.
+    Passage {
+        /// Its `(start, len)` in bytes.
+        span: (usize, usize),
+        /// How much of the search text it shares, in percent.
+        similarity: usize,
+        /// Whether a second passage, clear of this one, is as close.
+        tied_elsewhere: bool,
+    },
+    /// No passage is similar enough to be worth showing.
+    Nothing,
+    /// The search was turned off, or the note and search text together are
+    /// past the work budget.
+    NotLookedFor,
+}
+
+/// The most of a closest passage that an error quotes, in characters.
+const MAX_QUOTED_CHARS: usize = 2_000;
+
+/// The whole lines of `content` that the `len` bytes at `pos` lie on: the
+/// 1-indexed numbers of the first and last, and their text with `\n` between
+/// lines. Text past [`MAX_QUOTED_CHARS`] is left out and said to be.
+fn whole_lines(content: &str, pos: usize, len: usize) -> (usize, usize, String) {
+    let start = content[..pos].rfind('\n').map_or(0, |at| at + 1);
+    let span_end = pos + len;
+    // A passage that ends with its line's `\n` ends on that line. Any other
+    // runs to the end of the line it stops in.
+    let end = match content[pos..span_end].strip_suffix('\n') {
+        Some(_) => span_end - 1,
+        None => content[span_end..]
+            .find('\n')
+            .map_or(content.len(), |at| span_end + at),
+    };
+    let passage = &content[start..end];
+
+    let first_line = content[..start].matches('\n').count() + 1;
+    let last_line = first_line + passage.matches('\n').count();
+    let mut shown = passage.chars().filter(|&c| c != '\r');
+    let mut text: String = shown.by_ref().take(MAX_QUOTED_CHARS).collect();
+    if shown.next().is_some() {
+        text.push_str("\n[the rest of the passage is left out]");
+    }
+    (first_line, last_line, text)
 }
 
 /// Where a strategy matched, and in how many places. A count above one is
@@ -620,8 +776,15 @@ impl Found {
         }
     }
 
-    fn unique(self, match_type: MatchType) -> Result<(usize, usize)> {
-        check_unique(self.count, match_type)?;
+    fn unique(self, match_type: MatchType) -> std::result::Result<(usize, usize), String> {
+        if self.count > 1 {
+            return Err(format!(
+                "Search text matches {} places ({}); include enough surrounding \
+                 lines that it matches exactly one",
+                self.count,
+                match_type.description()
+            ));
+        }
         Ok(self.span)
     }
 }
@@ -639,15 +802,36 @@ fn count_exact(content: &str, search: &str) -> usize {
     count
 }
 
-fn check_unique(count: usize, match_type: MatchType) -> Result<()> {
-    if count > 1 {
-        return Err(Error::Other(format!(
-            "Search text matches {count} places ({}); include enough surrounding \
-             lines that it matches exactly one",
-            match_type.description()
-        )));
+/// The texts an exact search looks for: `search` as given and, when it spans
+/// lines and the note has Windows line endings, `search` with those.
+fn search_forms<'a>(content: &str, search: &'a str) -> Vec<Cow<'a, str>> {
+    let mut forms = vec![Cow::Borrowed(search)];
+    if content.contains("\r\n") && search.contains('\n') {
+        let windows = with_crlf(search);
+        if windows != search {
+            forms.push(Cow::Owned(windows));
+        }
     }
-    Ok(())
+    forms
+}
+
+/// `text` with every line ending written `\r\n`.
+fn with_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// The line ending `content` uses at byte `pos`: that of the line `pos` is
+/// on, or of the line before when `pos` is on the last line and it has none.
+/// `\n` for a note of one line.
+fn line_ending_at(content: &str, pos: usize) -> &'static str {
+    let newline = content[pos..]
+        .find('\n')
+        .map(|at| pos + at)
+        .or_else(|| content[..pos].rfind('\n'));
+    match newline {
+        Some(at) if content[..at].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 /// Compute SHA-256 hash of content (with Unicode NFC normalization). Lives in
@@ -753,7 +937,7 @@ second new
         let err = engine.parse_blocks(input).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("`=======`") && msg.contains("turbovault-u9w"),
+            msg.contains("`=======`") && msg.contains("exactly once"),
             "expected u9w ambiguity error, got: {msg}"
         );
     }
@@ -768,7 +952,7 @@ second new
             "<<<<<<< SEARCH\nold\n=======\nnew with\n=======\nan extra divider\n>>>>>>> REPLACE";
         let err = engine.parse_blocks(input).unwrap_err();
         assert!(
-            err.to_string().contains("turbovault-u9w"),
+            err.to_string().contains("exactly once"),
             "expected u9w ambiguity error, got: {err}"
         );
     }
@@ -847,7 +1031,7 @@ second new
         let input = "<<<<<<< SEARCH\nbefore\n=======\nmid\n=======\nafter\n>>>>>>> REPLACE";
         let err = engine.parse_blocks(input).unwrap_err().to_string();
         assert!(
-            err.contains("widen") && err.contains("turbovault-74v"),
+            err.contains("widen") && !err.contains("turbovault-"),
             "expected wider-fence suggestion, got: {err}"
         );
     }
@@ -904,17 +1088,137 @@ second new
         );
     }
 
+    /// The error for `search` against `content`, which must not be edited.
+    fn refusal(content: &str, search: &str) -> String {
+        let error = EditEngine::new()
+            .apply_edits(content, &one_block(search, "REPLACED"), false)
+            .expect_err("text that is not in the note must not be edited");
+        assert!(matches!(error, Error::ValidationError { .. }), "{error:?}");
+        error.to_string()
+    }
+
+    /// A log with entries for the 27th and the 29th, and a block for the
+    /// 28th. Edit distance took the digit for a typo and rewrote the entry
+    /// for the 27th, reporting only "used fuzzy matching".
     #[test]
-    fn a_fuzzy_match_tied_in_two_places_is_refused() {
-        let engine = EditEngine::new();
+    fn an_edit_for_a_date_that_is_not_there_is_refused_and_shows_the_closest_entry() {
+        let note = "## 2026-11-27\nShipped the importer.\n\n## 2026-11-29\nFixed the build.\n";
+        let error = refusal(note, "## 2026-11-28\nShipped the importer.");
+        assert!(error.contains("not in the note"), "{error}");
+        assert!(error.contains("lines 1 to 2 (97% similar)"), "{error}");
+        assert!(
+            error.contains("\n## 2026-11-27\nShipped the importer.\n"),
+            "{error}"
+        );
+    }
+
+    /// Frontmatter with `status` and `state`, and a block for a `status`
+    /// value the note doesn't have. The `state` line used to be replaced.
+    #[test]
+    fn an_edit_for_a_value_that_is_not_there_is_refused_and_shows_the_closest_line() {
+        let note = "---\nstatus: active\nstate: archived\n---\nBody\n";
+        let error = refusal(note, "status: archived");
+        assert!(error.contains("line 3 (87% similar)"), "{error}");
+        assert!(error.contains("\nstate: archived\n"), "{error}");
+    }
+
+    /// A block meant for the body used to land on the frontmatter line that
+    /// looked most like it.
+    #[test]
+    fn an_edit_meant_for_the_body_does_not_land_on_the_frontmatter() {
+        let note = "---\ntitle: Quarterly plan\n---\n# Notes\n\nNothing about titles here.\n";
+        let error = refusal(note, "title: Quarterly plans");
+        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains("title: Quarterly plan"), "{error}");
+    }
+
+    /// A person changed 25 to 40 after the agent read the note. The agent's
+    /// block still says 25, and used to overwrite the 40.
+    #[test]
+    fn an_edit_does_not_overwrite_a_number_someone_changed() {
+        let note = "# Budget\n\nThe ceiling for travel is 40 thousand this year.\n";
+        let error = refusal(note, "The ceiling for travel is 25 thousand this year.");
+        assert!(error.contains("line 3 (95% similar)"), "{error}");
+        assert!(
+            error.contains("The ceiling for travel is 40 thousand this year."),
+            "{error}"
+        );
+    }
+
+    /// The text to retry with is the whole line the closest passage is on,
+    /// so a SEARCH that named part of a line is shown where that part sits.
+    #[test]
+    fn the_closest_passage_is_shown_as_whole_lines() {
+        let note = "intro\nsay hello brave new world, today\noutro\n";
+        let error = refusal(note, "hello brave new wurld");
+        assert!(error.contains("line 2 (95% similar)"), "{error}");
+        assert!(
+            error.contains("\nsay hello brave new world, today\n"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_search_as_close_to_two_passages_says_so() {
         let line = "The quick brown fox jumps over the lazy dog";
         let content = format!("{line}!\nsomething else entirely here\n{line}?\n");
-        let search = format!("{line}.");
+        let error = refusal(&content, &format!("{line}."));
+        assert!(error.contains("line 1 (97% similar)"), "{error}");
         assert!(
-            engine
-                .apply_blocks(&content, &one_block(&search, "x"))
-                .is_err()
+            error.contains("Another passage is just as close"),
+            "{error}"
         );
+    }
+
+    #[test]
+    fn a_search_unlike_anything_in_the_note_shows_no_passage() {
+        let error = refusal(
+            "# Groceries\n\n- oat milk\n- rye bread\n",
+            "fn main() { println!(\"hello\"); }",
+        );
+        assert!(
+            error.contains("Nothing in the note is close to it"),
+            "{error}"
+        );
+        assert!(!error.contains("similar"), "{error}");
+    }
+
+    /// The closest passage in a note with Windows line endings is shown
+    /// without its carriage returns, and a long one is cut short.
+    #[test]
+    fn the_closest_passage_is_shown_clean_and_bounded() {
+        let error = refusal("one\r\ntwo plus two\r\nthree\r\n", "two plus too\nthree");
+        assert!(error.contains("lines 2 to 3"), "{error}");
+        assert!(error.contains("\ntwo plus two\nthree\n"), "{error}");
+        assert!(!error.contains('\r'), "{error:?}");
+
+        let long_line = "é".repeat(3_000);
+        let search = format!("{}e", "é".repeat(2_999));
+        let error = refusal(&format!("{long_line}\n"), &search);
+        assert!(
+            error.contains("[the rest of the passage is left out]"),
+            "{error}"
+        );
+        assert!(error.chars().count() < 3_000, "{}", error.chars().count());
+    }
+
+    /// With the closest-passage search turned off, a miss is still a
+    /// refusal. It just names no passage.
+    #[test]
+    fn a_miss_without_the_closest_passage_search_is_still_refused() {
+        let engine = EditEngine::with_config(EditConfig {
+            allow_fuzzy_match: false,
+            ..EditConfig::default()
+        });
+        let error = engine
+            .apply_blocks(
+                "the quikc brown foxes",
+                &one_block("the quick brown foxes", "x"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not in the note"), "{error}");
+        assert!(!error.contains("similar"), "{error}");
     }
 
     #[test]
@@ -929,13 +1233,115 @@ second new
         assert_eq!(out, "- [ ] one\n- [x] two\n");
     }
 
+    /// An empty search matched at byte 0, so the replacement went in front
+    /// of the note: before the frontmatter's opening `---` and on its line,
+    /// which left the note without frontmatter.
     #[test]
-    fn an_empty_search_still_means_the_start() {
+    fn an_empty_search_is_refused_and_says_how_to_add_text() {
+        let engine = EditEngine::new();
+        let note = "---\ntitle: Plan\n---\n# Plan\n\nBody\n";
+        for search in ["", " ", "\n", "  \n\t"] {
+            let error = engine
+                .apply_blocks(note, &one_block(search, "## Next steps\n- ship it"))
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::ValidationError { .. }),
+                "{search:?}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("SEARCH text is empty"), "{text}");
+            assert!(text.contains("`append` or `prepend`"), "{text}");
+        }
+    }
+
+    /// The empty SEARCH as it arrives from a caller: a block with nothing
+    /// between the SEARCH marker and the divider.
+    #[test]
+    fn a_block_with_nothing_to_search_for_is_refused() {
+        let engine = EditEngine::new();
+        let blocks = engine
+            .parse_blocks("<<<<<<< SEARCH\n=======\n## Next steps\n>>>>>>> REPLACE")
+            .unwrap();
+        assert_eq!(blocks[0].search, "");
+        assert!(engine.apply_edits("# Plan\n", &blocks, false).is_err());
+    }
+
+    /// A block's lines are joined with `\n`. In a note with Windows line
+    /// endings a search of several lines then never matched exactly, the
+    /// whitespace-insensitive strategy matched it instead, and the
+    /// replacement went in with bare `\n` between its lines.
+    #[test]
+    fn a_multi_line_edit_of_a_crlf_note_is_exact_and_keeps_crlf() {
+        let engine = EditEngine::new();
+        let content = "# Tasks\r\n- [ ] one\r\n- [ ] two\r\n- [ ] three\r\n";
+        let (out, warnings) = engine
+            .apply_blocks(
+                content,
+                &one_block(
+                    "- [ ] one\n- [ ] two",
+                    "- [x] one\n- [x] two\n- [ ] two and a half",
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            "# Tasks\r\n- [x] one\r\n- [x] two\r\n- [ ] two and a half\r\n- [ ] three\r\n"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_one_line_search_replaced_by_several_lines_keeps_crlf() {
         let engine = EditEngine::new();
         let (out, _) = engine
-            .apply_blocks("body\n", &one_block("", "head\n"))
+            .apply_blocks("one\r\ntwo\r\nlast", &one_block("last", "last\nand more"))
             .unwrap();
-        assert_eq!(out, "head\nbody\n");
+        assert_eq!(out, "one\r\ntwo\r\nlast\r\nand more");
+    }
+
+    #[test]
+    fn a_close_match_in_a_crlf_note_keeps_crlf() {
+        let engine = EditEngine::new();
+        let content = "one\r\n  hello    world\r\n  foo   bar\r\nafter\r\n";
+        let (out, warnings) = engine
+            .apply_blocks(content, &one_block("hello world\nfoo bar", "a\nb\nc"))
+            .unwrap();
+        assert_eq!(out, "one\r\na\r\nb\r\nc\r\nafter\r\n");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    /// A note with `\n` line endings is written to with `\n`, and so is the
+    /// `\n` part of a note that mixes the two.
+    #[test]
+    fn replaced_text_takes_the_line_ending_where_it_goes() {
+        let engine = EditEngine::new();
+        let (out, _) = engine
+            .apply_blocks("one\ntwo\nthree\n", &one_block("two", "2\n2.5"))
+            .unwrap();
+        assert_eq!(out, "one\n2\n2.5\nthree\n");
+
+        let mixed = "dos one\r\ndos two\r\nunix one\nunix two\n";
+        let (out, _) = engine
+            .apply_blocks(mixed, &one_block("unix one", "unix 1\nunix 1.5"))
+            .unwrap();
+        assert_eq!(out, "dos one\r\ndos two\r\nunix 1\nunix 1.5\nunix two\n");
+        let (out, _) = engine
+            .apply_blocks(mixed, &one_block("dos one\ndos two", "dos 1\ndos 2"))
+            .unwrap();
+        assert_eq!(out, "dos 1\r\ndos 2\r\nunix one\nunix two\n");
+    }
+
+    /// A search of several lines that is in the note twice, once with each
+    /// kind of line ending, is still in the note twice.
+    #[test]
+    fn a_search_matching_under_both_line_endings_is_ambiguous() {
+        let engine = EditEngine::new();
+        let content = "a\r\nb\r\nmiddle\r\na\nb\n";
+        let error = engine
+            .apply_blocks(content, &one_block("a\nb", "x"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("matches 2 places"), "{error}");
     }
 
     #[test]
@@ -1005,7 +1411,7 @@ second new
     // New comprehensive tests
     // -------------------------------------------------------------------------
 
-    /// Levenshtein path must be skipped (not hang) when
+    /// The closest-passage search must be skipped (not hang) when
     /// content.len() * search.len() > 10_000_000 budget.
     ///
     /// With content of 100_000 chars and search of 200 chars the product is
@@ -1021,52 +1427,30 @@ second new
         let search = "z".repeat(200); // product = 100_000 * 200 = 20_000_000 > 10_000_000
         let replace = "REPLACED";
 
-        // No strategy should find a match (none of the 'z' patterns exist in
-        // the all-'a' content), and crucially the Levenshtein path must be
-        // skipped rather than running — so this must return quickly (no hang).
-        let result = engine.find_and_replace(&content, &search, replace);
-        assert!(
-            result.is_err(),
-            "Expected an error when no match is found after strategies are exhausted"
-        );
+        // No strategy finds a match (none of the 'z' patterns exist in the
+        // all-'a' content), and crucially the closest-passage search must be
+        // skipped rather than running, so this must return quickly (no hang)
+        // and claim nothing about what the note holds.
+        let error = engine
+            .find_and_replace(&content, &search, replace)
+            .expect_err("no match is found after the strategies are exhausted");
+        assert!(error.contains("not in the note"), "{error}");
+        assert!(!error.contains("Nothing in the note is close"), "{error}");
     }
 
-    /// A slight character transposition must be caught by the Levenshtein
-    /// fuzzy strategy.
-    ///
-    /// We use a 20-char string where a single-character transposition yields a
-    /// Levenshtein distance of 2, which is within the 15% budget for strings
-    /// of that length (2/20 = 10% < 15%).
+    /// A slight character transposition is within reach of edit distance,
+    /// and used to be edited on the strength of it. It is refused now, and
+    /// the passage that was nearly named is shown.
     #[test]
-    fn test_levenshtein_fuzzy_match() {
-        let engine = EditEngine::with_config(EditConfig {
-            // Disable the earlier strategies so we exercise only the Levenshtein path.
-            allow_whitespace_flex: false,
-            allow_indent_flex: false,
-            allow_fuzzy_match: true,
-            max_fuzzy_distance: 0.85, // threshold = floor(20 * 0.15) = 3
-            ..EditConfig::default()
-        });
-
-        // "the quikc brown foxes" — "quick" is misspelled as "quikc"
-        // Distance from "the quick brown foxes" is 2 (swap i↔k), which is ≤ 3.
+    fn a_near_match_is_shown_and_never_edited() {
+        // "the quikc brown foxes": "quick" is misspelled as "quikc", which
+        // is two edits from "the quick brown foxes".
         let content = "the quikc brown foxes";
-        let search = "the quick brown foxes";
-        let replace = "the quick brown foxes";
-
-        let result = engine.find_and_replace(content, search, replace);
-        assert!(
-            result.is_ok(),
-            "Levenshtein strategy should find the near-match: {:?}",
-            result.err()
-        );
-
-        let (_, match_type) = result.unwrap();
-        assert_eq!(
-            match_type,
-            MatchType::FuzzyLevenshtein,
-            "Expected FuzzyLevenshtein match type"
-        );
+        let error = EditEngine::new()
+            .find_and_replace(content, "the quick brown foxes", "the quick brown foxes")
+            .expect_err("a near match is not a match");
+        assert!(error.contains("line 1 (90% similar)"), "{error}");
+        assert!(error.contains("the quikc brown foxes"), "{error}");
     }
 
     /// Tab-delimited content should be matched by the whitespace-insensitive
@@ -1180,8 +1564,12 @@ second new
         // We verify it by reading original again — it should be unchanged.
         // Also check that the result metadata is consistent.
         assert!(edit_result.success);
-        assert!(
-            edit_result.diff_preview.is_some(),
+        assert_eq!(
+            edit_result.diff_preview.as_deref(),
+            Some(
+                "@@ -1 +1 @@\n-original content\n\\ No newline at end of file\n\
+                 +new content\n\\ No newline at end of file\n"
+            ),
             "dry_run should populate diff_preview"
         );
 
@@ -1196,27 +1584,102 @@ second new
         );
     }
 
+    /// A one-line edit to a long note used to return every line of the note
+    /// as its "diff": 150 KB for a 150 KB note.
+    #[test]
+    fn the_diff_of_a_small_edit_to_a_long_note_is_small() {
+        let engine = EditEngine::new();
+        let mut lines: Vec<String> = (1..=5_000)
+            .map(|n| format!("- item {n} of the long list"))
+            .collect();
+        lines[2_499] = "- [ ] the one task".to_string();
+        let content = lines.join("\n") + "\n";
+        assert!(content.len() > 100_000);
+
+        for dry_run in [true, false] {
+            let (result, _) = engine
+                .apply_edits(
+                    &content,
+                    &one_block("- [ ] the one task", "- [x] the one task"),
+                    dry_run,
+                )
+                .unwrap();
+            assert_eq!(
+                result.diff_preview.as_deref(),
+                Some(
+                    "@@ -2497,7 +2497,7 @@\n \
+                     - item 2497 of the long list\n \
+                     - item 2498 of the long list\n \
+                     - item 2499 of the long list\n\
+                     -- [ ] the one task\n\
+                     +- [x] the one task\n \
+                     - item 2501 of the long list\n \
+                     - item 2502 of the long list\n \
+                     - item 2503 of the long list\n"
+                ),
+                "dry_run: {dry_run}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_diff_has_one_hunk_for_each_changed_passage() {
+        let engine = EditEngine::new();
+        let content: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let blocks = vec![
+            SearchReplaceBlock {
+                search: "line 5\n".into(),
+                replace: "line five\nand a half\n".into(),
+            },
+            SearchReplaceBlock {
+                search: "line 30\n".into(),
+                replace: String::new(),
+            },
+        ];
+        let (result, _) = engine.apply_edits(&content, &blocks, false).unwrap();
+        let diff = result.diff_preview.unwrap();
+        assert_eq!(diff.matches("@@ -").count(), 2, "{diff}");
+        assert!(diff.contains("@@ -2,7 +2,8 @@"), "{diff}");
+        assert!(
+            diff.contains("-line 5\n+line five\n+and a half\n"),
+            "{diff}"
+        );
+        assert!(diff.contains("-line 30\n"), "{diff}");
+        assert!(!diff.contains("line 15"), "{diff}");
+    }
+
+    #[test]
+    fn blocks_that_change_nothing_have_no_diff() {
+        let (result, new_content) = EditEngine::new()
+            .apply_edits("same\n", &one_block("same", "same"), true)
+            .unwrap();
+        assert_eq!(new_content, "same\n");
+        assert_eq!(result.diff_preview, None);
+    }
+
     /// Non-matching SEARCH blocks must return an error promptly, not hang.
     /// Regression test for https://github.com/Epistates/turbovault/issues/10
     ///
     /// Uses a 200KB note (large vault MOC-sized) with a 500-char search block
     /// to simulate a realistic worst case. The old O(n·m³) sliding window
-    /// would hang for minutes; the O(n·m) semi-global DP finishes in <100ms.
+    /// hung for minutes. Checked without a wall-clock limit, which a busy
+    /// machine misses: the edit-distance search is skipped once the note and
+    /// the search together are past the work budget, and what still runs
+    /// grows in proportion to the note, measured as the ratio of two sizes in
+    /// the same run.
     #[test]
     fn test_no_match_returns_error_promptly() {
         let engine = EditEngine::new();
 
-        // 200KB note — representative of a large vault's biggest files.
-        // ~4,400 lines of mixed markdown content.
-        let content = "## Section heading\n\nThe quick brown fox jumps over the lazy dog. \
+        // ~4,400 lines of mixed markdown per 200KB.
+        let section = "## Section heading\n\nThe quick brown fox jumps over the lazy dog. \
             This is a paragraph with enough variation to make fuzzy matching work hard.\n\n\
             - bullet point with `inline code` and *emphasis*\n\
-            - another item [[with a wikilink]] and #tag\n\n"
-            .repeat(1_000);
+            - another item [[with a wikilink]] and #tag\n\n";
+        let small = section.repeat(250);
+        let large = section.repeat(1_000);
 
-        // 500-char search block that doesn't appear anywhere — long enough
-        // to hit the Levenshtein strategy on medium files while the budget
-        // guard correctly bails on this large one.
+        // 500-char search block that doesn't appear anywhere.
         let search = "fn completely_nonexistent_function() {\n    \
             let result = some_api::call_that_never_existed(param1, param2);\n    \
             match result {\n        \
@@ -1228,18 +1691,35 @@ second new
             }";
         let replace = "replacement";
 
-        let start = std::time::Instant::now();
-        let result = engine.find_and_replace(&content, search, replace);
-        let elapsed = start.elapsed();
-
         assert!(
-            result.is_err(),
+            engine.find_and_replace(&large, search, replace).is_err(),
             "Expected an error when SEARCH text has no match"
         );
+        // Past the budget, the quadratic search doesn't run at all.
+        assert!(matches!(
+            engine.closest_passage(&large, search),
+            Closest::NotLookedFor
+        ));
+
+        // What runs is linear: four times the note takes about four times as
+        // long, far from the sixteen a quadratic search would. The fastest
+        // of a few runs of each leaves out time the machine spent elsewhere.
+        let fastest = |content: &str| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = engine.find_and_replace(content, search, replace);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (small_time, large_time) = (fastest(&small), fastest(&large));
+        let ratio = large_time.as_secs_f64() / small_time.as_secs_f64().max(1e-9);
         assert!(
-            elapsed.as_millis() < 100,
-            "Non-matching SEARCH on 200KB content should return within 100ms, took {:?}",
-            elapsed
+            ratio < 10.0,
+            "4x the note took {ratio:.1}x as long ({small_time:?} -> {large_time:?}); \
+             the no-match path should grow linearly"
         );
     }
 

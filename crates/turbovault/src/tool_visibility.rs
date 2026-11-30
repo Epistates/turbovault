@@ -209,12 +209,17 @@ impl ToolVisibilitySettings {
     }
 }
 
-/// Default TurboVault user config path.
+/// Default TurboVault user config path: `.turbovault/config.yaml` in the
+/// home directory. The home directory is looked up the way `~` is expanded
+/// everywhere else, so it is found on Windows too, where `HOME` is usually
+/// unset.
 pub fn default_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .map(|home| home.join(".turbovault").join("config.yaml"))
+    let home = shellexpand::tilde("~");
+    (home != "~").then(|| {
+        PathBuf::from(home.as_ref())
+            .join(".turbovault")
+            .join("config.yaml")
+    })
 }
 
 fn extend_clean(target: &mut Vec<String>, values: Vec<String>) {
@@ -354,6 +359,23 @@ tool_visibility:
             ..Default::default()
         };
         assert!(settings.has_rules());
+    }
+
+    /// The default config file is in the home directory `~` expands to.
+    #[test]
+    fn the_default_config_path_is_under_the_home_directory() {
+        let home = shellexpand::tilde("~");
+        if home == "~" {
+            return;
+        }
+        assert_eq!(
+            default_config_path(),
+            Some(
+                PathBuf::from(home.as_ref())
+                    .join(".turbovault")
+                    .join("config.yaml")
+            )
+        );
     }
 
     #[test]

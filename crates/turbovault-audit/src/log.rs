@@ -73,6 +73,12 @@ pub struct AuditEntry {
     /// Anything else the operation recorded, as a JSON object.
     #[serde(default)]
     pub metadata: serde_json::Value,
+    /// The plan this entry was one change of: every entry one write, one
+    /// batch or one rollback produced shares it, so `audit_log` and
+    /// `rollback_note` can show and undo them together. `None` on entries
+    /// recorded before plans had ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
     /// Who and what the operation was done for, when known. Recorded from
     /// the [`AuditContext`] the operation ran in if the entry has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +144,7 @@ impl AuditEntry {
             before_snapshot_id: None,
             after_snapshot_id: None,
             metadata: serde_json::json!({}),
+            transaction_id: None,
             context: None,
             prev_hash: None,
         }
@@ -160,6 +167,12 @@ impl AuditEntry {
     pub fn with_after(mut self, hash: impl Into<String>, snapshot_id: impl Into<String>) -> Self {
         self.after_hash = Some(hash.into());
         self.after_snapshot_id = Some(snapshot_id.into());
+        self
+    }
+
+    /// Record the plan the entry was one change of.
+    pub fn with_transaction_id(mut self, id: impl Into<String>) -> Self {
+        self.transaction_id = Some(id.into());
         self
     }
 
@@ -468,6 +481,19 @@ impl AuditLog {
             }
         }
 
+        Ok(entries)
+    }
+
+    /// The entries of one transaction, oldest first: what one plan
+    /// recorded ([`AuditEntry::transaction_id`]).
+    pub async fn transaction(&self, transaction_id: &str) -> Result<Vec<AuditEntry>> {
+        let mut entries: Vec<AuditEntry> = self
+            .query(&AuditFilter::new().with_limit(usize::MAX))
+            .await?
+            .into_iter()
+            .filter(|entry| entry.transaction_id.as_deref() == Some(transaction_id))
+            .collect();
+        entries.reverse();
         Ok(entries)
     }
 

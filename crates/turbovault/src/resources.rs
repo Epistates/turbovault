@@ -72,7 +72,9 @@ Preferred languages include `rust`, `bash`, `json`, `yaml`, `toml`, `mermaid`, `
 - Completed task: `- [x] Publish v1.0 release notes`
 - In-progress task: `- [/] Investigate parser edge cases`
 - Cancelled task: `- [-] Deprecated task`
-- Nested tasks in lists are fully supported
+- Any other single character is a custom status: `- [?] Needs a decision`
+- Tasks in numbered lists, quotes and callouts are read the same way
+- Nested tasks in lists are fully supported, each as a task of its own
 - Dataview-style inline fields (`key:: value`) remain intact for downstream tooling
 
 ### Callouts (Admonitions)
@@ -86,7 +88,7 @@ Create highlighted information boxes with callouts:
 > - **Formatting works too**
 ```
 
-Recognized structured callout types: `note`, `tip`, `info`, `todo`, `important`, `success`, `question`, `warning`, `failure`, `danger`, `bug`, `example`, `quote`. Aliases include `fail`, `missing`, `error`, and `cite`. Other Obsidian callout identifiers are accepted syntactically but mapped to `note` by the current `CalloutType` enum.
+Recognized structured callout types: `note`, `abstract`, `tip`, `info`, `todo`, `important`, `success`, `question`, `warning`, `failure`, `danger`, `bug`, `example`, `quote`. Obsidian's aliases are read as their type: `summary`, `tldr`, `hint`, `check`, `done`, `help`, `faq`, `caution`, `attention`, `fail`, `missing`, `error`, and `cite`. Any other identifier, such as a custom `[!my-type]`, is a callout mapped to `note` by the current `CalloutType` enum. The marker goes on the first line of the quote, and a callout can be nested in another (`> > [!tip]`).
 
 ### Tables
 

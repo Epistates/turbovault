@@ -12,7 +12,7 @@
       "readOnlyHint": true,
       "title": "Get Vault Context"
     },
-    "description": "Start here. In one call: the active vault and every registered vault, the active vault's note and link counts and health score, the markdown dialect it uses, and the tools grouped by task. If no vault is active, it says how to add one.",
+    "description": "Start here. In one call: the active vault and every registered vault; for the vault the call is about (the one named in `vault`, else the active one), its note and link counts and health score, its conventions note (how its owner wants it organized and written: the note its .turbovault.yaml names, or its AGENTS.md when it has a .turbovault.yaml), and the folders it keeps immutable; the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
     "inputSchema": {
       "$defs": {
         "ResponseFormat": {
@@ -36,10 +36,10 @@
               "type": "null"
             }
           ],
-          "description": "`detailed` (default) or `concise`. Concise leaves out `markdown_dialect` and `tools`, which are the same on every call; ask for them once."
+          "description": "`detailed` (default) or `concise`. Concise leaves out `markdown_dialect` and `tools`, which are the same on every call, and the text of the conventions note; ask for them once."
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -48,43 +48,24 @@
     "name": "get_vault_context",
     "outputSchema": {
       "$defs": {
-        "HealthInfo": {
+        "Conventions": {
           "properties": {
-            "broken_links_count": {
-              "type": "integer"
+            "content": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "dead_end_notes_count": {
-              "type": "integer"
+            "path": {
+              "type": "string"
             },
-            "health_score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "hub_notes_count": {
-              "type": "integer"
-            },
-            "is_healthy": {
+            "truncated": {
               "type": "boolean"
-            },
-            "orphaned_notes_count": {
-              "type": "integer"
-            },
-            "total_links": {
-              "type": "integer"
-            },
-            "total_notes": {
-              "type": "integer"
             }
           },
           "required": [
-            "total_notes",
-            "total_links",
-            "broken_links_count",
-            "orphaned_notes_count",
-            "dead_end_notes_count",
-            "hub_notes_count",
-            "health_score",
-            "is_healthy"
+            "path",
+            "truncated"
           ],
           "type": "object"
         },
@@ -184,8 +165,6 @@
               "items": {
                 "type": "string"
               },
-              "maxItems": 3,
-              "minItems": 3,
               "type": "array"
             },
             "top_types": {
@@ -227,72 +206,54 @@
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             },
             "batch": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 1,
-              "minItems": 1,
               "type": "array"
             },
             "file_operations": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 8,
-              "minItems": 8,
               "type": "array"
             },
             "link_analysis": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             },
             "metadata": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 3,
-              "minItems": 3,
               "type": "array"
             },
             "obsidian": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 5,
-              "minItems": 5,
               "type": "array"
             },
             "search": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             },
             "templates": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 3,
-              "minItems": 3,
               "type": "array"
             },
             "vault_management": {
               "items": {
                 "type": "string"
               },
-              "maxItems": 4,
-              "minItems": 4,
               "type": "array"
             }
           },
@@ -320,15 +281,31 @@
               },
               "type": "array"
             },
-            "current_stats": {
+            "conventions": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/HealthInfo"
+                  "$ref": "#/$defs/Conventions"
                 },
                 {
                   "type": "null"
                 }
               ]
+            },
+            "current_stats": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultHealth"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "immutable": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "markdown_dialect": {
               "anyOf": [
@@ -353,6 +330,12 @@
             "ready": {
               "type": "boolean"
             },
+            "rules_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "tools": {
               "anyOf": [
                 {
@@ -362,12 +345,58 @@
                   "type": "null"
                 }
               ]
+            },
+            "vault": {
+              "type": "string"
             }
           },
           "required": [
+            "vault",
             "active_vault",
             "all_vaults",
             "ready"
+          ],
+          "type": "object"
+        },
+        "VaultHealth": {
+          "properties": {
+            "broken_links_count": {
+              "type": "integer"
+            },
+            "dead_end_notes_count": {
+              "type": "integer"
+            },
+            "health_score": {
+              "maximum": 255,
+              "type": "integer"
+            },
+            "hub_notes_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_healthy": {
+              "type": "boolean"
+            },
+            "orphaned_notes_count": {
+              "type": "integer"
+            },
+            "total_links": {
+              "type": "integer"
+            },
+            "total_notes": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "total_notes",
+            "total_links",
+            "broken_links_count",
+            "orphaned_notes_count",
+            "dead_end_notes_count",
+            "health_score",
+            "is_healthy"
           ],
           "type": "object"
         },
@@ -454,7 +483,7 @@
       "readOnlyHint": true,
       "title": "Read Note"
     },
-    "description": "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
+    "description": "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Those tools return the note's new `hash` in turn, so a note doesn't have to be read again between changes. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -508,7 +537,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -696,7 +725,7 @@
       "readOnlyHint": false,
       "title": "Write Note"
     },
-    "description": "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
+    "description": "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash, so a change made since isn't lost; creating needs none. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -713,7 +742,7 @@
           "type": "string"
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet.",
+          "description": "The note's `hash` from your last read_note of it or write to it. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet. Omit it to append or prepend to whatever is there now.",
           "type": [
             "string",
             "null"
@@ -727,11 +756,11 @@
           ]
         },
         "path": {
-          "description": "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. Missing folders are created.",
+          "description": "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. A path with no extension is refused. Missing folders are created.",
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -749,6 +778,9 @@
             "bytes": {
               "type": "integer"
             },
+            "hash": {
+              "type": "string"
+            },
             "mode": {
               "type": "string"
             },
@@ -763,7 +795,8 @@
             "path",
             "status",
             "bytes",
-            "mode"
+            "mode",
+            "hash"
           ],
           "type": "object"
         }
@@ -831,31 +864,31 @@
       "readOnlyHint": false,
       "title": "Edit Note"
     },
-    "description": "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must match once in the note; close matches (whitespace, indentation) are accepted and reported as warnings.",
+    "description": "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed, and its `hash` is the note's new hash for your next change to it.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "commit_message": {
-          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path.",
+          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message, except on a dry run; otherwise derived from the path.",
           "type": [
             "string",
             "null"
           ]
         },
         "dry_run": {
-          "description": "Report what the edit would change without writing it. Default false.",
+          "description": "Report what the edit would change, as a unified diff in `diff_preview`, without writing it. Default false.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "edits": {
-          "description": "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. To edit text containing a `=======` line, make all three markers 8 or more characters long.",
+          "description": "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. Copy the SEARCH text from the note as it is now, with enough lines that it matches one place. To insert text, put the line it should follow in SEARCH, and that line followed by the new text in REPLACE. To edit text containing a `=======` line, make all three markers 8 or more characters long.",
           "type": "string"
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note; the edit is refused if the note changed since. Omit to edit whatever is there now.",
+          "description": "The note's `hash` from your last read_note of it or write to it; the edit is refused if the note changed since. Omit to edit whatever is there now.",
           "type": [
             "string",
             "null"
@@ -866,7 +899,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -879,7 +912,7 @@
     "name": "edit_note",
     "outputSchema": {
       "$defs": {
-        "EditResult": {
+        "EditedPayload": {
           "properties": {
             "blocks_applied": {
               "type": "integer"
@@ -889,6 +922,9 @@
                 "string",
                 "null"
               ]
+            },
+            "hash": {
+              "type": "string"
             },
             "new_hash": {
               "type": "string"
@@ -914,7 +950,8 @@
             "old_hash",
             "new_hash",
             "blocks_applied",
-            "total_blocks"
+            "total_blocks",
+            "hash"
           ],
           "type": "object"
         }
@@ -927,7 +964,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/EditResult"
+          "$ref": "#/$defs/EditedPayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -983,7 +1020,7 @@
       "readOnlyHint": false,
       "title": "Delete Note"
     },
-    "description": "Delete a note. On a Git-backed vault it refuses when other notes link to it, unless on_backlinks is `rewrite-stale-callout` (strike those links through in the same commit) or force is true (leave them broken). On a plain-folder vault force defaults to true. get_links shows what links to it. A client that supports elicitation asks the user to confirm first.",
+    "description": "Delete a note. When other notes or canvases link to it, it refuses unless on_backlinks is `rewrite-stale-callout` (strike those links through as part of the delete) or `force` (leave them broken), on every kind of vault. get_links shows what links to it. A client that supports elicitation asks the user to confirm first, saying how many notes link to it. A note that is not there answers not found, so if a retried delete answers not found, the note is already gone.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -1007,14 +1044,14 @@
           ]
         },
         "force": {
-          "description": "Delete even when other notes link to it, leaving their links broken. Default false on a Git-backed vault, true on a plain-folder vault.",
+          "description": "Delete even when other notes link to it, leaving their links broken; the same as on_backlinks `force`. Default false. on_backlinks, when given, decides instead.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "on_backlinks": {
-          "description": "`rewrite-stale-callout` to strike through the links to it in other notes, as part of the same delete.",
+          "description": "What to do when other notes link to it: `refuse` (the default) refuses the delete, `rewrite-stale-callout` strikes those links through as part of the delete, and `force` deletes it and leaves them broken.",
           "type": [
             "string",
             "null"
@@ -1025,7 +1062,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1124,7 +1161,7 @@
       "readOnlyHint": false,
       "title": "Move Note"
     },
-    "description": "Move or rename a note. Git-backed vaults update inbound links (wikilinks, Markdown links and canvas references) atomically by default; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. For attachments and other files, use move_file.",
+    "description": "Move or rename a note. By default the links to it in other notes and canvases (wikilinks, embeds, Markdown links and file cards) are rewritten to follow it, on every kind of vault, and on a Git-backed vault the move and the rewrites are one commit; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. Only notes: for attachments, canvases and other files, use move_file.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -1159,14 +1196,14 @@
           "type": "string"
         },
         "update_backlinks": {
-          "description": "Rewrite links to the note in other notes so they follow it. Default true on a Git-backed vault, false on a plain-folder vault.",
+          "description": "Rewrite links to the note in other notes and canvases so they follow it. Default true; false leaves them pointing at the old path.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1328,7 +1365,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1492,7 +1529,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1619,7 +1656,7 @@
       "readOnlyHint": true,
       "title": "Graph Report"
     },
-    "description": "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are (betweenness, closeness, eigenvector). `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
+    "description": "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are, with each note's betweenness (how often it lies between other notes), closeness (how few links it is from the rest) and eigenvector centrality (how well linked its neighbors are); in a vault of more than 2,000 notes the first two are estimates from a sample, and `sampled_notes` says so. `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes or files that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -1655,7 +1692,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1735,6 +1772,12 @@
             },
             "kind": {
               "$ref": "#/$defs/GraphReportKind"
+            },
+            "sampled_notes": {
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1918,7 +1961,7 @@
       "readOnlyHint": true,
       "title": "Vault Health"
     },
-    "description": "Score the vault's link health from 0 to 100, with counts of notes, links, broken links and orphans. `depth: full` adds dead-end and hub counts and is slower on a large vault. Start here; graph_report lists the notes behind each count.",
+    "description": "Score the vault's link health from 0 to 100, with counts of notes, links, broken links, orphans and dead ends. The score and verdict are the same at every depth; `depth: full` adds the hub count. Start here; graph_report lists the notes behind each count.",
     "inputSchema": {
       "$defs": {
         "HealthDepth": {
@@ -1949,10 +1992,10 @@
               "type": "null"
             }
           ],
-          "description": "`quick` (default) for the score and core counts, `full` to add dead-end and hub counts."
+          "description": "`quick` (default) for the score and its counts, `full` to add the hub count."
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -1961,7 +2004,7 @@
     "name": "vault_health",
     "outputSchema": {
       "$defs": {
-        "HealthInfo": {
+        "VaultHealth": {
           "properties": {
             "broken_links_count": {
               "type": "integer"
@@ -1974,7 +2017,10 @@
               "type": "integer"
             },
             "hub_notes_count": {
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "is_healthy": {
               "type": "boolean"
@@ -1995,7 +2041,6 @@
             "broken_links_count",
             "orphaned_notes_count",
             "dead_end_notes_count",
-            "hub_notes_count",
             "health_score",
             "is_healthy"
           ],
@@ -2010,7 +2055,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/HealthInfo"
+          "$ref": "#/$defs/VaultHealth"
         },
         "meta": {
           "additionalProperties": true,
@@ -2092,7 +2137,7 @@
           "description": "`detailed` (default) or `concise`. Concise leaves out `structure` (every folder and its note count, which grows with the vault) and `meta.alternatives`."
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2307,7 +2352,7 @@
       "readOnlyHint": true,
       "title": "Search Notes"
     },
-    "description": "Find notes, ranked by relevance (BM25). Give `query` for keywords, narrow with `tags`, `frontmatter_filters` and `exclude_paths`, or give only filters to list every note that matches them. With `related_to` instead, find notes whose content resembles that note's. Each result has the path, title, a snippet, tags and links. For conditions, joins or aggregates over frontmatter use query_frontmatter_sql; for meaning rather than words, find_similar.",
+    "description": "Find notes, best match first (BM25). `query` words are matched in each note's names (title, file name, aliases), text, tags and property values, in any letter case and whatever their endings (`plans` finds `plan`), and the note named for them ranks first. Narrow with `tags`, `paths`, `exclude_paths` and `frontmatter_filters`, or give only filters to list every note they match, in path order. With `related_to` instead, find the notes that share the most distinctive words with that note. Each result has the passage that matched (`snippet`), the `line` it starts on and the `heading` it is under; `meta.pagination.total` counts every match. A plain query that matches nothing is retried with words one typo away, and a warning names them. For conditions or aggregates over frontmatter use query_frontmatter_sql; to rank notes by shared wording, find_similar.",
     "inputSchema": {
       "$defs": {
         "FrontmatterFilter": {
@@ -2341,7 +2386,7 @@
       "additionalProperties": false,
       "properties": {
         "exclude_paths": {
-          "description": "Leave out notes under these vault-relative folders or paths, such as `[\"archive/\", \"templates/\"]`.",
+          "description": "Leave out notes under these vault-relative folders, or at these exact paths, such as `[\"archive/\", \"templates/\"]`.",
           "items": {
             "type": "string"
           },
@@ -2351,7 +2396,7 @@
           ]
         },
         "frontmatter_filters": {
-          "description": "Only notes whose frontmatter matches every filter. Each filter is `{key, value}` and matches when the value contains `value`, such as `{\"key\": \"status\", \"value\": \"draft\"}`.",
+          "description": "Only notes whose frontmatter matches every filter. Each filter is `{key, value}` and matches when the property `key` holds every word of `value`, in any letter case, such as `{\"key\": \"status\", \"value\": \"draft\"}`. An empty `value` matches any note that has the property.",
           "items": {
             "$ref": "#/$defs/FrontmatterFilter"
           },
@@ -2370,7 +2415,7 @@
           ]
         },
         "offset": {
-          "description": "How many top results to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call.",
+          "description": "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -2378,15 +2423,25 @@
             "null"
           ]
         },
+        "paths": {
+          "description": "Only notes under these vault-relative folders, or at these exact paths, such as `[\"projects/\", \"people/Ada.md\"]`. With no query, this lists a folder.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "query": {
-          "description": "Words to search for, in tantivy query syntax: `\"exact phrase\"`, `+required`, `-excluded`, `title:word`. Omit (or `*`) to match every note and rank by the filters alone.",
+          "description": "Words to search for. Any of them matches, and a note with more of them, or with them side by side, ranks higher. Tantivy query syntax narrows it: `\"exact phrase\"`, `+required`, `-excluded`, and `title:word`, `content:word` or `tags:word` to look in one place. Omit (or `*`) to match every note and list by the filters alone.",
           "type": [
             "string",
             "null"
           ]
         },
         "related_to": {
-          "description": "Vault-relative path of a note: find notes whose content resembles it, instead of searching by keyword. Not combined with the other filters.",
+          "description": "Vault-relative path of a note: find the notes that share the most distinctive words with it, instead of searching by keyword. Not combined with the query or the filters.",
           "type": [
             "string",
             "null"
@@ -2401,10 +2456,10 @@
               "type": "null"
             }
           ],
-          "description": "`detailed` (default) or `concise`. Concise leaves out each result's `preview`, `outgoing_links`, `word_count` and `char_count`, keeping the path, title, score, snippet, tags and backlink count."
+          "description": "`detailed` (default) or `concise`. Concise leaves out each result's `preview`, `outgoing_links`, `word_count` and `char_count`, keeping the path, title, score, snippet, line, heading, tags and backlink count."
         },
         "tags": {
-          "description": "Only notes carrying all of these tags, without `#`, such as `[\"project\", \"active\"]`.",
+          "description": "Only notes carrying all of these tags, such as `[\"project\", \"active\"]`. A tag matches in any letter case, with or without `#`, whether it is in the note's properties or its text, and matches the tags nested under it: `project` finds `project/web`.",
           "items": {
             "type": "string"
           },
@@ -2414,7 +2469,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2476,6 +2531,18 @@
               "type": "integer"
             },
             "char_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "heading": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
               "type": [
                 "integer",
                 "null"
@@ -2605,7 +2672,7 @@
       "additionalProperties": false,
       "properties": {
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2755,7 +2822,7 @@
       "readOnlyHint": true,
       "title": "Query Frontmatter with SQL"
     },
-    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
+    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -2765,7 +2832,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -2876,7 +2943,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -3077,7 +3144,7 @@
       "readOnlyHint": false,
       "title": "Create Note from Template"
     },
-    "description": "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. Refuses to replace an existing note unless expected_hash says so.",
+    "description": "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. A field left out takes its default, and a field the body has no place for is written as a property. Refuses to replace an existing note unless expected_hash says so.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3109,7 +3176,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -3211,7 +3278,7 @@
       "readOnlyHint": true,
       "title": "Find Notes from Template"
     },
-    "description": "List the notes created from a template, found by the template id create_from_template records in their frontmatter.",
+    "description": "List the notes created from a template, found by the template id create_from_template records in their frontmatter, as sorted vault-relative paths.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3221,7 +3288,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -3447,8 +3514,7 @@
           },
           "required": [
             "name",
-            "path",
-            "is_default"
+            "path"
           ],
           "type": "object"
         },
@@ -3469,6 +3535,9 @@
                 "string",
                 "null"
               ]
+            },
+            "commit_outside_edits": {
+              "type": "boolean"
             },
             "include_ignored": {
               "type": "boolean"
@@ -3590,7 +3659,7 @@
       "readOnlyHint": false,
       "title": "Remove Vault"
     },
-    "description": "Unregister a vault from the server. Its files are left untouched.",
+    "description": "Unregister a vault from the server. Its files are left untouched. Removing the active vault makes another registered vault active, and the result says which.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3608,8 +3677,14 @@
     "name": "remove_vault",
     "outputSchema": {
       "$defs": {
-        "StatusPayload": {
+        "RemovedVaultPayload": {
           "properties": {
+            "active_vault": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "status": {
               "type": "string"
             }
@@ -3628,7 +3703,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/StatusPayload"
+          "$ref": "#/$defs/RemovedVaultPayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -3684,7 +3759,7 @@
       "readOnlyHint": true,
       "title": "List Vaults"
     },
-    "description": "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
+    "description": "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Any vault-scoped tool takes `vault` to run against one of these without changing the active vault, so concurrent sessions can each work on their own. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3798,8 +3873,7 @@
           },
           "required": [
             "name",
-            "path",
-            "is_default"
+            "path"
           ],
           "type": "object"
         },
@@ -3820,6 +3894,9 @@
                 "string",
                 "null"
               ]
+            },
+            "commit_outside_edits": {
+              "type": "boolean"
             },
             "include_ignored": {
               "type": "boolean"
@@ -4065,21 +4142,21 @@
       "readOnlyHint": false,
       "title": "Batch Execute"
     },
-    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
+    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. The top-level changes list is deprecated and goes in 5.0: read records instead. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
     "inputSchema": {
       "$defs": {
         "BatchOperation": {
           "description": "Individual batch operation to execute",
           "oneOf": [
             {
-              "description": "Create a note. Fails the batch if a note is already at the path, unless force is true.",
+              "description": "Create a note. Fails the batch if a note is already at the path; to replace a note, use WriteNote with expected_hash.",
               "properties": {
                 "content": {
                   "description": "The note's markdown.",
                   "type": "string"
                 },
                 "force": {
-                  "description": "Replace a note already at the path. Default false.",
+                  "description": "No longer has any effect: CreateNote never replaces a note. Use WriteNote with expected_hash for that.",
                   "type": [
                     "boolean",
                     "null"
@@ -4102,14 +4179,14 @@
               "type": "object"
             },
             {
-              "description": "Write a note's whole content, creating it or replacing it.",
+              "description": "Write a note's whole content. Creates the note; replacing an existing one needs expected_hash.",
               "properties": {
                 "content": {
                   "description": "The note's full markdown.",
                   "type": "string"
                 },
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if the note changed since. Omit to write whatever is there.",
+                  "description": "The note's `hash` from read_note. Required to replace an existing note, and the batch fails if the note changed since. `blind` replaces it without checking; omit to create a note that isn't there yet.",
                   "type": [
                     "string",
                     "null"
@@ -4208,10 +4285,10 @@
               "type": "object"
             },
             {
-              "description": "In one note, re-point every link to one target at another.",
+              "description": "In one note, re-point every link to one target at another. Only links change; the same text elsewhere in the note is left alone.",
               "properties": {
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"
@@ -4226,7 +4303,7 @@
                   "type": "string"
                 },
                 "old_target": {
-                  "description": "The link target to replace, as written in the links, such as `Old Note`.",
+                  "description": "The link target to replace, as written in the links, such as `Old Note` or `folder/Old Note`. Case and a `.md` extension don't matter.",
                   "type": "string"
                 },
                 "type": {
@@ -4250,7 +4327,7 @@
                   "type": "string"
                 },
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"
@@ -4276,7 +4353,7 @@
               "description": "Change a note's frontmatter, as update_frontmatter does.",
               "properties": {
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"
@@ -4314,7 +4391,7 @@
               "description": "Add or remove tags in a note's frontmatter `tags` list.",
               "properties": {
                 "expected_hash": {
-                  "description": "The note's `hash` from read_note; the batch fails if it changed since.",
+                  "description": "The note's `hash` from read_note; the batch fails if it changed since. Omit to change the note as it is when the batch runs.",
                   "type": [
                     "string",
                     "null"
@@ -4407,7 +4484,7 @@
           "type": "array"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -4419,9 +4496,10 @@
     "name": "batch_execute",
     "outputSchema": {
       "$defs": {
-        "BatchResult": {
+        "BatchReport": {
           "properties": {
             "changes": {
+              "deprecated": true,
               "items": {
                 "type": "string"
               },
@@ -4445,9 +4523,12 @@
                 "null"
               ]
             },
+            "partial": {
+              "type": "boolean"
+            },
             "records": {
               "items": {
-                "$ref": "#/$defs/OperationRecord"
+                "$ref": "#/$defs/OperationReport"
               },
               "type": "array"
             },
@@ -4465,6 +4546,7 @@
             "success",
             "executed",
             "total",
+            "partial",
             "changes",
             "errors",
             "records",
@@ -4473,7 +4555,7 @@
           ],
           "type": "object"
         },
-        "OperationRecord": {
+        "OperationReport": {
           "properties": {
             "affected_files": {
               "items": {
@@ -4487,23 +4569,63 @@
                 "null"
               ]
             },
+            "hash": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "links_updated": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "operation": {
               "type": "string"
             },
             "operation_index": {
               "type": "integer"
             },
+            "path": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/OperationStatus"
+            },
             "success": {
               "type": "boolean"
+            },
+            "type": {
+              "type": "string"
             }
           },
           "required": [
             "operation_index",
+            "type",
             "operation",
+            "path",
+            "status",
             "success",
             "affected_files"
           ],
           "type": "object"
+        },
+        "OperationStatus": {
+          "oneOf": [
+            {
+              "const": "applied",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "type": "string"
+            },
+            {
+              "const": "not_applied",
+              "type": "string"
+            }
+          ]
         }
       },
       "properties": {
@@ -4514,7 +4636,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/BatchResult"
+          "$ref": "#/$defs/BatchReport"
         },
         "meta": {
           "additionalProperties": true,
@@ -4570,7 +4692,7 @@
       "readOnlyHint": false,
       "title": "Fanout"
     },
-    "description": "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it (the worktree is removed even if the merge fails). `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
+    "description": "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it; if the merge can't land (a conflict, a base vault with uncommitted changes in the way, or `fast-forward` after the base moved), the fanout stays open with its work, to retry or abandon. `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -4599,7 +4721,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -4754,7 +4876,7 @@
       "readOnlyHint": true,
       "title": "List Orphan Fanouts"
     },
-    "description": "List fanout worktrees left behind by a server session that ended before committing or abandoning them.",
+    "description": "List fanout worktrees left behind by a server session that ended before committing or abandoning them. Their work is kept on the `wip/<id>` branch each one names; a person can merge it with `git merge`, or remove it with `git worktree remove` and `git branch -D`.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -4913,7 +5035,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5030,11 +5152,11 @@
           ]
         },
         "pattern": {
-          "description": "One condition: `status: \"draft\"` (equals), `tags: contains(\"work\")` (text contains), `priority > 3` or `priority < 3` (numbers).",
+          "description": "One condition: `status: \"draft\"` or `priority: 5` (equals; numbers, true/false and ISO dates may be bare), `tags: contains(\"work\")` (a list element, or text inside a text value), `priority > 3` or `due < 2026-12-01` (numbers or dates). Joining conditions with and/or is an error; use query_frontmatter_sql for that.",
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5196,7 +5318,7 @@
       "readOnlyHint": false,
       "title": "Update Frontmatter"
     },
-    "description": "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter; set merge to false to replace it entirely. For tags, manage_tags adds or removes single tags.",
+    "description": "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter, and a key set to null is removed; set merge to false to replace the frontmatter entirely. Only the keys that change are rewritten: every other key keeps its text, comments and formatting. For tags, manage_tags adds or removes single tags.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5209,7 +5331,7 @@
           ]
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note; the change is refused if the note changed since. Omit to change whatever is there now.",
+          "description": "The note's `hash` from your last read_note of it or write to it; the change is refused if the note changed since. Omit to change whatever is there now.",
           "type": [
             "string",
             "null"
@@ -5217,11 +5339,11 @@
         },
         "frontmatter": {
           "additionalProperties": true,
-          "description": "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. A key set to null is written as null.",
+          "description": "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. When merging, a key set to null is removed from the note (`{\"draft\": null}`), a nested object is merged into the one already there, and a list replaces the old list. With merge false, null is written as an empty value.",
           "type": "object"
         },
         "merge": {
-          "description": "True (default) to merge these keys into the existing frontmatter; false to replace the whole frontmatter with them.",
+          "description": "True (default) to merge these keys into the existing frontmatter, leaving every other key as it is written; false to make the frontmatter exactly these keys, removing the rest.",
           "type": [
             "boolean",
             "null"
@@ -5232,7 +5354,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5247,6 +5369,15 @@
       "$defs": {
         "FrontmatterUpdate": {
           "properties": {
+            "hash": {
+              "type": "string"
+            },
+            "keys_removed": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "keys_set": {
               "items": {
                 "type": "string"
@@ -5267,7 +5398,9 @@
             "path",
             "status",
             "merge",
-            "keys_set"
+            "keys_set",
+            "keys_removed",
+            "hash"
           ],
           "type": "object"
         }
@@ -5336,7 +5469,7 @@
       "readOnlyHint": false,
       "title": "Manage Tags"
     },
-    "description": "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Inline #tags in the body are left alone. To see a note's tags, use get_notes_info with include_tags.",
+    "description": "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Only the `tags` entry is rewritten; the rest of the frontmatter and inline #tags in the body are left alone. Adding a tag the note has, or removing one it lacks, writes nothing and answers `unchanged`. To see a note's tags, use get_notes_info with include_tags.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5349,7 +5482,7 @@
           ]
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note; the change is refused if the note changed since. Omit to change whatever is there now.",
+          "description": "The note's `hash` from your last read_note of it or write to it; the change is refused if the note changed since. Omit to change whatever is there now.",
           "type": [
             "string",
             "null"
@@ -5364,14 +5497,14 @@
           "type": "string"
         },
         "tags": {
-          "description": "Tags to add or remove, without `#`, such as `[\"work\", \"project/alpha\"]`.",
+          "description": "Tags to add or remove, one per item, such as `[\"work\", \"project/alpha\"]`. A leading `#` is accepted and dropped. A tag to add can't contain spaces or be digits only (`1984`): use `-`, `_` or `/` inside a tag.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5387,6 +5520,9 @@
       "$defs": {
         "TagsChanged": {
           "properties": {
+            "hash": {
+              "type": "string"
+            },
             "operation": {
               "type": "string"
             },
@@ -5407,7 +5543,8 @@
             "path",
             "operation",
             "tags",
-            "status"
+            "status",
+            "hash"
           ],
           "type": "object"
         }
@@ -5475,7 +5612,7 @@
       "readOnlyHint": true,
       "title": "Get Notes Info"
     },
-    "description": "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`) and the note's tags (`include_tags`). Use read_note for a note's full content and frontmatter.",
+    "description": "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`), the note's tags (`include_tags`) and its `hash` for a write's expected_hash (`include_hash`). Use read_note for a note's full content and frontmatter.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5487,6 +5624,13 @@
           },
           "type": [
             "array",
+            "null"
+          ]
+        },
+        "include_hash": {
+          "description": "Also return each note's `hash`, the value read_note reports and the write tools take as expected_hash. Use it to change several notes safely without reading each one. Default false.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -5505,7 +5649,7 @@
           "type": "array"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5532,6 +5676,12 @@
             "has_frontmatter": {
               "type": [
                 "boolean",
+                "null"
+              ]
+            },
+            "hash": {
+              "type": [
+                "string",
                 "null"
               ]
             },
@@ -5662,7 +5812,7 @@
       "readOnlyHint": false,
       "title": "Move File"
     },
-    "description": "Move or rename any file in the vault, such as an image or PDF, byte for byte. Links to it are not updated; to move a note and update the links to it, use move_note. A file already at the destination is replaced.",
+    "description": "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. To move a note, use move_note.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5682,6 +5832,13 @@
           "description": "The same path as `to`, repeated to confirm the move.",
           "type": "string"
         },
+        "dest_expected_hash": {
+          "description": "What must be at the destination. Default `absent`, so an existing file is never replaced; a file's hash allows replacing that exact version, and `blind` replaces anything.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "expected_hash": {
           "description": "The file's hash from your last read; the move is refused if it changed since. Omit to move whatever is there now.",
           "type": [
@@ -5697,8 +5854,15 @@
           "description": "Vault-relative path to move it to, including the extension.",
           "type": "string"
         },
+        "update_backlinks": {
+          "description": "Rewrite the links and embeds that point at the file, in notes and canvases, so they follow it. Default true; false leaves them pointing at the old path.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -5824,7 +5988,7 @@
           ]
         },
         "offset": {
-          "description": "How many top suggestions to skip, for the next page. Default 0, at most 1000.",
+          "description": "How many top suggestions to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -5833,7 +5997,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6103,7 +6267,7 @@
       "readOnlyHint": true,
       "title": "Diff Notes"
     },
-    "description": "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. Versions aren't available on Git-backed vaults, whose history is in Git. compare_notes gives a similarity verdict without the diff.",
+    "description": "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. On a Git-backed vault the operation is a commit id from audit_log. compare_notes gives a similarity verdict without the diff.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -6113,7 +6277,7 @@
           "type": "string"
         },
         "operation_id": {
-          "description": "The `id` of an audit_log entry that changed `left`: diff its current content against how it was before that operation. Give this or right.",
+          "description": "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. An entry about another note is refused. Give this or right.",
           "type": [
             "string",
             "null"
@@ -6127,7 +6291,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6324,7 +6488,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6689,7 +6853,7 @@
           ]
         },
         "offset": {
-          "description": "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000; use `meta.pagination.next_offset` from the previous call.",
+          "description": "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -6705,7 +6869,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6908,11 +7072,29 @@
       "readOnlyHint": true,
       "title": "Validate OKF Bundle"
     },
-    "description": "Validate the vault as an Open Knowledge Format (OKF) bundle: checks every note for OKF v0.1 conformance (parseable frontmatter with a non-empty `type`) and surfaces each concept's OKF metadata (type, title, description, resource, timestamp, citation count) plus the bundle's type vocabulary. Reports non-conformant files for use as a CI gate",
+    "description": "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and per-document detail: type, title, description, resource, when it last changed and how many sources it cites. `success` is false when any document doesn't conform, so it works as a gate in CI. Every document is detailed unless `limit` or `offset` asks for a page; on a large vault, ask for one. validate_vault is the tool for what needs fixing.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "limit": {
+          "description": "Detail only this many documents in `files`, as one page (at most 500). Default: every document.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "With paging, how many documents to skip; use `meta.pagination.next_offset` from the previous call. Giving it alone pages at 50.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "subtree": {
           "description": "Vault-relative folder to check, such as `concepts/`. Omit to check the whole vault.",
           "type": [
@@ -6921,7 +7103,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -6999,7 +7181,7 @@
           ],
           "type": "object"
         },
-        "OkfValidateReport": {
+        "OkfValidatePayload": {
           "properties": {
             "concepts": {
               "type": "integer"
@@ -7022,6 +7204,9 @@
               },
               "type": "array"
             },
+            "okf_version": {
+              "type": "string"
+            },
             "reserved_files": {
               "type": "integer"
             },
@@ -7036,12 +7221,14 @@
             }
           },
           "required": [
+            "okf_version",
             "total",
             "conformant",
             "non_conformant",
             "concepts",
             "reserved_files",
             "type_distribution",
+            "non_conformant_paths",
             "files"
           ],
           "type": "object"
@@ -7067,7 +7254,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/OkfValidateReport"
+          "$ref": "#/$defs/OkfValidatePayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -7123,13 +7310,13 @@
       "readOnlyHint": false,
       "title": "Generate OKF Index"
     },
-    "description": "Write or refresh OKF index.md files: each indexed folder gets an index.md listing its notes (with their frontmatter descriptions) and subfolders, so a reader can navigate one level at a time. Replaces an existing index.md; an index that would not change is left alone.",
+    "description": "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "commit_message": {
-          "description": "Commit message for every index written, on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise each index gets a derived message.",
+          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the indexes written.",
           "type": [
             "string",
             "null"
@@ -7143,7 +7330,7 @@
           ]
         },
         "dry_run": {
-          "description": "Report the indexes that would be written without writing them. Default false.",
+          "description": "Report what would become of each index (`would_write`, `unchanged` or `hand_written`) without writing any. Default false.",
           "type": [
             "boolean",
             "null"
@@ -7156,8 +7343,15 @@
             "null"
           ]
         },
+        "replace": {
+          "description": "Also replace an index.md that someone wrote by hand. Default false: such an index is left as it is.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7166,14 +7360,37 @@
     "name": "generate_index",
     "outputSchema": {
       "$defs": {
-        "GenerateIndexReport": {
+        "IndexOutcome": {
+          "properties": {
+            "entries": {
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/IndexStatus"
+            },
+            "written": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "entries",
+            "status",
+            "written"
+          ],
+          "type": "object"
+        },
+        "IndexReport": {
           "properties": {
             "dry_run": {
               "type": "boolean"
             },
             "indexes": {
               "items": {
-                "$ref": "#/$defs/GeneratedIndex"
+                "$ref": "#/$defs/IndexOutcome"
               },
               "type": "array"
             },
@@ -7188,24 +7405,25 @@
           ],
           "type": "object"
         },
-        "GeneratedIndex": {
-          "properties": {
-            "entries": {
-              "type": "integer"
-            },
-            "path": {
+        "IndexStatus": {
+          "oneOf": [
+            {
+              "const": "written",
               "type": "string"
             },
-            "written": {
-              "type": "boolean"
+            {
+              "const": "unchanged",
+              "type": "string"
+            },
+            {
+              "const": "would_write",
+              "type": "string"
+            },
+            {
+              "const": "hand_written",
+              "type": "string"
             }
-          },
-          "required": [
-            "path",
-            "entries",
-            "written"
-          ],
-          "type": "object"
+          ]
         }
       },
       "properties": {
@@ -7216,7 +7434,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/GenerateIndexReport"
+          "$ref": "#/$defs/IndexReport"
         },
         "meta": {
           "additionalProperties": true,
@@ -7310,7 +7528,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7438,7 +7656,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7550,11 +7768,18 @@
       "readOnlyHint": true,
       "title": "Find Stale Notes"
     },
-    "description": "List notes not modified for a number of days, least recently modified first, with their age. Use it to find notes due for review.",
+    "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note. Each note also carries its quality score fields (overall_score, readability, structure, completeness, staleness, recommendations), which are deprecated and go in 5.0; pass compact: true to leave them out.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "compact": {
+          "description": "Return only each note's path, last modified time and ages, without the deprecated quality score fields. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "limit": {
           "description": "Most notes to return. Default 20, maximum 500.",
           "format": "uint",
@@ -7565,7 +7790,7 @@
           ]
         },
         "offset": {
-          "description": "How many of the stalest notes to skip, for the next page. Default 0, at most 1000.",
+          "description": "How many of the stalest notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -7583,7 +7808,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -7679,45 +7904,6 @@
           ],
           "type": "object"
         },
-        "QualityScore": {
-          "properties": {
-            "completeness": {
-              "$ref": "#/$defs/CompletenessScore"
-            },
-            "overall_score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "path": {
-              "type": "string"
-            },
-            "readability": {
-              "$ref": "#/$defs/ReadabilityScore"
-            },
-            "recommendations": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "staleness": {
-              "$ref": "#/$defs/StalenessScore"
-            },
-            "structure": {
-              "$ref": "#/$defs/StructureScore"
-            }
-          },
-          "required": [
-            "path",
-            "overall_score",
-            "readability",
-            "structure",
-            "completeness",
-            "staleness",
-            "recommendations"
-          ],
-          "type": "object"
-        },
         "ReadabilityScore": {
           "properties": {
             "avg_sentence_length": {
@@ -7743,6 +7929,91 @@
             "avg_sentence_length",
             "avg_word_length",
             "vocabulary_diversity"
+          ],
+          "type": "object"
+        },
+        "StaleNoteRecord": {
+          "properties": {
+            "completeness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CompletenessScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "days_since_created": {
+              "type": "integer"
+            },
+            "days_since_modified": {
+              "type": "integer"
+            },
+            "modified": {
+              "type": "string"
+            },
+            "overall_score": {
+              "deprecated": true,
+              "maximum": 255,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "readability": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReadabilityScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "recommendations": {
+              "deprecated": true,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StalenessScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "structure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StructureScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            }
+          },
+          "required": [
+            "path",
+            "modified",
+            "days_since_modified",
+            "days_since_created"
           ],
           "type": "object"
         },
@@ -7820,7 +8091,7 @@
         },
         "data": {
           "items": {
-            "$ref": "#/$defs/QualityScore"
+            "$ref": "#/$defs/StaleNoteRecord"
           },
           "type": "array"
         },
@@ -7879,7 +8150,7 @@
       "readOnlyHint": true,
       "title": "Find Similar"
     },
-    "description": "Find notes by meaning rather than exact words, ranked by TF-IDF cosine similarity: notes about a topic (`query`), or notes most like a given note (`path`). Give exactly one. Use search for exact keywords and phrases, and find_duplicates to scan the vault for near copies.",
+    "description": "Find the notes that share the most distinctive words with a topic (`query`) or with a given note (`path`), ranked by TF-IDF cosine similarity, each with the words it shares. It compares words as written, so it finds the same vocabulary, not the same meaning: a synonym or another form of a word doesn't count. Give exactly one of `query` and `path`. Use search to find notes by keyword, phrase, tag or property, and find_duplicates to scan the vault for near copies.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7894,7 +8165,7 @@
           ]
         },
         "offset": {
-          "description": "How many top results to skip, for the next page. Default 0, at most 1000.",
+          "description": "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -7910,14 +8181,14 @@
           ]
         },
         "query": {
-          "description": "What to look for, in plain words, such as `quarterly revenue forecast`. Give this or path.",
+          "description": "The words to look for, such as `quarterly revenue forecast`: notes are ranked by how much of their wording these words make up. Give this or path.",
           "type": [
             "string",
             "null"
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8072,13 +8343,13 @@
       "readOnlyHint": true,
       "title": "Find Duplicates"
     },
-    "description": "Scan the whole vault for pairs of notes with nearly the same content, each with its similarity score, most similar first. Slow on a large vault; compare_notes checks one pair.",
+    "description": "Scan the whole vault for pairs of notes with nearly the same text: every pair whose TF-IDF cosine similarity is at least `threshold`, each with that score, most alike first. A note with no text of its own, such as one holding only properties, is in no pair. Slow on a large vault; compare_notes checks one pair.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "limit": {
-          "description": "Stop after finding this many pairs. Default 20, maximum 500. The scan ends early, so it can't be paged; raise the limit to see more.",
+          "description": "Most pairs to return, the most alike first. Default 20, maximum 500. The list isn't paged; raise the limit, or the threshold, to see what a shorter list left out.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -8095,7 +8366,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8213,7 +8484,7 @@
       "readOnlyHint": true,
       "title": "Compare Notes"
     },
-    "description": "Compare two notes: how alike their content is (a similarity score, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
+    "description": "Compare two notes: how alike their content is (a TF-IDF similarity score from 0.0, no word in common, to 1.0, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -8227,7 +8498,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8408,7 +8679,7 @@
       "readOnlyHint": true,
       "title": "Validate Vault"
     },
-    "description": "Check notes for problems Obsidian would trip on: frontmatter that doesn't parse, `tags`, `aliases` and `cssclasses` written the pre-1.9 way (a string, or the singular keys, which Obsidian 1.9 and later ignore), broken links and malformed content. Each issue has its severity, note, line and a suggested fix. With `path`, one note; without it, the whole vault, including any note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on), which search and the graph leave out. Run it after upgrading from an older Obsidian.",
+    "description": "Find what in the vault is broken or needs upkeep, most serious first, in one call. It checks frontmatter (a block that can't be read, or `tags`, `aliases` and `cssclasses` written the way Obsidian 1.9 dropped), links (to notes, headings or blocks that don't exist; each missing page is listed once with the notes that want it), pages past their `stale_after` or older than a source they cite, sources that are missing or that no page cites yet, links to deprecated pages and pages changed since they were verified, notes missing from their folder's index.md, notes nothing links to, and notes named in plain text without a link. Each issue has its severity, note, line where there is one, a suggested fix and the other notes involved. With `path`, one note. A note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on) is always listed.",
     "inputSchema": {
       "$defs": {
         "IssueSeverity": {
@@ -8425,6 +8696,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "checks": {
+          "description": "Which checks to run: any of `frontmatter`, `content`, `links`, `stale`, `sources`, `lifecycle`, `catalog`, `orphans` and `mentions`. Default: all of them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "limit": {
           "description": "Most issues to return. Default 50, maximum 500.",
           "format": "uint",
@@ -8462,7 +8743,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8538,6 +8819,12 @@
                 "null"
               ]
             },
+            "related": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "severity": {
               "type": "string"
             },
@@ -8557,6 +8844,12 @@
         },
         "ValidationPayload": {
           "properties": {
+            "by_check": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
             "critical_count": {
               "type": "integer"
             },
@@ -8589,6 +8882,7 @@
             "warning_count",
             "error_count",
             "critical_count",
+            "by_check",
             "issues"
           ],
           "type": "object"
@@ -8658,7 +8952,7 @@
       "readOnlyHint": true,
       "title": "Audit Log"
     },
-    "description": "List the changes TurboVault made to the vault, newest first: each operation's id, type, path, time and content hashes. Use an id with diff_notes (operation_id), rollback_preview or rollback_note. With `summary: true`, return the trail's statistics instead: operations of each type, snapshot storage used, the time span covered and whether the entries' hash chain is intact. Not available on Git-backed vaults, whose history is in Git.",
+    "description": "List the changes made to the vault, newest first, to find one to inspect or undo. On a plain-folder vault: TurboVault's operations, each with its id, type, path, time and content hashes. On a Git-backed vault: the commits on its branch, each with its id, message, author, time and the files it changed. Use an id with diff_notes (operation_id), rollback_preview or rollback_note. With `summary: true`, return statistics instead: on a plain-folder vault, operations of each type, snapshot storage used, the time span covered and whether the entries' hash chain is intact; on a Git vault, how many commits and the span they cover.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -8682,7 +8976,7 @@
           ]
         },
         "operation": {
-          "description": "Only operations of this type: `CREATE`, `UPDATE`, `DELETE`, `MOVE` or `ROLLBACK`.",
+          "description": "Only operations of this type: `CREATE`, `UPDATE`, `DELETE`, `MOVE` or `ROLLBACK`. On a Git vault, a commit that added, modified or deleted a file, did both of the first and last, or was a rollback.",
           "type": [
             "string",
             "null"
@@ -8696,14 +8990,21 @@
           ]
         },
         "summary": {
-          "description": "Return the trail's statistics instead of its entries. Default false; the filters and paging don't apply to it.",
+          "description": "Return statistics instead of entries. Default false; the filters and paging don't apply to it.",
           "type": [
             "boolean",
             "null"
           ]
         },
+        "transaction_id": {
+          "description": "Only the operations of one batch or one write: the `transaction_id` from batch_execute, or of an audit_log entry. On a Git vault, a batch's commit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8807,6 +9108,12 @@
             },
             "timestamp": {
               "type": "string"
+            },
+            "transaction_id": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -8827,6 +9134,15 @@
             },
             {
               "$ref": "#/$defs/AuditStats"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/GitHistoryEntry"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/GitHistorySummary"
             }
           ]
         },
@@ -8886,6 +9202,80 @@
           "required": [
             "entries",
             "unchained"
+          ],
+          "type": "object"
+        },
+        "GitFileChange": {
+          "properties": {
+            "change": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "change"
+          ],
+          "type": "object"
+        },
+        "GitHistoryEntry": {
+          "properties": {
+            "author": {
+              "type": "string"
+            },
+            "files": {
+              "items": {
+                "$ref": "#/$defs/GitFileChange"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "timestamp": {
+              "type": "string"
+            },
+            "transaction_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "timestamp",
+            "message",
+            "author",
+            "files"
+          ],
+          "type": "object"
+        },
+        "GitHistorySummary": {
+          "properties": {
+            "commits": {
+              "type": "integer"
+            },
+            "newest_entry": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "oldest_entry": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "commits"
           ],
           "type": "object"
         },
@@ -8964,17 +9354,17 @@
       "readOnlyHint": true,
       "title": "Preview Rollback"
     },
-    "description": "Show what rollback_note would do for an operation, without doing it: the diff between the note now and the content it would be restored to, and any warnings. Not available on Git-backed vaults.",
+    "description": "Show what rollback_note would do for an operation, without doing it: the diff between each note now and the content it would be restored to, and any warnings. On a Git-backed vault the operation is a commit, and the preview covers every file it changed.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "operation_id": {
-          "description": "The `id` of the audit_log entry to undo.",
+          "description": "The `id` of the audit_log entry to undo; on a Git vault, a commit id or a batch's `transaction_id`.",
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -8986,6 +9376,64 @@
     "name": "rollback_preview",
     "outputSchema": {
       "$defs": {
+        "GitRollbackFile": {
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "change": {
+              "type": "string"
+            },
+            "changed_since": {
+              "type": "boolean"
+            },
+            "diff_preview": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "change",
+            "action",
+            "changed_since"
+          ],
+          "type": "object"
+        },
+        "GitRollbackPreview": {
+          "properties": {
+            "files": {
+              "items": {
+                "$ref": "#/$defs/GitRollbackFile"
+              },
+              "type": "array"
+            },
+            "message": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "warnings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "operation_id",
+            "message",
+            "files",
+            "warnings"
+          ],
+          "type": "object"
+        },
         "OperationType": {
           "enum": [
             "CREATE",
@@ -9055,6 +9503,16 @@
             "warnings"
           ],
           "type": "object"
+        },
+        "RollbackPreviewPayload": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RollbackPreview"
+            },
+            {
+              "$ref": "#/$defs/GitRollbackPreview"
+            }
+          ]
         }
       },
       "properties": {
@@ -9065,7 +9523,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/RollbackPreview"
+          "$ref": "#/$defs/RollbackPreviewPayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -9121,35 +9579,83 @@
       "readOnlyHint": false,
       "title": "Roll Back Note"
     },
-    "description": "Undo one operation from the audit trail: restore the note to its content before it, or remove a note it created. Refuses if the note changed since that operation, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back. Not available on Git-backed vaults.",
+    "description": "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway (a client that supports elicitation asks the user to confirm). A rollback is itself recorded, so it can be rolled back.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "force": {
-          "description": "Roll back even though the note changed since that operation, discarding the later change. Default false.",
+          "description": "Roll back even though a note changed since that operation, discarding the later change. Default false.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "operation_id": {
-          "description": "The `id` of the audit_log entry to undo.",
-          "type": "string"
+          "description": "The `id` of the audit_log entry to undo; on a Git vault, a commit id. Give this or transaction_id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transaction_id": {
+          "description": "Undo every operation of one batch or one write together: the `transaction_id` from batch_execute, or of an audit_log entry. Give this or operation_id.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
-      "required": [
-        "operation_id"
-      ],
       "type": "object"
     },
     "name": "rollback_note",
     "outputSchema": {
       "$defs": {
+        "GitRollbackResult": {
+          "properties": {
+            "action_taken": {
+              "type": "string"
+            },
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "operation_id",
+            "paths",
+            "action_taken"
+          ],
+          "type": "object"
+        },
+        "RollbackPayload": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RollbackResult"
+            },
+            {
+              "$ref": "#/$defs/GitRollbackResult"
+            },
+            {
+              "$ref": "#/$defs/TransactionRollbackResult"
+            }
+          ]
+        },
         "RollbackResult": {
           "properties": {
             "action_taken": {
@@ -9176,6 +9682,41 @@
             "audit_entry_id"
           ],
           "type": "object"
+        },
+        "TransactionRollbackResult": {
+          "properties": {
+            "action_taken": {
+              "type": "string"
+            },
+            "operations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "rollback_transaction_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "transaction_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "transaction_id",
+            "operations",
+            "paths",
+            "action_taken"
+          ],
+          "type": "object"
         }
       },
       "properties": {
@@ -9186,7 +9727,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/RollbackResult"
+          "$ref": "#/$defs/RollbackPayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -9270,7 +9811,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -9631,7 +10172,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -9736,7 +10277,7 @@
       "readOnlyHint": true,
       "title": "Query Base"
     },
-    "description": "Run an Obsidian base (.base file): its filters, formulas, sort, grouping and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, file.hasTag, file.inFolder, file.hasLink, if, date arithmetic, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
+    "description": "Run an Obsidian base (.base file): its filters, formulas, sort, grouping (with groupOrder) and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, ISO date properties as dates, file.hasTag, file.inFolder, file.hasLink, if, date and duration arithmetic, list literals, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -9764,7 +10305,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         },
         "view": {
@@ -9981,7 +10522,7 @@
       "readOnlyHint": true,
       "title": "Query Tasks"
     },
-    "description": "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅 due, ⏳ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
+    "description": "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -10060,7 +10601,7 @@
           ]
         },
         "tag": {
-          "description": "Only tasks carrying this tag, with or without #. `work` also matches `#work/client`.",
+          "description": "Only tasks carrying this tag anywhere on the task's line, with or without #. `work` also matches `#work/client`.",
           "type": [
             "string",
             "null"
@@ -10074,7 +10615,7 @@
           ]
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },
@@ -10318,7 +10859,7 @@
       "readOnlyHint": false,
       "title": "Get Periodic Note"
     },
-    "description": "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its {{date}}, {{title}} and {{time}} variables filled; an existing note is never replaced.",
+    "description": "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its variables filled the way the plugin that owns the note fills them ({{date}}, {{title}}, {{time}}, and under Periodic Notes date offsets such as {{date+1d:YYYY-MM-DD}} and weekday variables such as {{monday:YYYY-MM-DD}}); an existing note is never replaced. Locale week names (gggg-[W]ww) follow the Calendar plugin's locale and week start when the vault sets them, otherwise US weeks.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -10349,7 +10890,7 @@
           "type": "string"
         },
         "vault": {
-          "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
+          "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
           "type": "string"
         }
       },

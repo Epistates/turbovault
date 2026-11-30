@@ -10,6 +10,9 @@ TurboVault is an MCP server for Obsidian vaults. Start with the [README](../READ
 - [Configuration guide](configuration/index.md): profiles, every flag and environment variable, the config file, security, tool visibility, observability
 - [Multiple vaults](configuration/multi-vault.md): registering vaults, the active vault, and the per-call `vault` argument
 
+## Guides
+- [Keep a vault as a knowledge base](guides/knowledge-base.md): sources an agent can't change, a conventions note, the ingest, question and lint routines, and what `validate_vault` checks
+
 ## Using the tools
 - [API reference](api-reference/index.md): conventions every tool follows (output schemas, pagination, errors, `vault`), resources and prompts
 - [Tools](api-reference/tools.md): the 52 tools, core and advanced

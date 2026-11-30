@@ -73,7 +73,7 @@ pub struct StructureScore {
     pub heading_count: usize,
     /// Whether it has YAML frontmatter.
     pub has_frontmatter: bool,
-    /// Number of inline tags.
+    /// Number of distinct tags, inline and in the frontmatter `tags`.
     pub tag_count: usize,
     /// Whether it links to anything.
     pub has_links: bool,
@@ -89,11 +89,12 @@ pub struct StructureScore {
 pub struct CompletenessScore {
     /// Completeness score, 0 to 100.
     pub score: u8,
-    /// Words of plain text.
+    /// Words of text. Chinese and Japanese, written without spaces, count
+    /// a word per character.
     pub word_count: usize,
     /// Outgoing links per 100 words.
     pub link_density: f64,
-    /// Whether it has inline tags.
+    /// Whether it has tags, inline or in the frontmatter.
     pub has_tags: bool,
     /// Whether it has YAML frontmatter.
     pub has_frontmatter: bool,
@@ -118,6 +119,85 @@ pub struct StalenessScore {
     pub days_since_created: u64,
     /// Linked notes modified more recently than this one.
     pub linked_notes_newer: usize,
+}
+
+/// A note that hasn't changed for a while, as `find_stale_notes` lists it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct StaleNote {
+    /// Vault-relative path of the note.
+    pub path: String,
+    /// When it was last modified, RFC 3339 in UTC.
+    pub modified: String,
+    /// Whole days since it was modified.
+    pub days_since_modified: u64,
+    /// Whole days since it was created.
+    pub days_since_created: u64,
+}
+
+/// One note `find_stale_notes` lists: its ages, and through 4.x the quality
+/// score 4.1 returned for it. The score fields are deprecated and go in 5.0;
+/// `compact` leaves them out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct StaleNoteRecord {
+    /// The note and its ages.
+    #[serde(flatten)]
+    pub note: StaleNote,
+    /// Weighted quality score, 0 to 100. Deprecated: call `note_quality` on
+    /// the path. Removed in 5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub overall_score: Option<u8>,
+    /// How easy the text is to read. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub readability: Option<ReadabilityScore>,
+    /// How well the note is organized. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub structure: Option<StructureScore>,
+    /// How much content, metadata and linking it has. Deprecated, as
+    /// `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub completeness: Option<CompletenessScore>,
+    /// How recently it changed. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub staleness: Option<StalenessScore>,
+    /// What would raise the score. Deprecated, as `overall_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub recommendations: Option<Vec<String>>,
+}
+
+impl StaleNoteRecord {
+    /// The note with only its ages.
+    fn compact(note: StaleNote) -> Self {
+        Self {
+            note,
+            overall_score: None,
+            readability: None,
+            structure: None,
+            completeness: None,
+            staleness: None,
+            recommendations: None,
+        }
+    }
+
+    /// The note with its ages and the score 4.1 returned for it.
+    fn scored(note: StaleNote, score: QualityScore) -> Self {
+        Self {
+            note,
+            overall_score: Some(score.overall_score),
+            readability: Some(score.readability),
+            structure: Some(score.structure),
+            completeness: Some(score.completeness),
+            staleness: Some(score.staleness),
+            recommendations: Some(score.recommendations),
+        }
+    }
 }
 
 /// Score distribution buckets
@@ -402,7 +482,63 @@ impl QualityTools {
         })
     }
 
-    /// Find stale notes sorted by staleness
+    /// Notes not modified for `threshold_days` or more, least recently
+    /// modified first (then by path), at most `limit` of them: each one's
+    /// path and ages, without scoring it.
+    pub async fn stale_notes(&self, threshold_days: u64, limit: usize) -> Result<Vec<StaleNote>> {
+        let now = current_timestamp();
+        let mut stale: Vec<StaleNote> = self
+            .manager
+            .notes_validated()
+            .await
+            .into_iter()
+            .filter(|file| days_since(file.metadata.modified_at, now) >= threshold_days)
+            .map(|file| StaleNote {
+                path: self.manager.relative_path(&file.path),
+                modified: rfc3339(file.metadata.modified_at),
+                days_since_modified: days_since(file.metadata.modified_at, now),
+                days_since_created: days_since(file.metadata.created_at, now),
+            })
+            .collect();
+        stale.sort_by(|a, b| {
+            b.days_since_modified
+                .cmp(&a.days_since_modified)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        stale.truncate(limit);
+        Ok(stale)
+    }
+
+    /// What the `find_stale_notes` tool returns: [`Self::stale_notes`], each
+    /// with the quality score 4.1 returned unless `compact`.
+    pub async fn stale_note_records(
+        &self,
+        threshold_days: u64,
+        limit: usize,
+        compact: bool,
+    ) -> Result<Vec<StaleNoteRecord>> {
+        let notes = self.stale_notes(threshold_days, limit).await?;
+        if compact {
+            return Ok(notes.into_iter().map(StaleNoteRecord::compact).collect());
+        }
+        let mut scores: std::collections::HashMap<String, QualityScore> = self
+            .find_stale_notes(threshold_days, limit)
+            .await?
+            .into_iter()
+            .map(|score| (score.path.clone(), score))
+            .collect();
+        Ok(notes
+            .into_iter()
+            .map(|note| match scores.remove(&note.path) {
+                Some(score) => StaleNoteRecord::scored(note, score),
+                None => StaleNoteRecord::compact(note),
+            })
+            .collect())
+    }
+
+    /// Find stale notes sorted by staleness, each with its full quality
+    /// score. [`Self::stale_notes`] lists the same notes with only their
+    /// ages, which is what the `find_stale_notes` tool returns.
     pub async fn find_stale_notes(
         &self,
         threshold_days: u64,
@@ -432,6 +568,13 @@ impl QualityTools {
         stale.truncate(limit);
         Ok(stale)
     }
+}
+
+/// Seconds since the epoch as RFC 3339 in UTC, to the second.
+fn rfc3339(seconds: f64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 fn current_timestamp() -> f64 {
@@ -544,11 +687,74 @@ fn compute_readability(plain_text: &str) -> ReadabilityScore {
     }
 }
 
+/// The note's distinct tags: the frontmatter `tags` property, as Obsidian's
+/// Properties editor writes them, and the inline `#tags`, compared ignoring
+/// case as Obsidian does.
+fn tag_count(vault_file: &VaultFile) -> usize {
+    let frontmatter = turbovault_core::property_tags(
+        vault_file
+            .frontmatter
+            .as_ref()
+            .and_then(|fm| fm.data.get("tags")),
+    );
+    frontmatter
+        .into_iter()
+        .chain(vault_file.tags.iter().map(|tag| tag.name.clone()))
+        .map(|tag| tag.trim_start_matches('#').to_lowercase())
+        .filter(|tag| !tag.is_empty())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// Whether `c` belongs to a script written without spaces between words:
+/// Han ideographs, and Japanese kana.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30FF}'      // Hiragana, Katakana
+        | '\u{31F0}'..='\u{31FF}'    // Katakana phonetic extensions
+        | '\u{3400}'..='\u{4DBF}'    // CJK extension A
+        | '\u{4E00}'..='\u{9FFF}'    // CJK unified ideographs
+        | '\u{F900}'..='\u{FAFF}'    // CJK compatibility ideographs
+        | '\u{20000}'..='\u{2FA1F}') // CJK extensions B onward
+}
+
+/// Words in `text`: runs between whitespace, except that each Han or kana
+/// character is a word of its own, since those scripts put no spaces
+/// between words. Punctuation alone is no word.
+fn count_words(text: &str) -> usize {
+    let mut count = 0;
+    for run in text.split_whitespace() {
+        let mut in_word = false;
+        for c in run.chars() {
+            if is_unspaced_script(c) {
+                count += 1;
+                in_word = false;
+            } else if c.is_alphanumeric() {
+                if !in_word {
+                    count += 1;
+                    in_word = true;
+                }
+            } else if !in_word && !c.is_ascii_punctuation() && !is_cjk_punctuation(c) {
+                // A symbol or mark in a run of its own, as split_whitespace
+                // counted it before.
+                count += 1;
+                in_word = true;
+            }
+        }
+    }
+    count
+}
+
+/// CJK and fullwidth punctuation: `，`, `。`, `、` and the like.
+fn is_cjk_punctuation(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FF65}')
+}
+
 fn compute_structure(vault_file: &VaultFile) -> StructureScore {
     let has_title = vault_file.headings.iter().any(|h| h.level == 1);
     let heading_count = vault_file.headings.len();
     let has_frontmatter = vault_file.frontmatter.is_some();
-    let tag_count = vault_file.tags.len();
+    let tag_count = tag_count(vault_file);
     let link_count = vault_file.links.len();
     let has_links = link_count > 0;
 
@@ -624,7 +830,7 @@ fn check_heading_hierarchy(headings: &[turbovault_core::Heading]) -> bool {
 }
 
 fn compute_completeness(vault_file: &VaultFile, has_incoming_links: bool) -> CompletenessScore {
-    let word_count = vault_file.content.split_whitespace().count();
+    let word_count = count_words(&vault_file.content);
     let link_count = vault_file.links.len();
     let link_density = if word_count > 0 {
         (link_count as f64 / word_count as f64) * 100.0
@@ -632,7 +838,7 @@ fn compute_completeness(vault_file: &VaultFile, has_incoming_links: bool) -> Com
         0.0
     };
 
-    let has_tags = !vault_file.tags.is_empty();
+    let has_tags = tag_count(vault_file) > 0;
     let has_frontmatter = vault_file.frontmatter.is_some();
     let frontmatter_keys = vault_file
         .frontmatter
@@ -833,6 +1039,26 @@ mod tests {
         let paths: Vec<&str> = stale.iter().map(|score| score.path.as_str()).collect();
         assert_eq!(paths, ["old.md"]);
         assert_eq!(stale[0].staleness.days_since_modified, 100);
+
+        let tools = QualityTools::new(Arc::clone(&stale_manager(&tmp)));
+        tools.manager.initialize().await.unwrap();
+        let listed = tools.stale_notes(30, 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "old.md");
+        assert_eq!(listed[0].days_since_modified, 100);
+        let modified = chrono::DateTime::parse_from_rfc3339(&listed[0].modified).unwrap();
+        let age = chrono::Utc::now().signed_duration_since(modified);
+        assert_eq!(age.num_days(), 100);
+        assert!(serde_json::to_string(&listed).unwrap().len() < 200);
+    }
+
+    fn stale_manager(tmp: &tempfile::TempDir) -> Arc<VaultManager> {
+        use turbovault_core::config::{ServerConfig, VaultConfig};
+        let mut config = ServerConfig::new();
+        config
+            .vaults
+            .push(VaultConfig::builder("v", tmp.path()).build().unwrap());
+        Arc::new(VaultManager::new(config).unwrap())
     }
 
     /// The link facts gathered in one pass for the whole vault are the ones
@@ -896,6 +1122,17 @@ mod tests {
             .find(|(path, _)| path.file_name() == Some(std::ffi::OsStr::new("hub.md")))
             .expect("hub.md has facts");
         assert_eq!(hub.1.newer_links, 2);
+    }
+
+    #[test]
+    fn words_in_unspaced_scripts_count_by_character() {
+        assert_eq!(count_words("one two three"), 3);
+        assert_eq!(count_words("知识管理是一个过程。"), 9);
+        assert_eq!(count_words("日本語のテキスト"), 8);
+        assert_eq!(count_words("Rust 很快"), 3);
+        assert_eq!(count_words("a-b, c."), 2);
+        assert_eq!(count_words("→ 🙂"), 2);
+        assert_eq!(count_words("한국어 문장"), 2);
     }
 
     #[test]

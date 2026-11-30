@@ -6,7 +6,11 @@
 //! `>=`, `+` `-`, `*` `/` `%`, unary `!` `-`, then postfix member access
 //! (`a.b`), indexing (`a[0]`, `note["my key"]`) and calls (`f(x)`,
 //! `a.m(x)`). Literals are numbers, `'single'` or `"double"` quoted strings,
-//! `true`, `false` and `null`.
+//! `true`, `false`, `null` and lists (`[1, 2, 3]`).
+//!
+//! A view's `order`, `sort` and `groupBy` name properties rather than
+//! holding expressions: [`property_id`] reads `note.due-date` or
+//! `note.date created` as the property of that name.
 
 use std::fmt;
 
@@ -17,6 +21,8 @@ pub(crate) enum Expr {
     Str(String),
     Bool(bool),
     Null,
+    /// `[a, b, c]`.
+    List(Vec<Expr>),
     /// A bare name: a note property, or `file`, `note`, `formula`, `this`,
     /// or a lambda variable (`value`, `index`, `acc`).
     Ident(String),
@@ -145,6 +151,22 @@ const UNSUPPORTED: &[&str] = &[
     "matches",
 ];
 
+/// The expression a view's property id stands for. An id is a name, not an
+/// expression: `note.due-date` is the property `due-date`, `note.date created`
+/// the property `date created`, `formula.x` the formula `x`, `file.name` the
+/// file's name, and an id with no prefix a note property.
+pub(crate) fn property_id(id: &str) -> Expr {
+    let id = id.trim();
+    let (namespace, name) = match id.split_once('.') {
+        Some((namespace @ ("note" | "file" | "formula"), name)) => (namespace, name),
+        _ => ("note", id),
+    };
+    Expr::Member(
+        Box::new(Expr::Ident(namespace.to_string())),
+        name.to_string(),
+    )
+}
+
 /// Parse `source` into an expression.
 pub(crate) fn parse(source: &str) -> Result<Expr, String> {
     let tokens = lex(source)?;
@@ -200,6 +222,11 @@ fn walk(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
             }
             for arg in args {
                 walk(arg, visit);
+            }
+        }
+        Expr::List(items) => {
+            for item in items {
+                walk(item, visit);
             }
         }
         _ => {}
@@ -483,6 +510,17 @@ impl Parser {
                 self.expect(")")?;
                 Ok(inner)
             }
+            Token::Op("[") => {
+                let mut items = Vec::new();
+                while !self.eat("]") {
+                    items.push(self.or()?);
+                    if !self.eat(",") {
+                        self.expect("]")?;
+                        break;
+                    }
+                }
+                Ok(Expr::List(items))
+            }
             Token::Op(op) => Err(format!("unexpected {op:?}")),
         }
     }
@@ -554,6 +592,52 @@ mod tests {
             parse("note[\"my key\"]").unwrap(),
             Expr::Index(..)
         ));
+    }
+
+    #[test]
+    fn list_literals() {
+        assert_eq!(
+            parse("[1, \"a\", []]").unwrap(),
+            Expr::List(vec![
+                Expr::Number(1.0),
+                Expr::Str("a".into()),
+                Expr::List(Vec::new())
+            ])
+        );
+        assert!(matches!(
+            parse("[1,2,3].contains(2)").unwrap(),
+            Expr::Call {
+                target: Some(_),
+                ..
+            }
+        ));
+        assert!(parse("[1, 2").is_err());
+        let source = "[x.matches(1)]";
+        assert!(check(&parse(source).unwrap(), source).is_err());
+    }
+
+    #[test]
+    fn property_ids_are_names() {
+        assert_eq!(
+            property_id("note.due-date"),
+            Expr::Member(ident("note"), "due-date".into())
+        );
+        assert_eq!(
+            property_id("note.date created"),
+            Expr::Member(ident("note"), "date created".into())
+        );
+        assert_eq!(
+            property_id("formula.a-b"),
+            Expr::Member(ident("formula"), "a-b".into())
+        );
+        assert_eq!(
+            property_id("file.name"),
+            Expr::Member(ident("file"), "name".into())
+        );
+        assert_eq!(
+            property_id("status"),
+            Expr::Member(ident("note"), "status".into())
+        );
     }
 
     #[test]
