@@ -59,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **On Windows, a note being replaced by another write is no longer refused as outside the vault.** Parallel writes to one note could fail with a path traversal error, most often when the vault's path used a short 8.3 name such as `RUNNER~1`. A note is now placed by its folder when the note itself can't be resolved for a moment, and a note that is a link is still followed and refused if it leads out.
 - **A write never recreates a vault folder that went away.** When a removable drive or network share was gone, the first write built a new folder at the vault's path, and the next freshness pass dropped every other note from the index. The write now fails with "the vault folder is missing" and creates nothing. `turbovault_core::write_atomic_under` and `create_dir_all_under` are new.
 - **Appending to a note that can't be read no longer replaces it.** A note that wasn't UTF-8 or was over the size limit counted as empty, so `write_note` append or prepend overwrote it and reported success. The read error is now returned and the note is left alone.
 - **Parallel changes to one note all land.** Six appends in one turn all answered written, and only one entry was in the note. Appends, prepends, frontmatter changes, tag changes and log entries made without a hash are now held to the text they read, and are worked out again when another change lands first. A stale hash on `manage_tags` is a conflict even when the call would change nothing.

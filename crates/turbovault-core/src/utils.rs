@@ -303,23 +303,8 @@ impl PathValidator {
         real_root: &Path,
         path: &Path,
     ) -> Result<ResolvedPath> {
-        let root = lexically_normalize(vault_root);
-        let addressed = lexically_normalize(&root.join(path));
-        if !addressed.starts_with(&root) {
-            return Err(Error::path_traversal(path));
-        }
-
-        // A path the filesystem cannot resolve (a symlink loop, a directory
-        // that cannot be read) cannot be shown to stay inside, so it does not.
-        let real = soft_canonicalize::soft_canonicalize(&addressed)
-            .map_err(|_| Error::path_traversal(path))?;
-        let Ok(real_relative) = real.strip_prefix(real_root) else {
-            return Err(Error::path_traversal(path));
-        };
-
-        Ok(ResolvedPath {
-            real_relative: real_relative.to_path_buf(),
-            path: addressed,
+        resolve_with(vault_root, real_root, path, |path| {
+            soft_canonicalize::soft_canonicalize(path)
         })
     }
 
@@ -329,6 +314,51 @@ impl PathValidator {
     pub fn validate_path_in_vault(vault_root: &Path, path: &Path) -> Result<PathBuf> {
         Ok(Self::resolve_in_vault(vault_root, path)?.path)
     }
+}
+
+/// [`PathValidator::resolve_in_vault_at`], with the filesystem's answer to
+/// where a path really is supplied by `canonicalize`.
+fn resolve_with(
+    vault_root: &Path,
+    real_root: &Path,
+    path: &Path,
+    canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<ResolvedPath> {
+    let root = lexically_normalize(vault_root);
+    let addressed = lexically_normalize(&root.join(path));
+    if !addressed.starts_with(&root) {
+        return Err(Error::path_traversal(path));
+    }
+
+    let inside = |real: PathBuf| {
+        real.strip_prefix(real_root)
+            .ok()
+            .map(|relative| relative.to_path_buf())
+    };
+    // A path the filesystem cannot resolve (a symlink loop, a directory
+    // that cannot be read) cannot be shown to stay inside, so it does not.
+    let real_relative = canonicalize(&addressed)
+        .ok()
+        .and_then(inside)
+        .or_else(|| {
+            // On Windows a file can't be canonicalized for a moment while
+            // another write replaces it, and a canonicalize that falls back
+            // keeps an 8.3 short name (`RUNNER~1`) the root's real spelling
+            // doesn't have. The file's folder is stable: place the file by
+            // it, unless the file is itself a link, which only the whole
+            // path's resolution may follow.
+            let (folder, name) = (addressed.parent()?, addressed.file_name()?);
+            let folder = canonicalize(folder).ok().and_then(inside)?;
+            let is_link = std::fs::symlink_metadata(&addressed)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink());
+            (!is_link).then(|| folder.join(name))
+        })
+        .ok_or_else(|| Error::path_traversal(path))?;
+
+    Ok(ResolvedPath {
+        real_relative,
+        path: addressed,
+    })
 }
 
 /// Resolve `.` and `..` in a path by its text alone, without touching the
@@ -357,6 +387,74 @@ fn lexically_normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
+
+    /// A vault with one note, `n.md`, and the real location of its root.
+    fn vault_with_note() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("n.md"), "# n\n").unwrap();
+        let real_root = PathValidator::real_root(&root).unwrap();
+        (dir, root, real_root)
+    }
+
+    /// On Windows a note can't be canonicalized for a moment while another
+    /// write replaces it, and a canonicalize that falls back keeps the 8.3
+    /// short name a root was given by (`RUNNER~1`), which isn't the real
+    /// root's spelling. Either refused a note inside the vault as traversal.
+    /// Its folder is stable, so the note is placed by its folder.
+    #[test]
+    fn a_note_that_cannot_be_canonicalized_for_a_moment_is_still_inside() {
+        let (_dir, root, real_root) = vault_with_note();
+        let note = root.join("n.md");
+
+        let failing = |path: &Path| {
+            if path == note {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                soft_canonicalize::soft_canonicalize(path)
+            }
+        };
+        let resolved = resolve_with(&root, &real_root, Path::new("n.md"), failing).unwrap();
+        assert_eq!(resolved.path, note);
+        assert_eq!(resolved.real_relative, Path::new("n.md"));
+
+        // The note spelled through a name that isn't the root's real one.
+        let short = |path: &Path| {
+            if path == note {
+                Ok(PathBuf::from("/SHORT~1/vault/n.md"))
+            } else {
+                soft_canonicalize::soft_canonicalize(path)
+            }
+        };
+        let resolved = resolve_with(&root, &real_root, Path::new("n.md"), short).unwrap();
+        assert_eq!(resolved.real_relative, Path::new("n.md"));
+    }
+
+    /// The fallback never lets a link out: a note that is a link to a file
+    /// outside the vault is refused, and so is a folder whose real location
+    /// is outside.
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_still_refuses_a_link_out_of_the_vault() {
+        let (dir, root, real_root) = vault_with_note();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), root.join("link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("away")).unwrap();
+
+        for request in ["link.md", "away/secret.md", "away/new.md"] {
+            let error = resolve_with(&root, &real_root, Path::new(request), |path| {
+                soft_canonicalize::soft_canonicalize(path)
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::PathTraversalAttempt { .. }),
+                "{request}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn panic_message_reads_literal_and_formatted_messages() {
