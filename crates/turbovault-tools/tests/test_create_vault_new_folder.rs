@@ -70,11 +70,17 @@ async fn a_planted_readme_symlink_writes_nothing_outside_the_folder() {
 }
 
 /// An empty folder made for the vault is fine, and the README's title stays
-/// on one line whatever the folder is called.
+/// on one line whatever the folder is called. Windows can't store a line
+/// break in a name, so there the folder name has a space.
 #[tokio::test]
 async fn an_empty_folder_becomes_a_vault() {
     let root = TempDir::new().unwrap();
-    let folder = root.path().join("two\nlines");
+    let name = if cfg!(windows) {
+        "two lines"
+    } else {
+        "two\nlines"
+    };
+    let folder = root.path().join(name);
     std::fs::create_dir(&folder).unwrap();
 
     lifecycle_tools()
