@@ -80,7 +80,7 @@ security:
 
 **Vault registration.** `add_vault` checks every path, whether it registers a folder or creates one. A filesystem root, the home directory and anything containing it, hidden directories under home (`~/.ssh`, `~/.config`), application data (`~/Library` apart from the iCloud and cloud storage folders, `AppData`) and system directories are never accepted. With `allowed_vault_roots` set, only directories inside those roots are. Without it, any other directory is accepted on stdio, and runtime registration is off on network transports. Vaults from `--vault` and the config file are the operator's choice and aren't restricted; vaults restored from the cache are checked like a new registration. Tool-supplied paths expand `~` only, never environment variables.
 
-**Network exposure.** The HTTP transport listens beyond loopback only with authentication. WebSocket and TCP have no authentication, so they listen on loopback only. `--allow-unauthenticated-network` lifts both refusals for a deployment that authenticates in front of TurboVault.
+**Network exposure.** The HTTP transport listens beyond loopback only with authentication. WebSocket and TCP have no authentication, so they listen on loopback only. `--allow-unauthenticated-network` lifts both refusals for a deployment that authenticates in front of TurboVault. A web page can reach a loopback port too, so WebSocket admits a browser only from an origin in `--allowed-origins`, and TCP refuses a connection that doesn't open with a JSON-RPC message.
 
 **Authentication (HTTP).** With `--auth-mode bearer` or `jwt`, every request needs `Authorization: Bearer <token>`, and the server publishes OAuth protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource`. `bearer` accepts one of a fixed set of shared secrets of at least 32 characters, from `--auth-token-file` or one token in `TURBOVAULT_AUTH_TOKEN`. On Unix the token file must be private to its owner (`chmod 600`); one other users can open is refused. `jwt` checks the issuer, audience (`--auth-resource` unless `--auth-audience` says otherwise), expiry and signature against the issuer's JWKS, and requires `--auth-required-scopes`.
 
@@ -131,7 +131,7 @@ Each vault's search index persists under TurboVault's cache directory (`$XDG_CAC
 | `--auth-authorization-servers <URLS>` | `TURBOVAULT_AUTH_AUTHORIZATION_SERVERS` | the issuer | Advertised in the resource metadata |
 | `--rate-limit <N>` | `TURBOVAULT_RATE_LIMIT` | off on loopback, else 600 | Requests per client per window |
 | `--rate-limit-window-secs <S>` | `TURBOVAULT_RATE_LIMIT_WINDOW_SECS` | `60` | Rate limit window |
-| `--allowed-origins <ORIGINS>` | `TURBOVAULT_ALLOWED_ORIGINS` | | Browser origins accepted besides localhost |
+| `--allowed-origins <ORIGINS>` | `TURBOVAULT_ALLOWED_ORIGINS` | | Browser origins accepted: by HTTP besides localhost, by WebSocket only these |
 | `--trusted-proxies <CIDRS>` | `TURBOVAULT_TRUSTED_PROXIES` | | Proxies whose forwarded headers are trusted |
 | `--allow-unauthenticated-network` | `TURBOVAULT_ALLOW_UNAUTHENTICATED_NETWORK` | off | Listen beyond loopback without auth |
 | `--otlp-endpoint <URL>` | `OTEL_EXPORTER_OTLP_ENDPOINT` | | Export traces over OTLP |

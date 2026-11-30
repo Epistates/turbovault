@@ -140,9 +140,10 @@ security:
   #   requests: 120
   #   window_secs: 60
 
-  # Browser origins the HTTP transport accepts besides localhost
-  # (--allowed-origins), and proxies whose forwarded client address headers
-  # are trusted for rate limiting (--trusted-proxies).
+  # Browser origins the HTTP and WebSocket transports accept
+  # (--allowed-origins; HTTP also accepts localhost, WebSocket only these),
+  # and proxies whose forwarded client address headers are trusted for rate
+  # limiting (--trusted-proxies).
   # allowed_origins: [https://app.example.com]
   # trusted_proxies: [10.0.0.0/8]
 
