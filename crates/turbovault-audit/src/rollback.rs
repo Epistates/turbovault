@@ -324,16 +324,34 @@ impl RollbackEngine {
                     )));
                 }
             }
-            let step = UndoStep::MoveBack {
+            let mut steps = Vec::new();
+            // The note the move replaced, if it replaced one, goes back where
+            // it was once the moved note has left.
+            let replaced = match self.replaced_by_move(&entry).await? {
+                Some(replaced) => {
+                    let snapshot_id = replaced.before_snapshot_id.ok_or_else(|| {
+                        Error::Other(format!(
+                            "the note the move replaced at '{new_path}' was recorded without \
+                             its content, so the move can't be undone"
+                        ))
+                    })?;
+                    Some(UndoStep::Restore {
+                        path: new_path.clone(),
+                        content: self.snapshot_store.retrieve_bytes(&snapshot_id).await?,
+                        snapshot_id,
+                        current: Some(moved.clone()),
+                    })
+                }
+                None => None,
+            };
+            steps.push(UndoStep::MoveBack {
                 from: new_path,
                 to: entry.path.clone(),
                 moved,
                 at_destination: current,
-            };
-            return Ok(UndoPlan {
-                entry,
-                steps: vec![step],
             });
+            steps.extend(replaced);
+            return Ok(UndoPlan { entry, steps });
         }
 
         if !force && let Some(change) = changed_since(&entry, current.as_deref()) {
@@ -359,6 +377,22 @@ impl RollbackEngine {
             entry,
             steps: step.into_iter().collect(),
         })
+    }
+
+    /// The entry recording the note a move replaced at its destination: an
+    /// update of that path in the move's transaction, marked
+    /// `replaced_by_move`.
+    async fn replaced_by_move(&self, entry: &AuditEntry) -> Result<Option<AuditEntry>> {
+        let (Some(transaction_id), Some(new_path)) = (&entry.transaction_id, moved_to(entry))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .audit_log
+            .transaction(transaction_id)
+            .await?
+            .into_iter()
+            .find(|other| other.path == new_path && is_replaced_by_move(other)))
     }
 
     /// Execute a rollback (restores the file to its state before the
@@ -541,6 +575,12 @@ impl UndoPlan {
             }
         }
     }
+}
+
+/// Whether `entry` records a note a move replaced, which undoing the move
+/// restores.
+pub fn is_replaced_by_move(entry: &AuditEntry) -> bool {
+    entry.metadata.get("replaced_by_move") == Some(&serde_json::Value::Bool(true))
 }
 
 /// The path a move entry, or a rollback that was a move, took its note to.

@@ -446,6 +446,14 @@ impl DirectSubstrate {
         let bytes = tokio::fs::read(&from_full)
             .await
             .map_err(|e| Error::io_at(from, e))?;
+        // A note the move replaces is kept as a before-image, so the audit
+        // trail can bring it back. A rename that only changes the case of a
+        // name, on a filesystem that ignores case, replaces nothing.
+        let replaced = if same_file(&from_full, &to_full) {
+            None
+        } else {
+            read_if_present(&to_full).await?
+        };
 
         if let Some(parent) = to_full.parent() {
             let (root, parent) = (self.vault_path.clone(), parent.to_path_buf());
@@ -468,6 +476,26 @@ impl DirectSubstrate {
             Err(e) => return Err(Error::io(e)),
         }
 
+        // The note at `to` was replaced by the one moved there: recorded
+        // first, as an update of `to`, in the same transaction, so undoing
+        // the move (or the transaction) puts it back.
+        if let Some(replaced) = &replaced {
+            let marked = mark_replaced_by_move(recorded.metadata);
+            let companion = Recorded {
+                metadata: marked.as_ref(),
+                transaction_id: recorded.transaction_id.clone(),
+            };
+            self.record_audit(
+                to,
+                OperationType::Update,
+                Some(replaced),
+                Some(&bytes),
+                None,
+                &companion,
+            )
+            .await;
+        }
+
         // A move changes location, not content: before == after.
         self.record_audit(
             from,
@@ -482,10 +510,8 @@ impl DirectSubstrate {
     }
 
     /// Fire-and-forget audit + snapshot recording (never blocks/fails the
-    /// write) — unchanged from the pre-M3a mutator bodies. Snapshot storage
-    /// only happens for UTF-8-decodable content (`SnapshotStore` is text-
-    /// addressed); non-UTF-8 attachments still get an audit entry, just
-    /// without a stored snapshot, matching pre-M3a `move_file`.
+    /// write). Snapshots hold the exact bytes, text or not, so a note saved
+    /// in another encoding can be rolled back too.
     async fn record_audit(
         &self,
         rel_path: &str,
@@ -529,18 +555,18 @@ impl DirectSubstrate {
             entry = entry.with_metadata(metadata);
         }
 
-        if let Some(before) = before.and_then(|b| std::str::from_utf8(b).ok()) {
-            match snapshot_store.store(before).await {
+        if let Some(before) = before {
+            match snapshot_store.store_bytes(before).await {
                 Ok(snap_id) => {
-                    entry = entry.with_before(SnapshotStore::compute_hash(before), snap_id);
+                    entry = entry.with_before(hash_bytes(before), snap_id);
                 }
                 Err(e) => tracing::warn!("Failed to store before-snapshot: {}", e),
             }
         }
-        if let Some(after) = after.and_then(|a| std::str::from_utf8(a).ok()) {
-            match snapshot_store.store(after).await {
+        if let Some(after) = after {
+            match snapshot_store.store_bytes(after).await {
                 Ok(snap_id) => {
-                    entry = entry.with_after(SnapshotStore::compute_hash(after), snap_id);
+                    entry = entry.with_after(hash_bytes(after), snap_id);
                 }
                 Err(e) => tracing::warn!("Failed to store after-snapshot: {}", e),
             }
@@ -549,6 +575,31 @@ impl DirectSubstrate {
         if let Err(e) = audit_log.record(&entry).await {
             tracing::warn!("Failed to record audit entry: {}", e);
         }
+    }
+}
+
+/// `metadata` marked as the record of a note a move replaced
+/// (`replaced_by_move`), which undoing the move restores.
+fn mark_replaced_by_move(metadata: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let mut marked = metadata.cloned().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = marked.as_object_mut() {
+        object.insert("replaced_by_move".into(), true.into());
+    }
+    Some(marked)
+}
+
+/// Whether `a` and `b` name one file: a rename that only changes the case of
+/// a name, on a filesystem that ignores case.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        #[cfg(unix)]
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt;
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        }
+        #[cfg(not(unix))]
+        (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
+        _ => false,
     }
 }
 

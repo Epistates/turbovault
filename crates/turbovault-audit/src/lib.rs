@@ -18,5 +18,6 @@ pub use log::{
 };
 pub use rollback::{
     RollbackEngine, RollbackPlan, RollbackPreview, RollbackResult, UndoPlan, UndoStep,
+    is_replaced_by_move,
 };
 pub use snapshot::SnapshotStore;

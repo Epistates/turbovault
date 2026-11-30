@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use turbovault_audit::{AuditEntry, AuditFilter, AuditLog, AuditStats};
-use turbovault_audit::{RollbackEngine, RollbackPreview, RollbackResult, SnapshotStore, UndoStep};
+use turbovault_audit::{
+    RollbackEngine, RollbackPreview, RollbackResult, SnapshotStore, UndoStep, is_replaced_by_move,
+};
 use turbovault_core::prelude::*;
 use turbovault_core::{Change, ChangePlan};
 use turbovault_vault::VaultManager;
@@ -229,7 +231,12 @@ impl AuditTools {
             }))
             .with_transaction_id(rollback_id.clone());
         let mut paths = Vec::new();
-        for entry in entries.into_iter().rev() {
+        // A note a move replaced is put back by undoing the move itself.
+        for entry in entries
+            .into_iter()
+            .rev()
+            .filter(|e| !is_replaced_by_move(e))
+        {
             let plan = engine
                 .plan_entry(entry, manager.vault_path(), force)
                 .await?;
