@@ -636,7 +636,11 @@ Updated line.
     .await;
     assert_eq!(edited["data"]["success"], true);
     assert_eq!(edited["data"]["blocks_applied"], 1);
-    assert!(edited["data"].get("diff_preview").is_none());
+    // The edit reports the same diff its dry run previewed.
+    assert_eq!(
+        edited["data"]["diff_preview"],
+        preview["data"]["diff_preview"]
+    );
     assert_eq!(edited["next_steps"], json!(["read_note", "write_note"]));
 
     let after_edit = call(&server, "read_note", json!({"path": "notes/work.md"})).await;

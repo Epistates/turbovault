@@ -95,7 +95,7 @@ turbovault-vault       VaultManager and the write path
   │                    (apply_through_substrate, allowed_operations), paths
   │                    (resolution, protected directories)
   ├─ substrate.rs      WriteSubstrate: Direct / Git dispatch
-  ├─ edit.rs           EditEngine (SEARCH/REPLACE with fuzzy matching)
+  ├─ edit.rs           EditEngine (SEARCH/REPLACE blocks; never edits a near match)
   └─ reindex.rs        Git reindex queue and HEAD watcher
 
 turbovault-batch       Batch operation types and intra-batch validation (types only)
@@ -163,7 +163,7 @@ Search, the link graph, similarity, vault stats, note resources and the plugin c
 - **Centrality** (`LinkGraph::centrality`) is betweenness (Brandes), closeness (BFS) and eigenvector centrality (power iteration) over links read in both directions. Above 2,000 notes betweenness and closeness are estimated from a fixed sample of notes and `graph_report` says so.
 
 ### 4. Edit engine
-`EditEngine` (`turbovault-vault/src/edit.rs`) applies SEARCH/REPLACE blocks with a cascade: exact, whitespace-insensitive, indentation-preserving, then Levenshtein (85% similarity), bounded by a search length and work budget. Fuzzy matching runs on the blocking pool.
+`EditEngine` (`turbovault-vault/src/edit.rs`) applies SEARCH/REPLACE blocks with a cascade: exact, whitespace-insensitive, then indentation-preserving. SEARCH text is the caller's evidence of what it read, so an edit never guesses: when no tier matches, the edit fails, and the error shows the closest passage (by Levenshtein distance, at least 60% similar, bounded by a search length and work budget), its line and its similarity. An empty SEARCH is refused, and replaced text takes the note's line ending. Matching runs on the blocking pool.
 
 ### 5. Tool surface conventions
 - **Descriptions and annotations.** Every parameter has a description written for an agent, and every tool has a title and all four hints. `tests/test_tool_catalog_quality.rs` enforces this, and that no read-only tool is destructive.
@@ -199,7 +199,7 @@ Unit tests sit next to the code in `#[cfg(test)]` modules; integration tests are
 - `wss_matrix.rs` and `write_safety_suite.rs` hold the clobber-safety matrix; CI ratchets the pending count against `docs/write-safety-suite/pending-baseline`.
 - `test_external_edit_coherence.rs` checks search and the graph after outside edits.
 - `turbovault-graph/tests/test_incremental_matches_rebuild.rs` holds the graph to its invariant: after random writes, renames, deletes, alias changes and attachment changes it equals a rebuild.
-- Proptests: `turbovault-parser/tests/proptest_parser.rs`, `turbovault-tools/tests/proptest_rewriter.rs`, `turbovault-vault/tests/proptest_edit.rs`.
+- Proptests: `turbovault-parser/tests/proptest_parser.rs`, `turbovault-tools/tests/proptest_rewriter.rs`, `turbovault-tools/tests/proptest_frontmatter.rs`, `turbovault-vault/tests/proptest_edit.rs`.
 
 Tests use real temp directories and real Git repositories, no mocks. On Windows a temp path may resolve with a `\\?\` prefix, so compare vault-relative paths.
 

@@ -73,11 +73,11 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 ### Notes (9)
 - `get_vault_context`: Start here: vault status, health, the markdown dialect and the tools by task
 - `read_note`: Note content (whole, or by lines and sections) with the hash for conflict detection
-- `write_note`: Create, overwrite, append or prepend (auto-creates directories)
-- `edit_note`: Surgical edits via SEARCH/REPLACE blocks
+- `write_note`: Create, overwrite, append or prepend (auto-creates directories; refuses a path with no extension); returns the note's new hash
+- `edit_note`: Surgical edits via SEARCH/REPLACE blocks; the text to change has to be in the note as given (whitespace aside), and a miss shows the closest passage instead of editing it; returns a unified diff and the note's new hash
 - `delete_note`: Delete a note, refusing while other notes link to it (or striking their links through); a note that is not there answers not found, so a retried delete that answers not found means it is already gone
 - `move_note`: Rename or relocate a note; Git-backed vaults atomically rewrite incoming wikilinks, Markdown links and canvas references
-- `get_notes_info`: Existence, size, modified time, chosen frontmatter values and tags for several notes at once
+- `get_notes_info`: Existence, size, modified time, chosen frontmatter values, tags and hash for several notes at once
 - `move_file` *(advanced)*: Move or rename any file, such as an image or PDF
 - `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version
 
@@ -102,8 +102,8 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 - `suggest_links` *(advanced)*: Notes a note could link to, with reasons
 
 ### Frontmatter & Tags (4)
-- `update_frontmatter`: Patch frontmatter fields (merge or replace)
-- `manage_tags`: Add or remove frontmatter tags
+- `update_frontmatter`: Set, add or remove frontmatter keys in place (merge, where `null` removes a key, or replace); every other key keeps its text and comments
+- `manage_tags`: Add or remove frontmatter tags, rewriting only the `tags` entry
 - `inspect_frontmatter` *(advanced)*: Frontmatter as SQL columns (feature: `sql`)
 - `query_frontmatter_sql` *(advanced)*: Read-only SQL over frontmatter, tags and links via GlueSQL (feature: `sql`)
 
@@ -151,7 +151,7 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 
 ## Writes and Git
 
-On the default (direct) backend, each write is a temp file and an atomic rename, held to the note's `expected_hash` so an edit made since the last read is never lost. A batch applies in order and reports exactly what landed if it stops partway.
+On the default (direct) backend, each write is a temp file and an atomic rename, held to the note's `expected_hash` so an edit made since the last read is never lost. Each write returns the note's new hash, so the next change can be held to it without another read. A batch applies in order and reports exactly what landed if it stops partway.
 
 On a Git-backed vault (`write_backend: git`), every write is one commit and every batch is one all-or-nothing commit, with compare-and-swap on the branch so concurrent processes can't interleave. TurboVault refuses to overwrite files with uncommitted changes, and if writing out a commit is interrupted, the next write or the next start finishes it. `fanout` gives an agent a private worktree for long or parallel work, merged back or thrown away as a unit.
 

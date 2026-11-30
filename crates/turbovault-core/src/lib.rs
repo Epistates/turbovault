@@ -91,7 +91,7 @@ pub mod utils;
 pub mod validation;
 pub mod vault_roots;
 
-pub use atomic_write::{is_temp_file_name, write_atomic};
+pub use atomic_write::{create_dir_all_under, is_temp_file_name, write_atomic, write_atomic_under};
 pub use change_plan::{Change, ChangePlan};
 pub use config::*;
 pub use error::{Error, ErrorCategory, Result};

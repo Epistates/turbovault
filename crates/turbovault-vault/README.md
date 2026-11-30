@@ -14,7 +14,7 @@
   - **Git** (via turbovault-git): one commit per plan, all or nothing, with compare-and-swap on the branch.
 - **The freshness gate** (`ensure_fresh`) compares a `(size, mtime)` scan against what each cache entry recorded and applies the difference, so edits made in Obsidian, by a sync client or by `git pull` reach the cache, the graph and every listener. It isn't a file watcher and can't miss an event; it's debounced so a burst of calls costs one scan.
 - **Paths** are resolved inside the vault, symlinks included; anything outside it, or in a protected folder, is refused.
-- **`EditEngine`** applies SEARCH/REPLACE blocks with exact, whitespace-insensitive, indentation-preserving and bounded fuzzy matching.
+- **`EditEngine`** applies SEARCH/REPLACE blocks with exact, whitespace-insensitive and indentation-preserving matching. Text that is only similar is never edited: the edit fails and the error shows the closest passage, its line and how similar it is.
 
 ## Example
 

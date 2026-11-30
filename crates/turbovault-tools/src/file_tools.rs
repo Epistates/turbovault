@@ -9,6 +9,8 @@ use turbovault_core::Precondition;
 use turbovault_core::prelude::*;
 use turbovault_vault::VaultManager;
 
+use crate::read_modify_write::{Change, read_modify_write};
+
 /// Write mode for write_file operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WriteMode {
@@ -34,6 +36,17 @@ impl WriteMode {
             ))),
         }
     }
+}
+
+/// What a write left at a note's path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WrittenNote {
+    /// The note's version token after the write: what a read of it would
+    /// report as its `hash`, in the form the vault's backend uses. The next
+    /// change to the note can pass it as `expected_hash` without reading the
+    /// note again.
+    pub hash: String,
 }
 
 /// Lightweight note metadata (no content read)
@@ -379,13 +392,65 @@ impl FileTools {
         self.manager.read_file(&file_path).await
     }
 
-    /// Write a file to the vault with mode support (creates directories as needed)
+    /// Write a note to the vault, whole or added to its start or end, and
+    /// say what version of the note that left (creates directories as needed).
     ///
     /// `message` is the commit subject the underlying `VaultManager` write
     /// carries: on a git-backed vault it becomes the commit subject; direct
     /// vaults ignore it. Threaded from the MCP layer's `resolve_commit_message`
     /// so a caller-supplied `commit_message` reaches the commit (write-
     /// substrate-layering M4d / R9) instead of a hardcoded auto-subject.
+    ///
+    /// `Append` and `Prepend` read the note and write it back with the new
+    /// text added. A `precondition` that doesn't name the note's content
+    /// (`ExpectExists`, `Blind`) is tightened to the text that was read, and
+    /// the write is worked out again if another change lands first, so
+    /// parallel appends to one note all land. A caller's own `ExpectBlob` is
+    /// used as it is, and a mismatch is returned to them.
+    pub async fn write_note(
+        &self,
+        path: &str,
+        content: &str,
+        mode: WriteMode,
+        precondition: Precondition,
+        message: &str,
+    ) -> Result<WrittenNote> {
+        let file_path = PathBuf::from(path);
+        if mode == WriteMode::Overwrite {
+            self.manager
+                .write_file(&file_path, content, precondition, message)
+                .await?;
+            return Ok(WrittenNote {
+                hash: self.manager.hash_bytes(content.as_bytes())?,
+            });
+        }
+
+        read_modify_write(
+            &self.manager,
+            &file_path,
+            &precondition,
+            message,
+            |existing| {
+                let existing = existing.unwrap_or_default();
+                let combined = match mode {
+                    _ if existing.is_empty() => content.to_string(),
+                    WriteMode::Prepend => prepended(existing, content),
+                    _ => format!("{existing}\n{content}"),
+                };
+                let written = WrittenNote {
+                    hash: self.manager.hash_bytes(combined.as_bytes())?,
+                };
+                Ok(Change::Write {
+                    content: combined,
+                    report: written,
+                })
+            },
+        )
+        .await
+    }
+
+    /// [`Self::write_note`] for a caller that has no use for the note's new
+    /// version.
     pub async fn write_file_with_mode(
         &self,
         path: &str,
@@ -394,57 +459,17 @@ impl FileTools {
         precondition: Precondition,
         message: &str,
     ) -> Result<()> {
-        match mode {
-            WriteMode::Overwrite => {
-                let file_path = PathBuf::from(path);
-                self.manager
-                    .write_file(&file_path, content, precondition, message)
-                    .await
-            }
-            WriteMode::Append => {
-                let existing = self.read_file(path).await.unwrap_or_default();
-                let combined = if existing.is_empty() {
-                    content.to_string()
-                } else {
-                    format!("{}\n{}", existing, content)
-                };
-                let file_path = PathBuf::from(path);
-                self.manager
-                    .write_file(&file_path, &combined, precondition, message)
-                    .await
-            }
-            WriteMode::Prepend => {
-                let existing = self.read_file(path).await.unwrap_or_default();
-                if existing.is_empty() {
-                    let file_path = PathBuf::from(path);
-                    return self
-                        .manager
-                        .write_file(&file_path, content, precondition, message)
-                        .await;
-                }
+        self.write_note(path, content, mode, precondition, message)
+            .await
+            .map(|_| ())
+    }
 
-                // New content goes after the front matter block, which has
-                // to stay first to be front matter at all. A byte order mark
-                // belongs at the very start for the same reason, so without
-                // a block it is dropped rather than left mid-file.
-                let combined = match turbovault_parser::frontmatter_block(&existing) {
-                    Some(block) => {
-                        let (frontmatter, body) = existing.split_at(block.body_start);
-                        format!(
-                            "{}\n{}\n{}",
-                            frontmatter.trim_end(),
-                            content,
-                            body.trim_start()
-                        )
-                    }
-                    None => format!("{}\n{}", content, without_byte_order_mark(&existing)),
-                };
-                let file_path = PathBuf::from(path);
-                self.manager
-                    .write_file(&file_path, &combined, precondition, message)
-                    .await
-            }
-        }
+    /// The version token of the note at `path` as it is now: what a read
+    /// reports as its `hash` and a write accepts as `expected_hash`, in the
+    /// form this vault's backend uses.
+    pub async fn note_hash(&self, path: &str) -> Result<String> {
+        let content = self.read_file(path).await?;
+        self.manager.hash_bytes(content.as_bytes())
     }
 
     /// Write a file to the vault (creates directories as needed) - backward compatible
@@ -479,7 +504,8 @@ impl FileTools {
     /// Edit file using SEARCH/REPLACE blocks (LLM-optimized)
     ///
     /// Uses aider-inspired git merge conflict syntax that reduces LLM laziness by 3X.
-    /// Provides fuzzy matching to tolerate minor formatting errors from LLMs.
+    /// SEARCH text may differ from the note in whitespace and indentation. Text that
+    /// is only similar is never edited: the edit fails and names the closest passage.
     pub async fn edit_file(
         &self,
         path: &str,
@@ -639,6 +665,27 @@ pub fn obsidian_uri(vault_name: &str, file_path: &str) -> String {
     )
 }
 
+/// `existing` with `content` added at the start of its body.
+///
+/// New content goes after the front matter block, which has to stay first to
+/// be front matter at all. A byte order mark belongs at the very start for
+/// the same reason, so without a block it is dropped rather than left
+/// mid-file.
+fn prepended(existing: &str, content: &str) -> String {
+    match turbovault_parser::frontmatter_block(existing) {
+        Some(block) => {
+            let (frontmatter, body) = existing.split_at(block.body_start);
+            format!(
+                "{}\n{}\n{}",
+                frontmatter.trim_end(),
+                content,
+                body.trim_start()
+            )
+        }
+        None => format!("{}\n{}", content, without_byte_order_mark(existing)),
+    }
+}
+
 /// `content` without a leading UTF-8 byte order mark.
 fn without_byte_order_mark(content: &str) -> &str {
     content.strip_prefix('\u{feff}').unwrap_or(content)
@@ -665,29 +712,6 @@ pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
             )
         }
         _ => (None, without_byte_order_mark(content).to_string()),
-    }
-}
-
-/// [`split_frontmatter`] for a caller about to rewrite the frontmatter.
-///
-/// TurboVault writes frontmatter as YAML. A note whose front matter is TOML
-/// is read, but rewriting it would put a YAML block above the TOML one and
-/// turn the TOML into body text, so it is refused.
-pub(crate) fn split_editable_frontmatter(
-    path: &str,
-    content: &str,
-) -> Result<(Option<String>, String)> {
-    use turbovault_parser::FrontmatterFormat;
-
-    match turbovault_parser::frontmatter_block(content) {
-        Some(block) if block.format == FrontmatterFormat::Toml => {
-            Err(Error::validation_error(format!(
-                "{path} has TOML front matter (between `+++` lines), which TurboVault reads but \
-                 doesn't rewrite. Change it with edit_note, or convert the block to YAML between \
-                 `---` lines."
-            )))
-        }
-        _ => Ok(split_frontmatter(content)),
     }
 }
 

@@ -454,7 +454,7 @@
       "readOnlyHint": true,
       "title": "Read Note"
     },
-    "description": "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
+    "description": "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Those tools return the note's new `hash` in turn, so a note doesn't have to be read again between changes. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -696,7 +696,7 @@
       "readOnlyHint": false,
       "title": "Write Note"
     },
-    "description": "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
+    "description": "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash, so a change made since isn't lost; creating needs none. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -713,7 +713,7 @@
           "type": "string"
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet.",
+          "description": "The note's `hash` from your last read_note of it or write to it. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet. Omit it to append or prepend to whatever is there now.",
           "type": [
             "string",
             "null"
@@ -727,7 +727,7 @@
           ]
         },
         "path": {
-          "description": "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. Missing folders are created.",
+          "description": "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. A path with no extension is refused. Missing folders are created.",
           "type": "string"
         },
         "vault": {
@@ -749,6 +749,9 @@
             "bytes": {
               "type": "integer"
             },
+            "hash": {
+              "type": "string"
+            },
             "mode": {
               "type": "string"
             },
@@ -763,7 +766,8 @@
             "path",
             "status",
             "bytes",
-            "mode"
+            "mode",
+            "hash"
           ],
           "type": "object"
         }
@@ -831,31 +835,31 @@
       "readOnlyHint": false,
       "title": "Edit Note"
     },
-    "description": "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must match once in the note; close matches (whitespace, indentation) are accepted and reported as warnings.",
+    "description": "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed, and its `hash` is the note's new hash for your next change to it.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "commit_message": {
-          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path.",
+          "description": "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message, except on a dry run; otherwise derived from the path.",
           "type": [
             "string",
             "null"
           ]
         },
         "dry_run": {
-          "description": "Report what the edit would change without writing it. Default false.",
+          "description": "Report what the edit would change, as a unified diff in `diff_preview`, without writing it. Default false.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "edits": {
-          "description": "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. To edit text containing a `=======` line, make all three markers 8 or more characters long.",
+          "description": "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. Copy the SEARCH text from the note as it is now, with enough lines that it matches one place. To insert text, put the line it should follow in SEARCH, and that line followed by the new text in REPLACE. To edit text containing a `=======` line, make all three markers 8 or more characters long.",
           "type": "string"
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note; the edit is refused if the note changed since. Omit to edit whatever is there now.",
+          "description": "The note's `hash` from your last read_note of it or write to it; the edit is refused if the note changed since. Omit to edit whatever is there now.",
           "type": [
             "string",
             "null"
@@ -879,7 +883,7 @@
     "name": "edit_note",
     "outputSchema": {
       "$defs": {
-        "EditResult": {
+        "EditedPayload": {
           "properties": {
             "blocks_applied": {
               "type": "integer"
@@ -889,6 +893,9 @@
                 "string",
                 "null"
               ]
+            },
+            "hash": {
+              "type": "string"
             },
             "new_hash": {
               "type": "string"
@@ -914,7 +921,8 @@
             "old_hash",
             "new_hash",
             "blocks_applied",
-            "total_blocks"
+            "total_blocks",
+            "hash"
           ],
           "type": "object"
         }
@@ -927,7 +935,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/EditResult"
+          "$ref": "#/$defs/EditedPayload"
         },
         "meta": {
           "additionalProperties": true,
@@ -5202,7 +5210,7 @@
       "readOnlyHint": false,
       "title": "Update Frontmatter"
     },
-    "description": "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter; set merge to false to replace it entirely. For tags, manage_tags adds or removes single tags.",
+    "description": "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter, and a key set to null is removed; set merge to false to replace the frontmatter entirely. Only the keys that change are rewritten: every other key keeps its text, comments and formatting. For tags, manage_tags adds or removes single tags.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5215,7 +5223,7 @@
           ]
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note; the change is refused if the note changed since. Omit to change whatever is there now.",
+          "description": "The note's `hash` from your last read_note of it or write to it; the change is refused if the note changed since. Omit to change whatever is there now.",
           "type": [
             "string",
             "null"
@@ -5223,11 +5231,11 @@
         },
         "frontmatter": {
           "additionalProperties": true,
-          "description": "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. A key set to null is written as null.",
+          "description": "The frontmatter keys and values to write, such as `{\"status\": \"done\", \"tags\": [\"work\"]}`. When merging, a key set to null is removed from the note (`{\"draft\": null}`), a nested object is merged into the one already there, and a list replaces the old list. With merge false, null is written as an empty value.",
           "type": "object"
         },
         "merge": {
-          "description": "True (default) to merge these keys into the existing frontmatter; false to replace the whole frontmatter with them.",
+          "description": "True (default) to merge these keys into the existing frontmatter, leaving every other key as it is written; false to make the frontmatter exactly these keys, removing the rest.",
           "type": [
             "boolean",
             "null"
@@ -5253,6 +5261,15 @@
       "$defs": {
         "FrontmatterUpdate": {
           "properties": {
+            "hash": {
+              "type": "string"
+            },
+            "keys_removed": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "keys_set": {
               "items": {
                 "type": "string"
@@ -5273,7 +5290,9 @@
             "path",
             "status",
             "merge",
-            "keys_set"
+            "keys_set",
+            "keys_removed",
+            "hash"
           ],
           "type": "object"
         }
@@ -5342,7 +5361,7 @@
       "readOnlyHint": false,
       "title": "Manage Tags"
     },
-    "description": "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Inline #tags in the body are left alone. To see a note's tags, use get_notes_info with include_tags.",
+    "description": "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Only the `tags` entry is rewritten; the rest of the frontmatter and inline #tags in the body are left alone. Adding a tag the note has, or removing one it lacks, writes nothing and answers `unchanged`. To see a note's tags, use get_notes_info with include_tags.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5355,7 +5374,7 @@
           ]
         },
         "expected_hash": {
-          "description": "The note's `hash` from your last read_note; the change is refused if the note changed since. Omit to change whatever is there now.",
+          "description": "The note's `hash` from your last read_note of it or write to it; the change is refused if the note changed since. Omit to change whatever is there now.",
           "type": [
             "string",
             "null"
@@ -5370,7 +5389,7 @@
           "type": "string"
         },
         "tags": {
-          "description": "Tags to add or remove, without `#`, such as `[\"work\", \"project/alpha\"]`.",
+          "description": "Tags to add or remove, one per item, such as `[\"work\", \"project/alpha\"]`. A leading `#` is accepted and dropped. A tag to add can't contain spaces or be digits only (`1984`): use `-`, `_` or `/` inside a tag.",
           "items": {
             "type": "string"
           },
@@ -5393,6 +5412,9 @@
       "$defs": {
         "TagsChanged": {
           "properties": {
+            "hash": {
+              "type": "string"
+            },
             "operation": {
               "type": "string"
             },
@@ -5413,7 +5435,8 @@
             "path",
             "operation",
             "tags",
-            "status"
+            "status",
+            "hash"
           ],
           "type": "object"
         }
@@ -5481,7 +5504,7 @@
       "readOnlyHint": true,
       "title": "Get Notes Info"
     },
-    "description": "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`) and the note's tags (`include_tags`). Use read_note for a note's full content and frontmatter.",
+    "description": "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`), the note's tags (`include_tags`) and its `hash` for a write's expected_hash (`include_hash`). Use read_note for a note's full content and frontmatter.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5493,6 +5516,13 @@
           },
           "type": [
             "array",
+            "null"
+          ]
+        },
+        "include_hash": {
+          "description": "Also return each note's `hash`, the value read_note reports and the write tools take as expected_hash. Use it to change several notes safely without reading each one. Default false.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -5538,6 +5568,12 @@
             "has_frontmatter": {
               "type": [
                 "boolean",
+                "null"
+              ]
+            },
+            "hash": {
+              "type": [
+                "string",
                 "null"
               ]
             },

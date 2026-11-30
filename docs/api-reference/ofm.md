@@ -119,6 +119,8 @@ Frontmatter is the block that opens the note: `---` on the first line, closed by
 
 TOML front matter between `+++` lines, as Hugo and Zola write it, is read the same way, and its values are the note's properties. Obsidian shows such a block as text, and TurboVault doesn't rewrite it: `update_frontmatter` and `manage_tags` refuse a note that has one, and `edit_note` still edits it.
 
+`update_frontmatter` and `manage_tags` edit the block in place. Only the keys whose value changes are rewritten, so the rest keeps its text exactly: comments, key order, numbers written a particular way (`version: 1.10`, `weight: 007`), empty values, the style of each list and the note's line endings. A list that gains or loses an item keeps its style too, on one line or one item per line. In a merge, `null` removes a key (the JSON Merge Patch rule), an object is merged into the object already there, and a list replaces the old one. A call that asks for what the note already holds writes nothing and answers `unchanged`. `manage_tags` accepts a tag with or without its `#`, and refuses to add one that contains a space or is digits only, since Obsidian wouldn't read it as a tag.
+
 `tags`, `aliases` and `cssclasses` are read the way Obsidian 1.9 and later read them: as YAML lists only. A comma-separated string or the singular `tag`, `alias` and `cssclass` don't count; `validate_vault` reports notes still written that way. Wikilinks and Markdown links inside properties are links, as in Obsidian 1.11. A property value holds a link whether or not it is quoted (`up: "[[Note]]"` and `up: [[Note]]`), except that an unquoted list of numbers such as `[[10, 20]]` is a list. A link in a YAML comment is not a link.
 
 ### Markdown links

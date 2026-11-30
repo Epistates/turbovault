@@ -1,7 +1,9 @@
 //! Property tests for the SEARCH/REPLACE edit engine behind edit_note: an
 //! exact search that occurs once replaces exactly that passage and nothing
-//! else, the reported hashes are the hashes of the text before and after, and
-//! blocks written out in the edit format parse back unchanged.
+//! else, a search that is one character off the note's text is refused with
+//! the passage it nearly named, the reported hashes are the hashes of the
+//! text before and after, and blocks written out in the edit format parse
+//! back unchanged.
 
 use proptest::prelude::*;
 use turbovault_vault::{EditEngine, SearchReplaceBlock, compute_hash};
@@ -40,6 +42,31 @@ proptest! {
         prop_assert!(result.warnings.is_empty(), "exact match reported {:?}", result.warnings);
         prop_assert_eq!(result.old_hash, compute_hash(&content));
         prop_assert_eq!(result.new_hash, compute_hash(&new_content));
+    }
+
+    /// SEARCH text is the caller's evidence of what it read. Text that is
+    /// one character off (a digit, a letter of a key name) is other text,
+    /// however close: the edit is refused, and the error shows the passage.
+    #[test]
+    fn a_search_one_character_off_is_refused_and_shows_the_passage(
+        prefix in "[a-z0-9 \n]{0,40}",
+        before in "[a-z0-9]{6,12}",
+        after in "[a-z0-9]{6,12}",
+        suffix in "[a-z0-9 \n]{0,40}",
+        replace in text(),
+    ) {
+        // The note has `¤` where the search has `§`; neither is anywhere else.
+        let passage = format!("{before}¤{after}");
+        let search = format!("{before}§{after}");
+        let content = format!("{prefix}\n{passage}\n{suffix}");
+        let block = SearchReplaceBlock { search, replace };
+
+        let error = EditEngine::new()
+            .apply_edits(&content, &[block], false)
+            .expect_err("text that is not in the note is never edited")
+            .to_string();
+        prop_assert!(error.contains("not in the note"), "{}", error);
+        prop_assert!(error.contains(&passage), "{} does not show {:?}", error, passage);
     }
 
     #[test]

@@ -9,11 +9,11 @@ Coming from 3.x, [the 4.0 migration guide](../migration/4.0.md) maps every old t
 ## Notes (9)
 - `get_vault_context`: Start here: vault status, health, the markdown dialect and the tools by task
 - `read_note`: Note content (whole, or by lines and sections) with the hash for conflict detection
-- `write_note`: Create, overwrite, append or prepend (auto-creates directories)
-- `edit_note`: Surgical edits via SEARCH/REPLACE blocks
+- `write_note`: Create, overwrite, append or prepend (auto-creates directories; refuses a path with no extension); returns the note's new hash
+- `edit_note`: Surgical edits via SEARCH/REPLACE blocks; the text to change has to be in the note as given (whitespace aside), and a miss shows the closest passage instead of editing it; returns a unified diff and the note's new hash
 - `delete_note`: Delete a note, refusing while other notes link to it (or striking their links through); a note that is not there answers not found, so a retried delete that answers not found means it is already gone
 - `move_note`: Rename or relocate a note; Git-backed vaults atomically rewrite incoming wikilinks, Markdown links and canvas references
-- `get_notes_info`: Existence, size, modified time, chosen frontmatter values and tags for several notes at once
+- `get_notes_info`: Existence, size, modified time, chosen frontmatter values, tags and hash for several notes at once
 - `move_file` *(advanced)*: Move or rename any file, such as an image or PDF
 - `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version
 
@@ -42,8 +42,8 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 - `suggest_links` *(advanced)*: Notes a note could link to, with reasons
 
 ## Frontmatter & Tags (4)
-- `update_frontmatter`: Patch frontmatter fields (merge or replace)
-- `manage_tags`: Add or remove frontmatter tags
+- `update_frontmatter`: Set, add or remove frontmatter keys in place (merge, where `null` removes a key, or replace); every other key keeps its text and comments
+- `manage_tags`: Add or remove frontmatter tags, rewriting only the `tags` entry
 - `inspect_frontmatter` *(advanced)*: Frontmatter as SQL columns (feature: `sql`)
 - `query_frontmatter_sql` *(advanced)*: Read-only SQL over frontmatter, tags and links via GlueSQL (feature: `sql`)
 

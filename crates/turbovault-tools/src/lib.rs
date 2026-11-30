@@ -169,6 +169,7 @@ pub mod diff_tools;
 pub mod duplicate_tools;
 pub mod export_tools;
 pub mod file_tools;
+mod frontmatter_edit;
 pub mod graph_tools;
 pub mod grounding;
 pub mod metadata_tools;
@@ -178,6 +179,7 @@ pub mod output_formatter;
 pub mod periodic;
 mod plain_text;
 pub mod quality_tools;
+mod read_modify_write;
 pub mod relationship_tools;
 mod search_directory;
 pub mod search_engine;
@@ -201,8 +203,8 @@ pub use diff_tools::{DiffResult, DiffSummary, DiffTools};
 pub use duplicate_tools::{CompareResult, DuplicateGroup, DuplicateTools};
 pub use export_tools::ExportTools;
 pub use file_tools::{
-    FileTools, NoteInfo, SectionSlice, SliceResult, SliceSpec, WriteMode, obsidian_uri,
-    slice_content,
+    FileTools, NoteInfo, SectionSlice, SliceResult, SliceSpec, WriteMode, WrittenNote,
+    obsidian_uri, slice_content,
 };
 pub use graph_tools::{BrokenLinkInfo, GraphTools, HealthInfo};
 pub use grounding::{GroundingAnalysis, GroundingTools, UngroundedNote, UngroundedReport};

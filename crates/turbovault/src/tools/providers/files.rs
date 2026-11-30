@@ -60,6 +60,22 @@ struct WrittenPayload {
     status: &'static str,
     bytes: usize,
     mode: String,
+    /// The note's `hash` now, as read_note would report it. The next change
+    /// to the note can pass it as `expected_hash` without another read.
+    hash: String,
+}
+
+/// Response payload for `edit_note`.
+///
+/// [`turbovault_vault::EditResult`] is flattened in. `hash` is added here
+/// rather than there because that struct is public and callers build it.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct EditedPayload {
+    #[serde(flatten)]
+    edit: turbovault_vault::EditResult,
+    /// The note's `hash` now, as read_note would report it: `new_hash` after
+    /// an edit, and still `old_hash` after a dry run, which writes nothing.
+    hash: String,
 }
 
 /// Response payload for `delete_note`.
@@ -91,7 +107,7 @@ impl FileProvider {
 
     /// Read the contents of a note, optionally only part of it
     #[tool(
-        description = "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
+        description = "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Those tools return the note's new `hash` in turn, so a note doesn't have to be read again between changes. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
         title = "Read Note",
         tags = ["read"],
         read_only = true,
@@ -185,7 +201,7 @@ impl FileProvider {
 
     /// Write or update a note with optional mode (overwrite, append, prepend)
     #[tool(
-        description = "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
+        description = "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash, so a change made since isn't lost; creating needs none. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
         title = "Write Note",
         tags = ["write"],
         read_only = false,
@@ -197,7 +213,7 @@ impl FileProvider {
     async fn write_note(
         &self,
         #[description(
-            "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. Missing folders are created."
+            "Vault-relative path of the note, including the extension, such as `projects/Plan.md`. A path with no extension is refused. Missing folders are created."
         )]
         path: String,
         #[description("The markdown to write, frontmatter included if the note has any.")]
@@ -207,7 +223,7 @@ impl FileProvider {
         )]
         mode: Option<String>,
         #[description(
-            "The note's `hash` from your last read_note. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet."
+            "The note's `hash` from your last read_note of it or write to it. Required to overwrite an existing note, and the write is refused if the note changed since. `blind` overwrites without checking; `absent` insists the note doesn't exist yet. Omit it to append or prepend to whatever is there now."
         )]
         expected_hash: Option<String>,
         #[description(
@@ -216,6 +232,14 @@ impl FileProvider {
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let write_mode = WriteMode::from_str_opt(mode.as_deref()).map_err(to_mcp_error)?;
+        // A file with no extension isn't a note: nothing indexes it, and no
+        // note tool can read it back. Another extension is the caller's
+        // explicit choice and is written as asked.
+        if std::path::Path::new(&path).extension().is_none() {
+            return Err(to_mcp_error(turbovault_core::Error::invalid_path(format!(
+                "'{path}' has no extension, so it would not be a note. Add `.md`, as in '{path}.md'."
+            ))));
+        }
         let prepared = self
             .prepare_complete_note_write(&path, commit_message, "write_note")
             .await?;
@@ -255,8 +279,8 @@ impl FileProvider {
                 ),
             )));
         }
-        files
-            .write_file_with_mode(&path, &content, write_mode, precondition, &message)
+        let written = files
+            .write_note(&path, &content, write_mode, precondition, &message)
             .await
             .map_err(to_mcp_error)?;
 
@@ -274,6 +298,7 @@ impl FileProvider {
                 status: "written",
                 bytes: content.len(),
                 mode: mode.unwrap_or_else(|| "overwrite".to_string()),
+                hash: written.hash,
             },
         )
         .with_write_next_steps()
@@ -282,14 +307,14 @@ impl FileProvider {
 
     /// Edit note using SEARCH/REPLACE blocks
     #[tool(
-        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must match once in the note; close matches (whitespace, indentation) are accepted and reported as warnings.",
+        description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed, and its `hash` is the note's new hash for your next change to it.",
         title = "Edit Note",
         tags = ["write"],
         read_only = false,
         destructive = true,
         idempotent = false,
         open_world = false,
-        output_schema = StandardResponse<turbovault_vault::EditResult>,
+        output_schema = StandardResponse<EditedPayload>,
     )]
     async fn edit_note(
         &self,
@@ -298,25 +323,32 @@ impl FileProvider {
         )]
         path: String,
         #[description(
-            "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. To edit text containing a `=======` line, make all three markers 8 or more characters long."
+            "One or more blocks of the form `<<<<<<< SEARCH`, the exact text to find, `=======`, the text to put instead, `>>>>>>> REPLACE`, each marker on its own line. Copy the SEARCH text from the note as it is now, with enough lines that it matches one place. To insert text, put the line it should follow in SEARCH, and that line followed by the new text in REPLACE. To edit text containing a `=======` line, make all three markers 8 or more characters long."
         )]
         edits: String,
         #[description(
-            "The note's `hash` from your last read_note; the edit is refused if the note changed since. Omit to edit whatever is there now."
+            "The note's `hash` from your last read_note of it or write to it; the edit is refused if the note changed since. Omit to edit whatever is there now."
         )]
         expected_hash: Option<String>,
-        #[description("Report what the edit would change without writing it. Default false.")]
+        #[description(
+            "Report what the edit would change, as a unified diff in `diff_preview`, without writing it. Default false."
+        )]
         dry_run: Option<bool>,
         #[description(
-            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
+            "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message, except on a dry run; otherwise derived from the path."
         )]
         commit_message: Option<String>,
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let dry_run = dry_run.unwrap_or(false);
-        let message = self
-            .resolve_commit_message(commit_message, || format!("edit_note {path}"))
-            .await?;
+        // A dry run commits nothing, so a vault that requires a commit
+        // message doesn't require one for it.
+        let message = if dry_run {
+            format!("edit_note {path}")
+        } else {
+            self.resolve_commit_message(commit_message, || format!("edit_note {path}"))
+                .await?
+        };
         let result = FileTools::new(manager)
             .edit_file(
                 &path,
@@ -328,15 +360,26 @@ impl FileProvider {
             .await
             .map_err(to_mcp_error)?;
 
-        self.after_write_one(
-            &vault_name,
-            VaultChange::Modified { path: path.clone() },
-            WriteAttribution::host("edit_note"),
+        // A dry run wrote nothing, so there is no change to report and the
+        // note still has the hash it had.
+        let hash = if dry_run {
+            result.old_hash.clone()
+        } else {
+            self.after_write_one(
+                &vault_name,
+                VaultChange::Modified { path: path.clone() },
+                WriteAttribution::host("edit_note"),
+            )
+            .await;
+            result.new_hash.clone()
+        };
+        StandardResponse::new(
+            vault_name,
+            "edit_note",
+            EditedPayload { edit: result, hash },
         )
-        .await;
-        StandardResponse::new(vault_name, "edit_note", result)
-            .with_next_steps(&["read_note", "write_note"])
-            .to_json()
+        .with_next_steps(&["read_note", "write_note"])
+        .to_json()
     }
 
     /// Delete a note (confirmation-protected)

@@ -537,12 +537,19 @@ impl BatchTools {
     ) -> Result<ChangePlan> {
         let mt = crate::MetadataTools::new(Arc::clone(&self.manager));
         let (maybe, _info) = mt.compute_manage_tags(path, operation, Some(tags)).await?;
-        let new_content = maybe.ok_or_else(|| {
-            Error::validation_error(format!(
-                "ManageTags operation '{}' produces no write; only 'add'/'remove' are valid in a batch ('list' is read-only)",
-                operation
-            ))
-        })?;
+        let new_content = match maybe {
+            Some(content) => content,
+            // An add or remove that changes nothing (the tag is there
+            // already, or was never there) folds the note in as it is, so
+            // the op still succeeds and its `expected_hash` is still checked.
+            None if matches!(operation, "add" | "remove") => self.read_file(path).await?,
+            None => {
+                return Err(Error::validation_error(format!(
+                    "ManageTags operation '{}' produces no write; only 'add'/'remove' are valid in a batch ('list' is read-only)",
+                    operation
+                )));
+            }
+        };
         Ok(upsert_expecting(
             plan,
             path,
