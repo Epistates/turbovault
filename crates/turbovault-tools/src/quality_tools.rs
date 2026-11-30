@@ -73,7 +73,7 @@ pub struct StructureScore {
     pub heading_count: usize,
     /// Whether it has YAML frontmatter.
     pub has_frontmatter: bool,
-    /// Number of inline tags.
+    /// Number of distinct tags, inline and in the frontmatter `tags`.
     pub tag_count: usize,
     /// Whether it links to anything.
     pub has_links: bool,
@@ -89,11 +89,12 @@ pub struct StructureScore {
 pub struct CompletenessScore {
     /// Completeness score, 0 to 100.
     pub score: u8,
-    /// Words of plain text.
+    /// Words of text. Chinese and Japanese, written without spaces, count
+    /// a word per character.
     pub word_count: usize,
     /// Outgoing links per 100 words.
     pub link_density: f64,
-    /// Whether it has inline tags.
+    /// Whether it has tags, inline or in the frontmatter.
     pub has_tags: bool,
     /// Whether it has YAML frontmatter.
     pub has_frontmatter: bool,
@@ -544,11 +545,74 @@ fn compute_readability(plain_text: &str) -> ReadabilityScore {
     }
 }
 
+/// The note's distinct tags: the frontmatter `tags` property, as Obsidian's
+/// Properties editor writes them, and the inline `#tags`, compared ignoring
+/// case as Obsidian does.
+fn tag_count(vault_file: &VaultFile) -> usize {
+    let frontmatter = turbovault_core::property_tags(
+        vault_file
+            .frontmatter
+            .as_ref()
+            .and_then(|fm| fm.data.get("tags")),
+    );
+    frontmatter
+        .into_iter()
+        .chain(vault_file.tags.iter().map(|tag| tag.name.clone()))
+        .map(|tag| tag.trim_start_matches('#').to_lowercase())
+        .filter(|tag| !tag.is_empty())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// Whether `c` belongs to a script written without spaces between words:
+/// Han ideographs, and Japanese kana.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30FF}'      // Hiragana, Katakana
+        | '\u{31F0}'..='\u{31FF}'    // Katakana phonetic extensions
+        | '\u{3400}'..='\u{4DBF}'    // CJK extension A
+        | '\u{4E00}'..='\u{9FFF}'    // CJK unified ideographs
+        | '\u{F900}'..='\u{FAFF}'    // CJK compatibility ideographs
+        | '\u{20000}'..='\u{2FA1F}') // CJK extensions B onward
+}
+
+/// Words in `text`: runs between whitespace, except that each Han or kana
+/// character is a word of its own, since those scripts put no spaces
+/// between words. Punctuation alone is no word.
+fn count_words(text: &str) -> usize {
+    let mut count = 0;
+    for run in text.split_whitespace() {
+        let mut in_word = false;
+        for c in run.chars() {
+            if is_unspaced_script(c) {
+                count += 1;
+                in_word = false;
+            } else if c.is_alphanumeric() {
+                if !in_word {
+                    count += 1;
+                    in_word = true;
+                }
+            } else if !in_word && !c.is_ascii_punctuation() && !is_cjk_punctuation(c) {
+                // A symbol or mark in a run of its own, as split_whitespace
+                // counted it before.
+                count += 1;
+                in_word = true;
+            }
+        }
+    }
+    count
+}
+
+/// CJK and fullwidth punctuation: `，`, `。`, `、` and the like.
+fn is_cjk_punctuation(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FF65}')
+}
+
 fn compute_structure(vault_file: &VaultFile) -> StructureScore {
     let has_title = vault_file.headings.iter().any(|h| h.level == 1);
     let heading_count = vault_file.headings.len();
     let has_frontmatter = vault_file.frontmatter.is_some();
-    let tag_count = vault_file.tags.len();
+    let tag_count = tag_count(vault_file);
     let link_count = vault_file.links.len();
     let has_links = link_count > 0;
 
@@ -624,7 +688,7 @@ fn check_heading_hierarchy(headings: &[turbovault_core::Heading]) -> bool {
 }
 
 fn compute_completeness(vault_file: &VaultFile, has_incoming_links: bool) -> CompletenessScore {
-    let word_count = vault_file.content.split_whitespace().count();
+    let word_count = count_words(&vault_file.content);
     let link_count = vault_file.links.len();
     let link_density = if word_count > 0 {
         (link_count as f64 / word_count as f64) * 100.0
@@ -632,7 +696,7 @@ fn compute_completeness(vault_file: &VaultFile, has_incoming_links: bool) -> Com
         0.0
     };
 
-    let has_tags = !vault_file.tags.is_empty();
+    let has_tags = tag_count(vault_file) > 0;
     let has_frontmatter = vault_file.frontmatter.is_some();
     let frontmatter_keys = vault_file
         .frontmatter
@@ -896,6 +960,17 @@ mod tests {
             .find(|(path, _)| path.file_name() == Some(std::ffi::OsStr::new("hub.md")))
             .expect("hub.md has facts");
         assert_eq!(hub.1.newer_links, 2);
+    }
+
+    #[test]
+    fn words_in_unspaced_scripts_count_by_character() {
+        assert_eq!(count_words("one two three"), 3);
+        assert_eq!(count_words("知识管理是一个过程。"), 9);
+        assert_eq!(count_words("日本語のテキスト"), 8);
+        assert_eq!(count_words("Rust 很快"), 3);
+        assert_eq!(count_words("a-b, c."), 2);
+        assert_eq!(count_words("— 🙂"), 2);
+        assert_eq!(count_words("한국어 문장"), 2);
     }
 
     #[test]

@@ -116,7 +116,7 @@ A good first call is `get_vault_context`: it returns the registered vaults, the 
 
 ### Quality & Open Knowledge Format (8)
 - `validate_vault`: Problems Obsidian would trip on (pre-1.9 `tags`/`aliases`, bad frontmatter, broken links), by note and severity, for one note or the vault
-- `note_quality` *(advanced)*: Quality score for one note, or the vault-wide report
+- `note_quality` *(advanced)*: Quality score for one note, or the vault-wide report; tags count from the frontmatter and the body, and Chinese and Japanese text counts a word per character
 - `find_stale_notes` *(advanced)*: Notes not modified within a threshold of days
 - `analyze_grounding` *(advanced)*: A note's claims and citations for an external judge, or the vault's uncited notes
 - `okf_validate` *(advanced)*: Validate the vault as an [OKF](https://github.com/GoogleCloudPlatform/knowledge-catalog) v0.1 bundle; usable as a CI gate
