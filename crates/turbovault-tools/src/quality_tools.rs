@@ -121,6 +121,20 @@ pub struct StalenessScore {
     pub linked_notes_newer: usize,
 }
 
+/// A note that hasn't changed for a while, as `find_stale_notes` lists it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct StaleNote {
+    /// Vault-relative path of the note.
+    pub path: String,
+    /// When it was last modified, RFC 3339 in UTC.
+    pub modified: String,
+    /// Whole days since it was modified.
+    pub days_since_modified: u64,
+    /// Whole days since it was created.
+    pub days_since_created: u64,
+}
+
 /// Score distribution buckets
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -403,7 +417,36 @@ impl QualityTools {
         })
     }
 
-    /// Find stale notes sorted by staleness
+    /// Notes not modified for `threshold_days` or more, least recently
+    /// modified first (then by path), at most `limit` of them: each one's
+    /// path and ages, without scoring it.
+    pub async fn stale_notes(&self, threshold_days: u64, limit: usize) -> Result<Vec<StaleNote>> {
+        let now = current_timestamp();
+        let mut stale: Vec<StaleNote> = self
+            .manager
+            .notes_validated()
+            .await
+            .into_iter()
+            .filter(|file| days_since(file.metadata.modified_at, now) >= threshold_days)
+            .map(|file| StaleNote {
+                path: self.manager.relative_path(&file.path),
+                modified: rfc3339(file.metadata.modified_at),
+                days_since_modified: days_since(file.metadata.modified_at, now),
+                days_since_created: days_since(file.metadata.created_at, now),
+            })
+            .collect();
+        stale.sort_by(|a, b| {
+            b.days_since_modified
+                .cmp(&a.days_since_modified)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        stale.truncate(limit);
+        Ok(stale)
+    }
+
+    /// Find stale notes sorted by staleness, each with its full quality
+    /// score. [`Self::stale_notes`] lists the same notes with only their
+    /// ages, which is what the `find_stale_notes` tool returns.
     pub async fn find_stale_notes(
         &self,
         threshold_days: u64,
@@ -433,6 +476,13 @@ impl QualityTools {
         stale.truncate(limit);
         Ok(stale)
     }
+}
+
+/// Seconds since the epoch as RFC 3339 in UTC, to the second.
+fn rfc3339(seconds: f64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 fn current_timestamp() -> f64 {
@@ -897,6 +947,26 @@ mod tests {
         let paths: Vec<&str> = stale.iter().map(|score| score.path.as_str()).collect();
         assert_eq!(paths, ["old.md"]);
         assert_eq!(stale[0].staleness.days_since_modified, 100);
+
+        let tools = QualityTools::new(Arc::clone(&stale_manager(&tmp)));
+        tools.manager.initialize().await.unwrap();
+        let listed = tools.stale_notes(30, 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "old.md");
+        assert_eq!(listed[0].days_since_modified, 100);
+        let modified = chrono::DateTime::parse_from_rfc3339(&listed[0].modified).unwrap();
+        let age = chrono::Utc::now().signed_duration_since(modified);
+        assert_eq!(age.num_days(), 100);
+        assert!(serde_json::to_string(&listed).unwrap().len() < 200);
+    }
+
+    fn stale_manager(tmp: &tempfile::TempDir) -> Arc<VaultManager> {
+        use turbovault_core::config::{ServerConfig, VaultConfig};
+        let mut config = ServerConfig::new();
+        config
+            .vaults
+            .push(VaultConfig::builder("v", tmp.path()).build().unwrap());
+        Arc::new(VaultManager::new(config).unwrap())
     }
 
     /// The link facts gathered in one pass for the whole vault are the ones

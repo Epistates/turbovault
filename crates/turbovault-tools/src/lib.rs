@@ -219,7 +219,7 @@ pub use okf_tools::{
     GenerateIndexReport, GeneratedIndex, OkfConceptInfo, OkfTools, OkfValidateReport, log_rel_for,
 };
 pub use output_formatter::OutputFormat;
-pub use quality_tools::{QualityScore, QualityTools, VaultQualityReport};
+pub use quality_tools::{QualityScore, QualityTools, StaleNote, VaultQualityReport};
 pub use relationship_tools::RelationshipTools;
 pub use search_engine::{
     SearchEngine, SearchMatch, SearchPage, SearchQuery, SearchResultInfo, SpellingCorrection,

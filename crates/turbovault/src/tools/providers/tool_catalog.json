@@ -7691,7 +7691,7 @@
       "readOnlyHint": true,
       "title": "Find Stale Notes"
     },
-    "description": "List notes not modified for a number of days, least recently modified first, with their age. Use it to find notes due for review.",
+    "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7733,46 +7733,6 @@
     "name": "find_stale_notes",
     "outputSchema": {
       "$defs": {
-        "CompletenessScore": {
-          "properties": {
-            "frontmatter_keys": {
-              "type": "integer"
-            },
-            "has_frontmatter": {
-              "type": "boolean"
-            },
-            "has_incoming_links": {
-              "type": "boolean"
-            },
-            "has_outgoing_links": {
-              "type": "boolean"
-            },
-            "has_tags": {
-              "type": "boolean"
-            },
-            "link_density": {
-              "type": "number"
-            },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "word_count": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "score",
-            "word_count",
-            "link_density",
-            "has_tags",
-            "has_frontmatter",
-            "frontmatter_keys",
-            "has_outgoing_links",
-            "has_incoming_links"
-          ],
-          "type": "object"
-        },
         "Page": {
           "properties": {
             "limit": {
@@ -7820,74 +7780,7 @@
           ],
           "type": "object"
         },
-        "QualityScore": {
-          "properties": {
-            "completeness": {
-              "$ref": "#/$defs/CompletenessScore"
-            },
-            "overall_score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "path": {
-              "type": "string"
-            },
-            "readability": {
-              "$ref": "#/$defs/ReadabilityScore"
-            },
-            "recommendations": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "staleness": {
-              "$ref": "#/$defs/StalenessScore"
-            },
-            "structure": {
-              "$ref": "#/$defs/StructureScore"
-            }
-          },
-          "required": [
-            "path",
-            "overall_score",
-            "readability",
-            "structure",
-            "completeness",
-            "staleness",
-            "recommendations"
-          ],
-          "type": "object"
-        },
-        "ReadabilityScore": {
-          "properties": {
-            "avg_sentence_length": {
-              "type": "number"
-            },
-            "avg_word_length": {
-              "type": "number"
-            },
-            "flesch_kincaid_grade": {
-              "type": "number"
-            },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "vocabulary_diversity": {
-              "type": "number"
-            }
-          },
-          "required": [
-            "score",
-            "flesch_kincaid_grade",
-            "avg_sentence_length",
-            "avg_word_length",
-            "vocabulary_diversity"
-          ],
-          "type": "object"
-        },
-        "StalenessScore": {
+        "StaleNote": {
           "properties": {
             "days_since_created": {
               "type": "integer"
@@ -7895,59 +7788,18 @@
             "days_since_modified": {
               "type": "integer"
             },
-            "linked_notes_newer": {
-              "type": "integer"
+            "modified": {
+              "type": "string"
             },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
+            "path": {
+              "type": "string"
             }
           },
           "required": [
-            "score",
+            "path",
+            "modified",
             "days_since_modified",
-            "days_since_created",
-            "linked_notes_newer"
-          ],
-          "type": "object"
-        },
-        "StructureScore": {
-          "properties": {
-            "has_frontmatter": {
-              "type": "boolean"
-            },
-            "has_links": {
-              "type": "boolean"
-            },
-            "has_title": {
-              "type": "boolean"
-            },
-            "heading_count": {
-              "type": "integer"
-            },
-            "heading_hierarchy_valid": {
-              "type": "boolean"
-            },
-            "link_count": {
-              "type": "integer"
-            },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "tag_count": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "score",
-            "has_title",
-            "heading_count",
-            "has_frontmatter",
-            "tag_count",
-            "has_links",
-            "link_count",
-            "heading_hierarchy_valid"
+            "days_since_created"
           ],
           "type": "object"
         }
@@ -7961,7 +7813,7 @@
         },
         "data": {
           "items": {
-            "$ref": "#/$defs/QualityScore"
+            "$ref": "#/$defs/StaleNote"
           },
           "type": "array"
         },

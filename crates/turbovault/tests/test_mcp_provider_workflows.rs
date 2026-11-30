@@ -1643,6 +1643,19 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
     assert_eq!(stale["count"], 1);
     let stale_path = stale["data"][0]["path"].as_str().expect("stale-note path");
     assert!(!stale_path.starts_with(temp.path().to_str().unwrap()));
+    // Each stale note is its ages, not a quality score sheet.
+    let record = stale["data"][0].as_object().unwrap();
+    let mut fields: Vec<&str> = record.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "days_since_created",
+            "days_since_modified",
+            "modified",
+            "path"
+        ]
+    );
 }
 
 #[tokio::test]
