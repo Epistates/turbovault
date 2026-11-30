@@ -52,16 +52,18 @@ immutable:
 conventions: AGENTS.md
 ```
 
-- **`immutable`** takes one path or a list. A write that would replace, edit, move or delete a file under one of them is refused, on both write backends, whichever tool asks. Adding a new file is allowed, so an agent can save a source it found for you, and that source is then immutable too. Changes you make yourself, in Obsidian or a file manager, are not affected.
+- **`immutable`** takes one path or a list. A write that would replace, edit, move or delete a file under one of them is refused, on both write backends, whichever tool asks. Adding a new file is allowed, so an agent can save a source it found for you, and that source is then immutable too. This is a rule TurboVault enforces on what agents write through it, not protection on the files: changes you make yourself, in Obsidian or a file manager, are not affected.
 - **`conventions`** names the conventions note.
 
-The file belongs to the vault's owner. No tool can read or write it, so an agent can't loosen the rules, and it travels with the vault: every client that opens the vault gets the same rules without any launch flags. If the file has a mistake (a misspelled key, a path outside the vault), TurboVault refuses every write to the vault until it is fixed, and says why. A rules file that silently protected nothing would be worse.
+The conventions note is returned to agents only when the vault has a `.turbovault.yaml`, even an empty one. Every agent that connects is sent to that note and told to follow it, so the owner opts in to it, and an agent that has been misled by something it read can't plant one in a vault that never had one. For the same reason, once the vault has a `.turbovault.yaml` no agent can write, move or delete the note. When an agent wants to improve the conventions, it tells you what it would change, and you edit the note in Obsidian. (An agent can draft the first version before you add the rules file, as the `start_knowledge_base` prompt does.)
+
+The file belongs to the vault's owner. No tool can read or write it, so an agent can't loosen the rules, and it travels with the vault (commit it, on a Git-backed vault, so every checkout has it): every client that opens the vault gets the same rules without any launch flags. If the file has a mistake (a misspelled key, a path outside the vault), TurboVault refuses every write to the vault until it is fixed, and says why. A rules file that silently protected nothing would be worse.
 
 `get_vault_context` tells the agent which folders are immutable, so it knows before it tries.
 
 ### The conventions note: `AGENTS.md`
 
-This is an ordinary note, and you and the agent can both improve it over time. Write it for a reader who knows nothing else about the vault. A useful one covers:
+This is an ordinary note, which you improve over time, often on the agent's suggestion. Write it for a reader who knows nothing else about the vault. A useful one covers:
 
 - what each folder holds;
 - the frontmatter every page carries;

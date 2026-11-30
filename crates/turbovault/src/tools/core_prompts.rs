@@ -399,13 +399,14 @@ pub(crate) fn get(name: &str, arguments: Option<&Value>) -> McpResult<PromptResu
                      - `AGENTS.md`, the conventions note: what each folder holds, the \
                      frontmatter every page carries (`type`, `description`, `sources`), how \
                      pages are named and linked, and the routines for ingesting a source, \
-                     answering a question and linting. get_vault_context returns it to \
-                     every agent that connects, so write it for a reader who knows nothing \
-                     else about this vault.\n\
+                     answering a question and linting. Once the vault has a \
+                     `.turbovault.yaml` (step 3), get_vault_context returns it to every agent \
+                     that connects, so write it for a reader who knows nothing else about this \
+                     vault. After that only I can change it, so draft it with care.\n\
                      3. Tell me how to make `raw/` immutable: I create a file named \
-                     `.turbovault.yaml` in the vault's folder containing the line \
-                     `immutable: raw`. You can't create it yourself, by design: the vault's \
-                     owner sets its rules.\n\n\
+                     `.turbovault.yaml` in the vault's folder containing the lines \
+                     `immutable: raw` and `conventions: AGENTS.md`. You can't create it \
+                     yourself, by design: the vault's owner sets its rules.\n\n\
                      Then tell me how to use it: I put a source in `raw/` and ask you to \
                      ingest it."
                 ),

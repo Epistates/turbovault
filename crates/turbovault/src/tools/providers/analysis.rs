@@ -447,7 +447,7 @@ impl AnalysisProvider {
         destructive = false,
         idempotent = true,
         open_world = false,
-        output_schema = Paged<OkfValidatePayload>,
+        output_schema = StandardResponse<OkfValidatePayload>,
     )]
     async fn okf_validate(
         &self,

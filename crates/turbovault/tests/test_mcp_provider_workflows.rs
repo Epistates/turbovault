@@ -1522,7 +1522,10 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
         3,
         "without limit or offset every document is detailed"
     );
-    assert!(validation["meta"].get("pagination").is_none(), "{validation}");
+    assert!(
+        validation["meta"].get("pagination").is_none(),
+        "{validation}"
+    );
     assert_eq!(validation["data"]["okf_version"], "0.3");
     assert_eq!(validation["data"]["total"], 3);
     assert_eq!(validation["data"]["concepts"], 2);

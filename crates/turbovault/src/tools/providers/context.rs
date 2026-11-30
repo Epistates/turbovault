@@ -50,6 +50,10 @@ struct VaultContextPayload {
     /// when the vault has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     immutable: Vec<String>,
+    /// Why the vault's `.turbovault.yaml` can't be used, when it can't.
+    /// Every write to the vault is refused until its owner fixes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules_error: Option<String>,
     ready: bool,
     /// The markdown the vault is written in. Omitted when concise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,7 +221,7 @@ impl ContextProvider {
 
     /// Get comprehensive vault context in a single call (LLMX: replaces 4+ separate calls)
     #[tool(
-        description = "Start here. In one call: the active vault and every registered vault; for the vault the call is about (the one named in `vault`, else the active one), its note and link counts and health score, its conventions note (how its owner wants it organized and written, when it has an AGENTS.md or names another), and the folders it keeps immutable; the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
+        description = "Start here. In one call: the active vault and every registered vault; for the vault the call is about (the one named in `vault`, else the active one), its note and link counts and health score, its conventions note (how its owner wants it organized and written: the note its .turbovault.yaml names, or its AGENTS.md when it has a .turbovault.yaml), and the folders it keeps immutable; the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
         title = "Get Vault Context",
         tags = ["read"],
         read_only = true,
@@ -244,38 +248,40 @@ impl ContextProvider {
             .map_err(|e| McpError::internal(format!("Failed to list vaults: {}", e)))?;
 
         let detailed = !ResponseFormat::is_concise(response_format);
-        let (current_stats, okf_block, conventions, immutable) = if !described.is_empty() {
-            let manager = self.get_active_vault_manager().await?;
-            let health = GraphTools::new(manager.clone())
-                .quick_health_check()
-                .await
-                .map_err(|e| McpError::internal(e.to_string()))?;
-            // The vault's own rules and conventions: what a newly connected
-            // agent can't work out from the notes one at a time.
-            let conventions = manager.conventions_note().await.map(|(path, text)| {
-                let (content, truncated) = bounded_conventions(&text);
-                Conventions {
-                    path,
-                    truncated: truncated || !detailed,
-                    content: detailed.then_some(content),
-                }
-            });
-            let immutable = manager
-                .policy()
-                .map(|policy| policy.immutable.clone())
-                .unwrap_or_default();
-            // OKF orientation: tell the agent whether to navigate via index.md
-            // (progressive disclosure) rather than blind search.
-            let bundle = OkfTools::new(manager).bundle_info().await;
-            (
-                Some(VaultHealth::new(health, false)),
-                okf_context_block(&bundle),
-                conventions,
-                immutable,
-            )
-        } else {
-            (None, None, None, Vec::new())
-        };
+        let (current_stats, okf_block, conventions, immutable, rules_error) =
+            if !described.is_empty() {
+                let manager = self.get_active_vault_manager().await?;
+                let health = GraphTools::new(manager.clone())
+                    .quick_health_check()
+                    .await
+                    .map_err(|e| McpError::internal(e.to_string()))?;
+                // The vault's own rules and conventions: what a newly connected
+                // agent can't work out from the notes one at a time.
+                let conventions = manager.conventions_note().await.map(|(path, text)| {
+                    let (content, truncated) = bounded_conventions(&text);
+                    Conventions {
+                        path,
+                        truncated: truncated || !detailed,
+                        content: detailed.then_some(content),
+                    }
+                });
+                let (immutable, rules_error) = match manager.policy() {
+                    Ok(policy) => (policy.immutable.clone(), None),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                };
+                // OKF orientation: tell the agent whether to navigate via index.md
+                // (progressive disclosure) rather than blind search.
+                let bundle = OkfTools::new(manager).bundle_info().await;
+                (
+                    Some(VaultHealth::new(health, false)),
+                    okf_context_block(&bundle),
+                    conventions,
+                    immutable,
+                    rules_error,
+                )
+            } else {
+                (None, None, None, Vec::new(), None)
+            };
 
         let context = VaultContextPayload {
             ready: !described.is_empty(),
@@ -293,6 +299,7 @@ impl ContextProvider {
             okf: okf_block,
             conventions,
             immutable,
+            rules_error,
             markdown_dialect: detailed.then_some(MARKDOWN_DIALECT),
             tools: detailed.then_some(TOOL_GROUPS),
         };

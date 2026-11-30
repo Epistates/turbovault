@@ -115,6 +115,7 @@ impl VaultLifecycleTools {
                 expanded_path.display()
             )));
         }
+
         // Register the directory as it now resolves, the way an existing
         // vault's path is registered.
         let expanded_path = expanded_path
@@ -257,6 +258,8 @@ impl VaultLifecycleTools {
             )));
         }
 
+        Self::ensure_not_inside_a_ruled_vault(&expanded_path)?;
+
         // The mirror of `direct_over_git_repo_warning`: asking for the git
         // backend over a directory that is not a repository. Registration would
         // succeed and then every write would fail, far enough from this call
@@ -275,6 +278,27 @@ impl VaultLifecycleTools {
 
         Self::check_backend_selection(write_backend, backend_opts)?;
         Ok(expanded_path)
+    }
+
+    /// Refuse a folder inside a vault that has rules of its own
+    /// (`.turbovault.yaml`). Its files would otherwise be notes of a vault
+    /// with no rules, a way round them.
+    fn ensure_not_inside_a_ruled_vault(path: &Path) -> Result<()> {
+        let Some(outer) = path.ancestors().skip(1).find(|ancestor| {
+            ancestor
+                .join(turbovault_vault::VAULT_POLICY_FILE)
+                .symlink_metadata()
+                .is_ok()
+        }) else {
+            return Ok(());
+        };
+        Err(Error::validation_error(format!(
+            "{} is inside {}, a vault with rules of its own ({}), so it can't be registered as a vault by itself. Register {} instead",
+            path.display(),
+            outer.display(),
+            turbovault_vault::VAULT_POLICY_FILE,
+            outer.display()
+        )))
     }
 
     /// turbovault-kdq: the single place a runtime-registered vault's config is
