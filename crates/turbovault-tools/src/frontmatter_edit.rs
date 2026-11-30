@@ -399,11 +399,14 @@ fn list_in_the_style_of(
 
 /// One item of a `[a, b]` list. Text the serializer would write bare is
 /// written bare, unless it holds a character that means something inside
-/// brackets. Everything else is written as JSON, which YAML reads as it is.
+/// brackets, or starts with one that does there: `[?A]` is a list holding the
+/// mapping `{A: null}`, though `?A` alone is the text `?A`. Everything else
+/// is written as JSON, which YAML reads as it is.
 fn flow_item(item: &Value) -> String {
     if let Value::String(text) = item {
         let bare = yaml_serde::to_string(item).unwrap_or_default();
-        let safe_in_brackets = !text.contains([',', '[', ']', '{', '}', '#', ':']);
+        let safe_in_brackets = !text.contains([',', '[', ']', '{', '}', '#', ':'])
+            && !text.starts_with(['?', '-', '!', '&', '*', '|', '>', '\'', '"', '%', '@', '`']);
         if bare.trim_end_matches('\n') == text && safe_in_brackets {
             return text.clone();
         }
@@ -571,6 +574,18 @@ status: draft
         let (content, _, keys_removed) = edit(PLAN, json!({"nonexistent": null}));
         assert_eq!(content, PLAN);
         assert!(keys_removed.is_empty());
+    }
+
+    /// `?` opens a key inside brackets, so `[?A]` would be a mapping. Such
+    /// an item is quoted, the list stays on one line, and the comment below
+    /// it stays where it is.
+    #[test]
+    fn an_item_that_starts_with_an_indicator_is_quoted_in_a_one_line_list() {
+        let note = "---\nk0: []\n# a comment\nk1: aa\n---\n";
+        assert_eq!(
+            set(note, json!({"k0": ["?A", "-b", "*c"]})),
+            "---\nk0: [\"?A\", \"-b\", \"*c\"]\n# a comment\nk1: aa\n---\n"
+        );
     }
 
     #[test]
