@@ -1292,6 +1292,14 @@ async fn graph_health_and_explanation_return_actionable_public_responses() {
     assert_eq!(full["data"]["orphaned_notes_count"], 1);
     assert_eq!(full["data"]["dead_end_notes_count"], 1);
     assert_eq!(full["meta"]["depth"], "full");
+    // One vault has one score and one verdict, whatever the depth. The
+    // quick answer counts dead ends too, and leaves out the hub count it
+    // didn't make.
+    assert_eq!(quick["data"]["health_score"], full["data"]["health_score"]);
+    assert_eq!(quick["data"]["is_healthy"], full["data"]["is_healthy"]);
+    assert_eq!(quick["data"]["dead_end_notes_count"], 1);
+    assert!(quick["data"].get("hub_notes_count").is_none(), "{quick}");
+    assert!(full["data"]["hub_notes_count"].is_u64(), "{full}");
     assert_eq!(full["next_steps"], json!(["graph_report", "suggest_links"]));
 
     let explanation = call(&server, "explain_vault", json!({})).await;
@@ -1626,6 +1634,16 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
     assert!(traversal.to_lowercase().contains("traversal"));
     assert!(!temp.path().parent().unwrap().join("outside.html").exists());
 
+    let fields = |response: &Value| {
+        let mut fields: Vec<String> = response["data"][0]
+            .as_object()
+            .expect("a stale note")
+            .keys()
+            .cloned()
+            .collect();
+        fields.sort_unstable();
+        fields
+    };
     let stale = call(
         &server,
         "find_stale_notes",
@@ -1635,6 +1653,40 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
     assert_eq!(stale["count"], 1);
     let stale_path = stale["data"][0]["path"].as_str().expect("stale-note path");
     assert!(!stale_path.starts_with(temp.path().to_str().unwrap()));
+    // Through 4.x each stale note keeps the quality score 4.1 returned,
+    // beside its ages.
+    assert_eq!(
+        fields(&stale),
+        [
+            "completeness",
+            "days_since_created",
+            "days_since_modified",
+            "modified",
+            "overall_score",
+            "path",
+            "readability",
+            "recommendations",
+            "staleness",
+            "structure"
+        ]
+    );
+
+    // compact leaves the deprecated score out.
+    let compact = call(
+        &server,
+        "find_stale_notes",
+        json!({"threshold_days": 0, "limit": 1, "compact": true}),
+    )
+    .await;
+    assert_eq!(
+        fields(&compact),
+        [
+            "days_since_created",
+            "days_since_modified",
+            "modified",
+            "path"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1677,6 +1729,19 @@ async fn audit_preview_diff_and_rollback_restore_the_previous_note() {
     .await;
     assert_eq!(version_diff["success"], true);
     assert!(version_diff["data"].is_object());
+
+    // An entry about another note is refused rather than diffed against it.
+    write_note(&server, "other.md", "# Other\n").await;
+    let refused = call_error(
+        &server,
+        "diff_notes",
+        json!({"left": "other.md", "operation_id": operation_id}),
+    )
+    .await;
+    assert!(
+        refused.contains("release.md") && refused.contains("not other.md"),
+        "{refused}"
+    );
 
     let preview = call(
         &server,

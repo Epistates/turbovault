@@ -10,9 +10,9 @@ Builds in-memory tables from vault data and exposes them for arbitrary SQL queri
 
 | Table | Schema | Source |
 |-------|--------|--------|
-| `files` | Schemaless (path + all frontmatter keys) | Vault markdown files |
+| `files` | Schemaless (path + all frontmatter keys) | Vault markdown files. A property that is an integer in one note and fractional in another is a float in every row, so aggregates keep the fractions |
 | `tags` | `(path TEXT, tag TEXT)` | Unnested from frontmatter tag arrays |
-| `links` | `(source TEXT, target TEXT, link_type TEXT, is_valid BOOLEAN)` | Vault link graph |
+| `links` | `(source TEXT, target TEXT, link_type TEXT, is_valid BOOLEAN)` | Vault link graph: every link, `is_valid = FALSE` for a broken one |
 
 ## Example Queries
 

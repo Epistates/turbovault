@@ -69,6 +69,7 @@ impl FrontmatterSqlEngine {
         let files = self.manager.scan_vault().await?;
         let mut file_count = 0usize;
         let mut tag_count = 0usize;
+        let mut rows = Vec::new();
 
         for file_path in &files {
             if !turbovault_core::is_note(file_path) {
@@ -108,6 +109,23 @@ impl FrontmatterSqlEngine {
                 }
             }
 
+            rows.push((rel_path, row));
+        }
+
+        // GlueSQL compares and aggregates a column in the type of the value
+        // it meets first, so an integer ahead of a float truncates it. Where
+        // notes disagree on a property's number type, every number under
+        // that property goes in as a float.
+        let float_keys = mixed_number_keys(rows.iter().map(|(_, row)| row));
+        for (rel_path, mut row) in rows {
+            for key in &float_keys {
+                if let Some(Value::Number(n)) = row.get(key)
+                    && !n.is_f64()
+                    && let Some(float) = n.as_f64().and_then(serde_json::Number::from_f64)
+                {
+                    row.insert(key.clone(), Value::Number(float));
+                }
+            }
             let json_str = serde_json::to_string(&Value::Object(row))
                 .map_err(|e| Error::other(format!("JSON serialization error: {e}")))?;
             let inserted = exec_with(
@@ -205,23 +223,30 @@ impl FrontmatterSqlEngine {
             "column_count": schema_json.len(),
             "schema": schema_json,
             "tables": {
-                "files": "Schemaless — one row per note with path + all frontmatter keys as columns",
-                "tags": "Structured (path TEXT, tag TEXT) — unnested from frontmatter tags arrays",
-                "links": "Structured (source TEXT, target TEXT, link_type TEXT, is_valid BOOLEAN) — from vault link graph"
+                "files": "Schemaless: one row per note with path + all frontmatter keys as columns",
+                "tags": "Structured (path TEXT, tag TEXT): unnested from frontmatter tags arrays",
+                "links": "Structured (source TEXT, target TEXT, link_type TEXT, is_valid BOOLEAN): every link in the vault link graph, is_valid false for a broken one"
             },
             "sample_paths": sample_paths,
             "usage": "Call query_frontmatter_sql with SQL against the files, tags, or links tables"
         }))
     }
 
-    /// Populate the `links` table from the vault link graph.
+    /// Populate the `links` table from the vault link graph: every resolved
+    /// link, and every link that resolves to no note, with `is_valid` as the
+    /// graph has it (false for a broken link).
     async fn populate_links(&self, glue: &mut Glue<MemoryStorage>) -> usize {
         let graph = self.manager.link_graph_flushed().await;
         let graph_read = graph.read().await;
-        let all_links = graph_read.all_links();
+        let resolved = graph_read.all_links();
+        let mut all_links: Vec<(&std::path::PathBuf, &Vec<turbovault_core::Link>)> = resolved
+            .iter()
+            .chain(graph_read.all_unresolved_links())
+            .collect();
+        all_links.sort_by(|a, b| a.0.cmp(b.0));
         let mut count = 0usize;
 
-        for (source_path, links) in &all_links {
+        for (source_path, links) in all_links {
             let source_rel = self.manager.relative_path(source_path);
 
             for link in links {
@@ -243,6 +268,33 @@ impl FrontmatterSqlEngine {
 
         count
     }
+}
+
+/// The properties that hold an integer in one note and a fractional number
+/// in another.
+fn mixed_number_keys<'a>(
+    rows: impl Iterator<Item = &'a serde_json::Map<String, Value>>,
+) -> Vec<String> {
+    let mut seen: HashMap<&'a str, (bool, bool)> = HashMap::new();
+    for row in rows {
+        for (key, value) in row {
+            if let Value::Number(n) = value {
+                let entry = seen.entry(key.as_str()).or_default();
+                if n.is_f64() {
+                    entry.1 = true;
+                } else {
+                    entry.0 = true;
+                }
+            }
+        }
+    }
+    let mut keys: Vec<String> = seen
+        .into_iter()
+        .filter(|(_, (integer, float))| *integer && *float)
+        .map(|(key, _)| key.to_string())
+        .collect();
+    keys.sort();
+    keys
 }
 
 impl SqlSession {

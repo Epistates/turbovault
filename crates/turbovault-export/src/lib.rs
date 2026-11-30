@@ -196,7 +196,9 @@ pub struct HealthReport {
     pub orphaned_notes: usize,
     /// Fraction of notes that aren't orphaned, 0.0 to 1.0.
     pub connectivity_rate: f64,
-    /// Links as a fraction of every possible link between two notes.
+    /// Links as a fraction of every possible link between two notes. The
+    /// low link density advice goes by links per note instead, fewer than
+    /// one on average.
     pub link_density: f64,
     /// The score in words: `Healthy` (80 and up), `Fair`, `Needs Attention`
     /// or `Critical` (below 40).
@@ -395,7 +397,11 @@ impl AnalysisReportExporter {
     }
 }
 
-/// Create a health report with recommendations
+/// Fewer links per note than this, on average, earns the low link density
+/// advice.
+const MIN_LINKS_PER_NOTE: f64 = 1.0;
+
+/// Create a health report with recommendations that follow its counts.
 pub fn create_health_report(
     vault_name: &str,
     health_score: u8,
@@ -440,10 +446,17 @@ pub fn create_health_report(
             .push("Over 10% of notes are orphaned. Link them to improve connectivity.".to_string());
     }
 
-    if link_density < 0.05 {
-        recommendations.push(
-            "Low link density. Consider adding more cross-references between notes.".to_string(),
-        );
+    // Judged by links per note: measured against every possible pair of
+    // notes, the bar rose with the vault until no large vault could clear it.
+    let links_per_note = if total_notes > 0 {
+        total_links as f64 / total_notes as f64
+    } else {
+        0.0
+    };
+    if total_notes > 1 && links_per_note < MIN_LINKS_PER_NOTE {
+        recommendations.push(format!(
+            "Low link density: {links_per_note:.1} links per note. Consider adding more cross-references between notes."
+        ));
     }
 
     HealthReport {
@@ -471,6 +484,25 @@ mod tests {
         assert_eq!(report.vault_name, "test");
         assert_eq!(report.health_score, 85);
         assert_eq!(report.status, "Healthy");
+    }
+
+    #[test]
+    fn link_density_advice_follows_links_per_note() {
+        let well_linked = create_health_report("vault", 100, 1000, 10_000, 0, 0);
+        assert_eq!(well_linked.status, "Healthy");
+        assert!(
+            well_linked.recommendations.is_empty(),
+            "{:?}",
+            well_linked.recommendations
+        );
+
+        let sparse = create_health_report("vault", 90, 100, 40, 0, 0);
+        assert_eq!(
+            sparse.recommendations,
+            [
+                "Low link density: 0.4 links per note. Consider adding more cross-references between notes."
+            ]
+        );
     }
 
     #[test]

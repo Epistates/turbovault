@@ -27,30 +27,50 @@ use winnow::{
     token::{literal, one_of, take_while},
 };
 
-const DUE_EMOJI: &str = "📅";
-const SCHEDULED_EMOJI: &str = "⏳";
-const START_EMOJI: &str = "🛫";
-const DONE_EMOJI: &str = "✅";
-const CANCELLED_EMOJI: &str = "❌";
-const CREATED_EMOJI: &str = "➕";
-const RECURRENCE_EMOJI: &str = "🔁";
-const ON_COMPLETION_EMOJI: &str = "🏁";
-const ID_EMOJI: &str = "🆔";
-const DEPENDS_ON_EMOJI: &str = "⛔";
-const PRIORITY_HIGHEST_EMOJI: &str = "🔺";
-const PRIORITY_HIGH_EMOJI: &str = "⏫";
-const PRIORITY_MEDIUM_EMOJI: &str = "🔼";
-const PRIORITY_LOW_EMOJI: &str = "🔽";
-const PRIORITY_LOWEST_EMOJI: &str = "⏬";
+// Each field's emoji, as the Tasks plugin's `DefaultTaskSerializer` reads
+// them: due has three spellings and scheduled two, and any of them may be
+// followed by a variation selector (U+FE0F), which many keyboards add.
+const DUE_EMOJI: &[&str] = &["📅", "📆", "🗓"];
+const SCHEDULED_EMOJI: &[&str] = &["⏳", "⌛"];
+const START_EMOJI: &[&str] = &["🛫"];
+const DONE_EMOJI: &[&str] = &["✅"];
+const CANCELLED_EMOJI: &[&str] = &["❌"];
+const CREATED_EMOJI: &[&str] = &["➕"];
+const RECURRENCE_EMOJI: &[&str] = &["🔁"];
+const ON_COMPLETION_EMOJI: &[&str] = &["🏁"];
+const ID_EMOJI: &[&str] = &["🆔"];
+const DEPENDS_ON_EMOJI: &[&str] = &["⛔"];
+const PRIORITY_EMOJI: &[(&str, char)] = &[
+    ("🔺", '🔺'),
+    ("⏫", '⏫'),
+    ("🔼", '🔼'),
+    ("🔽", '🔽'),
+    ("⏬", '⏬'),
+];
+const VARIATION_SELECTOR: char = '\u{fe0f}';
+
+/// Every field emoji, for spotting where a metadata token starts.
+const FIELD_EMOJI: &[&[&str]] = &[
+    DUE_EMOJI,
+    SCHEDULED_EMOJI,
+    START_EMOJI,
+    DONE_EMOJI,
+    CANCELLED_EMOJI,
+    CREATED_EMOJI,
+    RECURRENCE_EMOJI,
+    ON_COMPLETION_EMOJI,
+    ID_EMOJI,
+    DEPENDS_ON_EMOJI,
+];
 
 /// Parsed content and trailing metadata for an Obsidian task.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedTaskMetadata {
     /// The task text with the trailing metadata removed.
     pub description: String,
-    /// Due date as written (`📅` or `[due:: ]`).
+    /// Due date as written (`📅`, `📆` or `🗓`, or `[due:: ]`).
     pub due: Option<String>,
-    /// Scheduled date as written (`⏳` or `[scheduled:: ]`).
+    /// Scheduled date as written (`⏳` or `⌛`, or `[scheduled:: ]`).
     pub scheduled: Option<String>,
     /// Start date as written (`🛫` or `[start:: ]`).
     pub start: Option<String>,
@@ -85,9 +105,9 @@ pub struct Task {
     pub status: char,
     /// Human-readable description with trailing metadata removed.
     pub description: String,
-    /// Due date as written (`📅` or `[due:: ]`).
+    /// Due date as written (`📅`, `📆` or `🗓`, or `[due:: ]`).
     pub due: Option<String>,
-    /// Scheduled date as written (`⏳` or `[scheduled:: ]`).
+    /// Scheduled date as written (`⏳` or `⌛`, or `[scheduled:: ]`).
     pub scheduled: Option<String>,
     /// Start date as written (`🛫` or `[start:: ]`).
     pub start: Option<String>,
@@ -124,7 +144,7 @@ pub struct Task {
 ///
 /// # Errors
 ///
-/// Returns `Err` when the line does not start with a supported task checkbox.
+/// Returns `Err` when the line does not start with a task checkbox.
 pub fn parse_task_line(input: &str) -> Result<Task, String> {
     let mut input = input.trim();
     let status = parse_checkbox(&mut input).map_err(|e| format!("expected checkbox: {e}"))?;
@@ -167,7 +187,11 @@ fn parse_checkbox(input: &mut &str) -> ModalResult<char> {
     let _ = one_of(['-', '*', '+']).parse_next(input)?;
     let _ = space0.parse_next(input)?;
     let _ = literal("[").parse_next(input)?;
-    let status = one_of([' ', 'x', 'X', '-', '>', '<', '/']).parse_next(input)?;
+    // Any one character is a status: ` `, `x`, `/` and `-` are the Tasks
+    // plugin's own, and themes and the plugin's custom statuses use others.
+    let status = winnow::token::any
+        .verify(|c: &char| !matches!(c, ']' | '\n' | '\r'))
+        .parse_next(input)?;
     let _ = literal("]").parse_next(input)?;
     let _ = space0.parse_next(input)?;
     Ok(status)
@@ -276,15 +300,17 @@ fn parse_one_metadata_item(input: &mut &str) -> ModalResult<ParsedTaskMetadata> 
 }
 
 fn parse_emoji_date_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
-    let key = alt((
-        literal(DUE_EMOJI).value("due"),
-        literal(SCHEDULED_EMOJI).value("scheduled"),
-        literal(START_EMOJI).value("start"),
-        literal(DONE_EMOJI).value("done"),
-        literal(CANCELLED_EMOJI).value("cancelled"),
-        literal(CREATED_EMOJI).value("created"),
-    ))
-    .parse_next(input)?;
+    let key = [
+        (DUE_EMOJI, "due"),
+        (SCHEDULED_EMOJI, "scheduled"),
+        (START_EMOJI, "start"),
+        (DONE_EMOJI, "done"),
+        (CANCELLED_EMOJI, "cancelled"),
+        (CREATED_EMOJI, "created"),
+    ]
+    .into_iter()
+    .find_map(|(symbols, key)| symbol(input, symbols).ok().map(|()| key))
+    .ok_or_else(|| ErrMode::Backtrack(ContextError::new()))?;
     let _ = space0.parse_next(input)?;
     let value: &str = take_while(1.., |c: char| !c.is_whitespace()).parse_next(input)?;
 
@@ -293,8 +319,19 @@ fn parse_emoji_date_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
     Ok(meta)
 }
 
+/// One of `symbols` at the start of `input`, and the variation selector
+/// that may follow it.
+fn symbol(input: &mut &str, symbols: &[&str]) -> ModalResult<()> {
+    let rest = symbols
+        .iter()
+        .find_map(|s| input.strip_prefix(s))
+        .ok_or_else(|| ErrMode::Backtrack(ContextError::new()))?;
+    *input = rest.strip_prefix(VARIATION_SELECTOR).unwrap_or(rest);
+    Ok(())
+}
+
 fn parse_recurrence_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
-    let _ = literal(RECURRENCE_EMOJI).parse_next(input)?;
+    symbol(input, RECURRENCE_EMOJI)?;
     let _ = space0.parse_next(input)?;
 
     let mut words = Vec::new();
@@ -319,7 +356,7 @@ fn parse_recurrence_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
 }
 
 fn parse_on_completion_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
-    let _ = literal(ON_COMPLETION_EMOJI).parse_next(input)?;
+    symbol(input, ON_COMPLETION_EMOJI)?;
     let _ = space0.parse_next(input)?;
     let value: &str = take_while(1.., |c: char| !c.is_whitespace()).parse_next(input)?;
 
@@ -330,7 +367,7 @@ fn parse_on_completion_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata
 }
 
 fn parse_id_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
-    let _ = literal(ID_EMOJI).parse_next(input)?;
+    symbol(input, ID_EMOJI)?;
     let _ = space0.parse_next(input)?;
     let id = parse_task_id(input)?;
 
@@ -341,7 +378,7 @@ fn parse_id_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
 }
 
 fn parse_depends_on_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
-    let _ = literal(DEPENDS_ON_EMOJI).parse_next(input)?;
+    symbol(input, DEPENDS_ON_EMOJI)?;
     let _ = space0.parse_next(input)?;
     let value: &str = take_while(1.., |c: char| !c.is_whitespace()).parse_next(input)?;
 
@@ -431,14 +468,10 @@ fn parse_balanced_inline_value<'i>(input: &mut &'i str, closing: char) -> ModalR
 }
 
 fn parse_priority_emoji(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
-    let priority = alt((
-        literal(PRIORITY_HIGH_EMOJI).value('⏫'),
-        literal(PRIORITY_HIGHEST_EMOJI).value('🔺'),
-        literal(PRIORITY_MEDIUM_EMOJI).value('🔼'),
-        literal(PRIORITY_LOW_EMOJI).value('🔽'),
-        literal(PRIORITY_LOWEST_EMOJI).value('⏬'),
-    ))
-    .parse_next(input)?;
+    let priority = PRIORITY_EMOJI
+        .iter()
+        .find_map(|(emoji, priority)| symbol(input, &[emoji]).ok().map(|()| *priority))
+        .ok_or_else(|| ErrMode::Backtrack(ContextError::new()))?;
 
     Ok(ParsedTaskMetadata {
         priority: Some(priority),
@@ -474,16 +507,10 @@ fn parse_block_ref_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
 }
 
 fn starts_metadata_token(s: &str) -> bool {
-    s.starts_with(DUE_EMOJI)
-        || s.starts_with(SCHEDULED_EMOJI)
-        || s.starts_with(START_EMOJI)
-        || s.starts_with(DONE_EMOJI)
-        || s.starts_with(CANCELLED_EMOJI)
-        || s.starts_with(CREATED_EMOJI)
-        || s.starts_with(RECURRENCE_EMOJI)
-        || s.starts_with(ON_COMPLETION_EMOJI)
-        || s.starts_with(ID_EMOJI)
-        || s.starts_with(DEPENDS_ON_EMOJI)
+    FIELD_EMOJI
+        .iter()
+        .flat_map(|symbols| symbols.iter())
+        .any(|emoji| s.starts_with(emoji))
         || is_priority_metadata_start(s)
         || s.starts_with('#')
         || s.starts_with('^')
@@ -491,22 +518,13 @@ fn starts_metadata_token(s: &str) -> bool {
 }
 
 fn is_priority_metadata_start(s: &str) -> bool {
-    s.starts_with(PRIORITY_HIGH_EMOJI)
-        || s.starts_with(PRIORITY_HIGHEST_EMOJI)
-        || s.starts_with(PRIORITY_MEDIUM_EMOJI)
-        || s.starts_with(PRIORITY_LOW_EMOJI)
-        || s.starts_with(PRIORITY_LOWEST_EMOJI)
+    PRIORITY_EMOJI.iter().any(|(emoji, _)| s.starts_with(emoji))
 }
 
-fn is_priority_emoji(s: &str) -> bool {
-    matches!(
-        s,
-        PRIORITY_HIGH_EMOJI
-            | PRIORITY_HIGHEST_EMOJI
-            | PRIORITY_MEDIUM_EMOJI
-            | PRIORITY_LOW_EMOJI
-            | PRIORITY_LOWEST_EMOJI
-    )
+/// Whether a whitespace-separated token is exactly one priority emoji.
+fn is_priority_emoji(token: &str) -> bool {
+    let token = token.strip_suffix(VARIATION_SELECTOR).unwrap_or(token);
+    PRIORITY_EMOJI.iter().any(|(emoji, _)| token == *emoji)
 }
 
 fn set_standard_field(meta: &mut ParsedTaskMetadata, key: &str, value: &str) {
@@ -753,5 +771,41 @@ mod tests {
         let task = parse_task_line("- [ ] Decide recurrence 🔁").unwrap();
         assert_eq!(task.description, "Decide recurrence 🔁");
         assert!(task.recurrence.is_none());
+    }
+    #[test]
+    fn reads_the_alternate_emoji_and_a_variation_selector() {
+        let cases = [
+            ("- [ ] a 📅\u{fe0f} 2026-10-20", "due"),
+            ("- [ ] a 📆 2026-10-20", "due"),
+            ("- [ ] a 🗓 2026-10-20", "due"),
+            ("- [ ] a 🗓\u{fe0f} 2026-10-20", "due"),
+            ("- [ ] a ⌛ 2026-10-20", "scheduled"),
+            ("- [ ] a ⏳\u{fe0f} 2026-10-20", "scheduled"),
+            ("- [x] a ✅\u{fe0f} 2026-10-20", "done"),
+        ];
+        for (line, field) in cases {
+            let task = parse_task_line(line).unwrap();
+            let value = match field {
+                "due" => &task.due,
+                "scheduled" => &task.scheduled,
+                _ => &task.done,
+            };
+            assert_eq!(value.as_deref(), Some("2026-10-20"), "{line}");
+            assert_eq!(task.description, "a", "{line}");
+        }
+        let task = parse_task_line("- [ ] a ⏫\u{fe0f} 📅 2026-10-21").unwrap();
+        assert_eq!(task.priority, Some('⏫'));
+        assert_eq!(task.due.as_deref(), Some("2026-10-21"));
+        let task = parse_task_line("- [ ] a 🔁\u{fe0f} every day").unwrap();
+        assert_eq!(task.recurrence.as_deref(), Some("every day"));
+    }
+
+    #[test]
+    fn any_one_character_is_a_status() {
+        for status in ['>', '!', '?', '*', 'i'] {
+            let task = parse_task_line(&format!("- [{status}] a")).unwrap();
+            assert_eq!(task.status, status);
+        }
+        assert!(parse_task_line("- [] a").is_err());
     }
 }

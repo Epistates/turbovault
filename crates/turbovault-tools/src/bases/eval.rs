@@ -81,11 +81,62 @@ pub(crate) struct Env<'a> {
     pub(crate) graph: &'a LinkGraph,
     pub(crate) now: NaiveDateTime,
     pub(crate) formulas: HashMap<String, Expr>,
+    /// Property types from `.obsidian/types.json`, by property name.
+    pub(crate) types: HashMap<String, String>,
 }
 
 impl Env<'_> {
     fn base(&self) -> usize {
         self.files.len() - 1
+    }
+
+    /// The property `name` of file `index`, typed: a `date` or `datetime`
+    /// property is a date, a `text` one stays text, and an untyped one is a
+    /// date when its text is an ISO date or date-time.
+    fn property(&self, index: usize, name: &str) -> Value {
+        self.files[index]
+            .properties
+            .get(name)
+            .map_or(Value::Null, |value| self.typed(name, value))
+    }
+
+    /// Every property of file `index`, typed as [`Env::property`] types them.
+    fn properties(&self, index: usize) -> Value {
+        Value::Object(
+            self.files[index]
+                .properties
+                .iter()
+                .map(|(name, value)| (name.clone(), self.typed(name, value)))
+                .collect(),
+        )
+    }
+
+    fn typed(&self, name: &str, value: &serde_json::Value) -> Value {
+        let as_date = match self.types.get(name).map(String::as_str) {
+            Some("date" | "datetime") => true,
+            Some(_) => false,
+            None => true,
+        };
+        match value {
+            serde_json::Value::String(text) if as_date => {
+                parse_date(text).map_or_else(|| from_json(value), Value::Date)
+            }
+            _ => from_json(value),
+        }
+    }
+
+    /// Whether file `from` links to (or embeds) the file `wanted` names.
+    fn links_to(&self, from: usize, wanted: &Value) -> bool {
+        let Some(wanted) = self.file_of(wanted) else {
+            return false;
+        };
+        let file = &self.files[from];
+        let wanted = &self.files[wanted].full_path;
+        file.links.iter().chain(&file.embeds).any(|(target, _)| {
+            self.graph
+                .resolve_from(&file.full_path, target)
+                .is_some_and(|p| p == wanted)
+        })
     }
 
     /// The file a value names: itself, a link's target, or a path or note
@@ -127,23 +178,20 @@ impl<'e, 'a> Row<'e, 'a> {
         }
     }
 
-    fn file(&self) -> &FileInfo {
-        &self.env.files[self.row]
-    }
-
     pub(crate) fn eval(&mut self, expr: &Expr) -> EvalResult {
         match expr {
             Expr::Number(n) => Ok(Value::Number(*n)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Null => Ok(Value::Null),
+            Expr::List(items) => Ok(Value::List(self.args(items)?)),
             Expr::Ident(name) => self.ident(name),
             Expr::Member(target, name) => match target.as_ref() {
                 Expr::Ident(ns) if ns == "formula" && !self.has_var("formula") => {
                     self.formula(name)
                 }
                 Expr::Ident(ns) if ns == "note" && !self.has_var("note") => {
-                    Ok(property(&self.file().properties, name))
+                    Ok(self.env.property(self.row, name))
                 }
                 Expr::Ident(ns) if ns == "this" && name == "file" => {
                     Ok(Value::File(self.env.base()))
@@ -212,13 +260,7 @@ impl<'e, 'a> Row<'e, 'a> {
         }
         Ok(match name {
             "file" => Value::File(self.row),
-            "note" => Value::Object(
-                self.file()
-                    .properties
-                    .iter()
-                    .map(|(k, v)| (k.clone(), from_json(v)))
-                    .collect(),
-            ),
+            "note" => self.env.properties(self.row),
             "this" => Value::Object(BTreeMap::from([(
                 "file".to_string(),
                 Value::File(self.env.base()),
@@ -226,7 +268,7 @@ impl<'e, 'a> Row<'e, 'a> {
             "formula" => {
                 return Err("formula needs a name: formula.<name>".to_string());
             }
-            _ => property(&self.file().properties, name),
+            _ => self.env.property(self.row, name),
         })
     }
 
@@ -268,12 +310,7 @@ impl<'e, 'a> Row<'e, 'a> {
                     "size" => Value::Number(file.size as f64),
                     "ctime" => file.ctime.map_or(Value::Null, Value::Date),
                     "mtime" => file.mtime.map_or(Value::Null, Value::Date),
-                    "properties" => Value::Object(
-                        file.properties
-                            .iter()
-                            .map(|(k, v)| (k.clone(), from_json(v)))
-                            .collect(),
-                    ),
+                    "properties" => self.env.properties(*index),
                     "tags" => Value::List(file.tags.iter().cloned().map(Value::Str).collect()),
                     "links" => links(&file.links),
                     "embeds" => links(&file.embeds),
@@ -441,7 +478,10 @@ impl<'e, 'a> Row<'e, 'a> {
             (Value::Str(s), "lower") => Value::Str(s.to_lowercase()),
             (Value::Str(s), "title") => Value::Str(title_case(s)),
             (Value::Str(s), "trim") => Value::Str(s.trim().to_string()),
-            (Value::Str(s), "replace") => Value::Str(s.replacen(&text_arg(0), &text_arg(1), 1)),
+            // A string pattern replaces every occurrence. A regular
+            // expression pattern can't be written: the parser has no
+            // literal for one.
+            (Value::Str(s), "replace") => Value::Str(s.replace(&text_arg(0), &text_arg(1))),
             (Value::Str(s), "repeat") => {
                 Value::Str(s.repeat(number_arg(0).unwrap_or(0.0).clamp(0.0, 10_000.0) as usize))
             }
@@ -547,18 +587,11 @@ impl<'e, 'a> Row<'e, 'a> {
                         )
                     }
                     "hasProperty" => Value::Bool(file.properties.contains_key(&text_arg(0))),
-                    "hasLink" => {
-                        let Some(wanted) = values.first().and_then(|v| self.env.file_of(v)) else {
-                            return Ok(Value::Bool(false));
-                        };
-                        let wanted = &self.env.files[wanted].full_path;
-                        Value::Bool(file.links.iter().chain(&file.embeds).any(|(target, _)| {
-                            self.env
-                                .graph
-                                .resolve_from(&file.full_path, target)
-                                .is_some_and(|p| p == wanted)
-                        }))
-                    }
+                    "hasLink" => Value::Bool(
+                        values
+                            .first()
+                            .is_some_and(|wanted| self.env.links_to(*index, wanted)),
+                    ),
                     "asLink" => Value::Link {
                         target: file.path.clone(),
                         display: values.first().map(to_text),
@@ -571,10 +604,12 @@ impl<'e, 'a> Row<'e, 'a> {
             (Value::Link { .. }, "asFile") => {
                 self.env.file_of(receiver).map_or(Value::Null, Value::File)
             }
+            // Whether the note the link points at links to the argument.
             (Value::Link { .. }, "linksTo") => Value::Bool(
-                values
-                    .first()
-                    .is_some_and(|other| self.same_file(receiver, other)),
+                self.env
+                    .file_of(receiver)
+                    .zip(values.first())
+                    .is_some_and(|(from, wanted)| self.env.links_to(from, wanted)),
             ),
             (Value::Link { .. }, "isEmpty") => Value::Bool(false),
 
@@ -652,6 +687,11 @@ impl<'e, 'a> Row<'e, 'a> {
                     BinaryOp::Div => a / b,
                     _ => a % b,
                 }),
+                // `duration('5h') * 2`: the duration on the left, as the
+                // Bases documentation asks.
+                (Value::Duration(d), Value::Number(n)) if op != BinaryOp::Rem => {
+                    scale(*d, if op == BinaryOp::Mul { *n } else { 1.0 / n })?
+                }
                 (Value::Null, _) | (_, Value::Null) => Value::Null,
                 _ => {
                     return Err(format!(
@@ -699,6 +739,11 @@ impl<'e, 'a> Row<'e, 'a> {
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::Null, _) => Ordering::Greater,
             (_, Value::Null) => Ordering::Less,
+            // Text sorts alphabetically: ignoring case, then by case.
+            (Value::Str(x), Value::Str(y)) => x
+                .to_lowercase()
+                .cmp(&y.to_lowercase())
+                .then_with(|| x.cmp(y)),
             _ => compare(a, b).unwrap_or_else(|| {
                 type_rank(a)
                     .cmp(&type_rank(b))
@@ -734,9 +779,11 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> EvalResult {
             let d = duration(other).unwrap_or_default();
             Value::Date(shift(*at, d.months, d.millis)?)
         }
-        (Value::Date(a), Value::Date(b)) if op == BinaryOp::Sub => {
-            Value::Number((*a - *b).num_milliseconds() as f64)
-        }
+        // Subtracting two dates gives a duration.
+        (Value::Date(a), Value::Date(b)) if op == BinaryOp::Sub => Value::Duration(Duration {
+            months: 0,
+            millis: (*a - *b).num_milliseconds(),
+        }),
         (Value::Duration(a), Value::Duration(b)) => Value::Duration(Duration {
             months: a.months + i64::from(sign) * b.months,
             millis: a.millis + i64::from(sign) * b.millis,
@@ -753,6 +800,35 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> EvalResult {
             ));
         }
     })
+}
+
+/// A duration times `factor`. Whole months stay months when the factor is
+/// whole; otherwise the months count at their average length.
+fn scale(d: Duration, factor: f64) -> EvalResult {
+    if !factor.is_finite() {
+        return Err("a duration can't be scaled by that".to_string());
+    }
+    let (months, extra) = if factor.fract() == 0.0 {
+        (d.months as f64 * factor, 0.0)
+    } else {
+        (0.0, d.months as f64 * MONTH_MILLIS * factor)
+    };
+    let millis = d.millis as f64 * factor + extra;
+    if months.abs() > i64::MAX as f64 / 2.0 || millis.abs() > i64::MAX as f64 / 2.0 {
+        return Err("the duration is out of range".to_string());
+    }
+    Ok(Value::Duration(Duration {
+        months: months as i64,
+        millis: millis.round() as i64,
+    }))
+}
+
+/// A month's average length, for comparing and scaling durations that
+/// mix months with shorter units.
+const MONTH_MILLIS: f64 = 30.436_875 * 86_400_000.0;
+
+fn duration_millis(d: Duration) -> f64 {
+    d.months as f64 * MONTH_MILLIS + d.millis as f64
 }
 
 fn shift(at: NaiveDateTime, months: i64, millis: i64) -> Result<NaiveDateTime, String> {
@@ -835,6 +911,9 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
         (Value::Date(x), Value::Date(y)) => Some(x.cmp(y)),
+        (Value::Duration(x), Value::Duration(y)) => {
+            duration_millis(*x).partial_cmp(&duration_millis(*y))
+        }
         (Value::Date(x), Value::Str(s)) => parse_date(s).map(|y| x.cmp(&y)),
         (Value::Str(s), Value::Date(y)) => parse_date(s).map(|x| x.cmp(y)),
         _ => None,
@@ -893,7 +972,7 @@ pub(crate) fn to_text(value: &Value) -> String {
         Value::Number(n) => number_text(*n),
         Value::Str(s) => s.clone(),
         Value::Date(at) => date_text(*at),
-        Value::Duration(d) => format!("{} months {} ms", d.months, d.millis),
+        Value::Duration(d) => duration_text(*d),
         Value::List(items) => items.iter().map(to_text).collect::<Vec<_>>().join(", "),
         Value::Object(map) => serde_json::to_string(
             &map.iter()
@@ -908,6 +987,35 @@ pub(crate) fn to_text(value: &Value) -> String {
         // A file prints as its path; the env isn't at hand here, so the
         // caller turns files into text through `to_json`.
         Value::File(_) => String::new(),
+    }
+}
+
+/// A duration as words: `1 day`, `2 months 3 hours`, `-90 minutes`.
+fn duration_text(d: Duration) -> String {
+    let mut parts = Vec::new();
+    let mut push = |amount: i64, unit: &str| {
+        if amount != 0 {
+            let plural = if amount.abs() == 1 { "" } else { "s" };
+            parts.push(format!("{amount} {unit}{plural}"));
+        }
+    };
+    push(d.months / 12, "year");
+    push(d.months % 12, "month");
+    let mut millis = d.millis;
+    for (unit, size) in [
+        ("day", 86_400_000),
+        ("hour", 3_600_000),
+        ("minute", 60_000),
+        ("second", 1000),
+        ("millisecond", 1),
+    ] {
+        push(millis / size, unit);
+        millis %= size;
+    }
+    if parts.is_empty() {
+        "0 seconds".to_string()
+    } else {
+        parts.join(" ")
     }
 }
 
@@ -966,10 +1074,6 @@ pub(crate) fn from_json(value: &serde_json::Value) -> Value {
             Value::Object(map.iter().map(|(k, v)| (k.clone(), from_json(v))).collect())
         }
     }
-}
-
-fn property(properties: &serde_json::Map<String, serde_json::Value>, name: &str) -> Value {
-    properties.get(name).map_or(Value::Null, from_json)
 }
 
 fn links(links: &[(String, Option<String>)]) -> Value {
@@ -1076,6 +1180,40 @@ mod tests {
         );
         assert_eq!(parse_duration("-1w").map(|d| d.millis), Some(-604_800_000));
         assert_eq!(parse_duration("soon"), None);
+    }
+
+    #[test]
+    fn durations_read_as_words() {
+        let day = parse_duration("1d").unwrap();
+        assert_eq!(duration_text(day), "1 day");
+        assert_eq!(
+            duration_text(parse_duration("1 year 2 months 3h").unwrap()),
+            "1 year 2 months 3 hours"
+        );
+        assert_eq!(
+            duration_text(parse_duration("-90m").unwrap()),
+            "-1 hour -30 minutes"
+        );
+        assert_eq!(duration_text(Duration::default()), "0 seconds");
+    }
+
+    #[test]
+    fn durations_scale() {
+        let day = parse_duration("1d").unwrap();
+        assert_eq!(
+            scale(day, 2.0),
+            Ok(Value::Duration(parse_duration("2d").unwrap()))
+        );
+        assert_eq!(
+            scale(day, 0.5),
+            Ok(Value::Duration(parse_duration("12h").unwrap()))
+        );
+        let month = parse_duration("1M").unwrap();
+        assert_eq!(
+            scale(month, 3.0),
+            Ok(Value::Duration(parse_duration("3M").unwrap()))
+        );
+        assert!(scale(day, f64::INFINITY).is_err());
     }
 
     #[test]

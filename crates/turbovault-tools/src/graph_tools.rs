@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use turbovault_core::prelude::*;
-use turbovault_graph::{AnalysisConfig, HealthAnalyzer, HealthCounts, HealthReport, LinkGraph};
+use turbovault_graph::{AnalysisConfig, HealthAnalyzer, HealthReport, LinkGraph};
 use turbovault_vault::VaultManager;
 
 /// Graph tools context
@@ -42,9 +42,10 @@ pub struct HealthInfo {
     pub broken_links_count: usize,
     /// Notes with no links in or out.
     pub orphaned_notes_count: usize,
-    /// Notes that link nowhere.
+    /// Notes that are linked to but link nowhere.
     pub dead_end_notes_count: usize,
-    /// Notes with many connections.
+    /// The most connected notes (up to ten). The quick check doesn't count
+    /// them and reports 0.
     pub hub_notes_count: usize,
     /// Overall health, 0 to 100.
     pub health_score: u8,
@@ -89,11 +90,12 @@ impl GraphTools {
         .await
     }
 
-    /// Run quick health check
+    /// Run quick health check: the same score and verdict as the full
+    /// analysis, without counting hub notes.
     pub async fn quick_health_check(&self) -> Result<HealthInfo> {
         self.with_graph(|graph| {
             let analyzer = HealthAnalyzer::with_files(graph, graph.all_unresolved_links());
-            Ok(quick_health(&analyzer, graph))
+            quick_health(&analyzer)
         })
         .await
     }
@@ -103,21 +105,11 @@ impl GraphTools {
         self.with_graph(|graph| {
             let analyzer = HealthAnalyzer::with_files(graph, graph.all_unresolved_links());
 
-            // Counts only: the full analysis would also list every issue and
-            // suggest fixes for every broken link, none of which this reports.
-            let counts = analyzer.counts()?;
-            let health_score = HealthReport::score(&counts);
             Ok(HealthInfo {
-                total_notes: counts.total_notes,
-                total_links: counts.total_links,
-                broken_links_count: counts.broken_links,
-                orphaned_notes_count: counts.orphaned_notes,
-                dead_end_notes_count: counts.dead_end_notes,
                 hub_notes_count: analyzer
                     .hub_notes(AnalysisConfig::default().hub_notes_limit)
                     .len(),
-                health_score,
-                is_healthy: health_score >= 80,
+                ..quick_health(&analyzer)?
             })
         })
         .await
@@ -144,7 +136,7 @@ impl GraphTools {
         self.with_graph(move |graph| {
             let analyzer = HealthAnalyzer::with_files(graph, graph.all_unresolved_links());
             Ok((
-                quick_health(&analyzer, graph),
+                quick_health(&analyzer)?,
                 hub_notes(&analyzer, hub_limit),
                 dead_end_notes(&analyzer),
             ))
@@ -184,26 +176,22 @@ fn slash_paths(groups: Vec<Vec<PathBuf>>) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The quick health check: broken links and orphans, scored on those alone.
-fn quick_health(analyzer: &HealthAnalyzer<'_>, graph: &LinkGraph) -> HealthInfo {
-    let counts = HealthCounts {
-        total_notes: graph.node_count(),
-        total_links: graph.edge_count(),
-        broken_links: analyzer.broken_link_count(),
-        orphaned_notes: graph.orphaned_notes().len(),
-        ..HealthCounts::default()
-    };
+/// The health score and every count it is made of. Counts only: the full
+/// report would also list every issue and suggest fixes for every broken
+/// link, none of which this returns. Hub notes are left at 0.
+fn quick_health(analyzer: &HealthAnalyzer<'_>) -> Result<HealthInfo> {
+    let counts = analyzer.counts()?;
     let health_score = HealthReport::score(&counts);
-    HealthInfo {
+    Ok(HealthInfo {
         total_notes: counts.total_notes,
         total_links: counts.total_links,
         broken_links_count: counts.broken_links,
         orphaned_notes_count: counts.orphaned_notes,
-        dead_end_notes_count: 0,
+        dead_end_notes_count: counts.dead_end_notes,
         hub_notes_count: 0,
         health_score,
         is_healthy: health_score >= 80,
-    }
+    })
 }
 
 fn hub_notes(analyzer: &HealthAnalyzer<'_>, limit: usize) -> Vec<(String, usize)> {

@@ -48,46 +48,6 @@
     "name": "get_vault_context",
     "outputSchema": {
       "$defs": {
-        "HealthInfo": {
-          "properties": {
-            "broken_links_count": {
-              "type": "integer"
-            },
-            "dead_end_notes_count": {
-              "type": "integer"
-            },
-            "health_score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "hub_notes_count": {
-              "type": "integer"
-            },
-            "is_healthy": {
-              "type": "boolean"
-            },
-            "orphaned_notes_count": {
-              "type": "integer"
-            },
-            "total_links": {
-              "type": "integer"
-            },
-            "total_notes": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "total_notes",
-            "total_links",
-            "broken_links_count",
-            "orphaned_notes_count",
-            "dead_end_notes_count",
-            "hub_notes_count",
-            "health_score",
-            "is_healthy"
-          ],
-          "type": "object"
-        },
         "MarkdownDialect": {
           "properties": {
             "base": {
@@ -323,7 +283,7 @@
             "current_stats": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/HealthInfo"
+                  "$ref": "#/$defs/VaultHealth"
                 },
                 {
                   "type": "null"
@@ -372,6 +332,48 @@
             "active_vault",
             "all_vaults",
             "ready"
+          ],
+          "type": "object"
+        },
+        "VaultHealth": {
+          "properties": {
+            "broken_links_count": {
+              "type": "integer"
+            },
+            "dead_end_notes_count": {
+              "type": "integer"
+            },
+            "health_score": {
+              "maximum": 255,
+              "type": "integer"
+            },
+            "hub_notes_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_healthy": {
+              "type": "boolean"
+            },
+            "orphaned_notes_count": {
+              "type": "integer"
+            },
+            "total_links": {
+              "type": "integer"
+            },
+            "total_notes": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "total_notes",
+            "total_links",
+            "broken_links_count",
+            "orphaned_notes_count",
+            "dead_end_notes_count",
+            "health_score",
+            "is_healthy"
           ],
           "type": "object"
         },
@@ -1936,7 +1938,7 @@
       "readOnlyHint": true,
       "title": "Vault Health"
     },
-    "description": "Score the vault's link health from 0 to 100, with counts of notes, links, broken links and orphans. `depth: full` adds dead-end and hub counts and is slower on a large vault. Start here; graph_report lists the notes behind each count.",
+    "description": "Score the vault's link health from 0 to 100, with counts of notes, links, broken links, orphans and dead ends. The score and verdict are the same at every depth; `depth: full` adds the hub count. Start here; graph_report lists the notes behind each count.",
     "inputSchema": {
       "$defs": {
         "HealthDepth": {
@@ -1967,7 +1969,7 @@
               "type": "null"
             }
           ],
-          "description": "`quick` (default) for the score and core counts, `full` to add dead-end and hub counts."
+          "description": "`quick` (default) for the score and its counts, `full` to add the hub count."
         },
         "vault": {
           "description": "Name of a registered vault to run this call against (see list_vaults). Default: the active vault. Naming one doesn't change the active vault, so concurrent sessions can each work on their own.",
@@ -1979,7 +1981,7 @@
     "name": "vault_health",
     "outputSchema": {
       "$defs": {
-        "HealthInfo": {
+        "VaultHealth": {
           "properties": {
             "broken_links_count": {
               "type": "integer"
@@ -1992,7 +1994,10 @@
               "type": "integer"
             },
             "hub_notes_count": {
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "is_healthy": {
               "type": "boolean"
@@ -2013,7 +2018,6 @@
             "broken_links_count",
             "orphaned_notes_count",
             "dead_end_notes_count",
-            "hub_notes_count",
             "health_score",
             "is_healthy"
           ],
@@ -2028,7 +2032,7 @@
           ]
         },
         "data": {
-          "$ref": "#/$defs/HealthInfo"
+          "$ref": "#/$defs/VaultHealth"
         },
         "meta": {
           "additionalProperties": true,
@@ -2795,7 +2799,7 @@
       "readOnlyHint": true,
       "title": "Query Frontmatter with SQL"
     },
-    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
+    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated, with total_rows) and a query has 10 seconds",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3117,7 +3121,7 @@
       "readOnlyHint": false,
       "title": "Create Note from Template"
     },
-    "description": "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. Refuses to replace an existing note unless expected_hash says so.",
+    "description": "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. A field left out takes its default, and a field the body has no place for is written as a property. Refuses to replace an existing note unless expected_hash says so.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3251,7 +3255,7 @@
       "readOnlyHint": true,
       "title": "Find Notes from Template"
     },
-    "description": "List the notes created from a template, found by the template id create_from_template records in their frontmatter.",
+    "description": "List the notes created from a template, found by the template id create_from_template records in their frontmatter, as sorted vault-relative paths.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -5125,7 +5129,7 @@
           ]
         },
         "pattern": {
-          "description": "One condition: `status: \"draft\"` (equals), `tags: contains(\"work\")` (text contains), `priority > 3` or `priority < 3` (numbers).",
+          "description": "One condition: `status: \"draft\"` or `priority: 5` (equals; numbers, true/false and ISO dates may be bare), `tags: contains(\"work\")` (a list element, or text inside a text value), `priority > 3` or `due < 2026-12-01` (numbers or dates). Joining conditions with and/or is an error; use query_frontmatter_sql for that.",
           "type": "string"
         },
         "vault": {
@@ -6250,7 +6254,7 @@
           "type": "string"
         },
         "operation_id": {
-          "description": "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. Give this or right.",
+          "description": "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. An entry about another note is refused. Give this or right.",
           "type": [
             "string",
             "null"
@@ -7687,11 +7691,18 @@
       "readOnlyHint": true,
       "title": "Find Stale Notes"
     },
-    "description": "List notes not modified for a number of days, least recently modified first, with their age. Use it to find notes due for review.",
+    "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note. Each note also carries its quality score fields (overall_score, readability, structure, completeness, staleness, recommendations), which are deprecated and go in 5.0; pass compact: true to leave them out.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "compact": {
+          "description": "Return only each note's path, last modified time and ages, without the deprecated quality score fields. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "limit": {
           "description": "Most notes to return. Default 20, maximum 500.",
           "format": "uint",
@@ -7816,45 +7827,6 @@
           ],
           "type": "object"
         },
-        "QualityScore": {
-          "properties": {
-            "completeness": {
-              "$ref": "#/$defs/CompletenessScore"
-            },
-            "overall_score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "path": {
-              "type": "string"
-            },
-            "readability": {
-              "$ref": "#/$defs/ReadabilityScore"
-            },
-            "recommendations": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "staleness": {
-              "$ref": "#/$defs/StalenessScore"
-            },
-            "structure": {
-              "$ref": "#/$defs/StructureScore"
-            }
-          },
-          "required": [
-            "path",
-            "overall_score",
-            "readability",
-            "structure",
-            "completeness",
-            "staleness",
-            "recommendations"
-          ],
-          "type": "object"
-        },
         "ReadabilityScore": {
           "properties": {
             "avg_sentence_length": {
@@ -7880,6 +7852,91 @@
             "avg_sentence_length",
             "avg_word_length",
             "vocabulary_diversity"
+          ],
+          "type": "object"
+        },
+        "StaleNoteRecord": {
+          "properties": {
+            "completeness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CompletenessScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "days_since_created": {
+              "type": "integer"
+            },
+            "days_since_modified": {
+              "type": "integer"
+            },
+            "modified": {
+              "type": "string"
+            },
+            "overall_score": {
+              "deprecated": true,
+              "maximum": 255,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "readability": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReadabilityScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "recommendations": {
+              "deprecated": true,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StalenessScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            },
+            "structure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StructureScore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "deprecated": true
+            }
+          },
+          "required": [
+            "path",
+            "modified",
+            "days_since_modified",
+            "days_since_created"
           ],
           "type": "object"
         },
@@ -7957,7 +8014,7 @@
         },
         "data": {
           "items": {
-            "$ref": "#/$defs/QualityScore"
+            "$ref": "#/$defs/StaleNoteRecord"
           },
           "type": "array"
         },
@@ -10120,7 +10177,7 @@
       "readOnlyHint": true,
       "title": "Query Base"
     },
-    "description": "Run an Obsidian base (.base file): its filters, formulas, sort, grouping and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, file.hasTag, file.inFolder, file.hasLink, if, date arithmetic, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
+    "description": "Run an Obsidian base (.base file): its filters, formulas, sort, grouping (with groupOrder) and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, ISO date properties as dates, file.hasTag, file.inFolder, file.hasLink, if, date and duration arithmetic, list literals, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -10365,7 +10422,7 @@
       "readOnlyHint": true,
       "title": "Query Tasks"
     },
-    "description": "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅 due, ⏳ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
+    "description": "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -10444,7 +10501,7 @@
           ]
         },
         "tag": {
-          "description": "Only tasks carrying this tag, with or without #. `work` also matches `#work/client`.",
+          "description": "Only tasks carrying this tag anywhere on the task's line, with or without #. `work` also matches `#work/client`.",
           "type": [
             "string",
             "null"
@@ -10702,7 +10759,7 @@
       "readOnlyHint": false,
       "title": "Get Periodic Note"
     },
-    "description": "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its {{date}}, {{title}} and {{time}} variables filled; an existing note is never replaced.",
+    "description": "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its variables filled the way the plugin that owns the note fills them ({{date}}, {{title}}, {{time}}, and under Periodic Notes date offsets such as {{date+1d:YYYY-MM-DD}} and weekday variables such as {{monday:YYYY-MM-DD}}); an existing note is never replaced. Locale week names (gggg-[W]ww) follow the Calendar plugin's locale and week start when the vault sets them, otherwise US weeks.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

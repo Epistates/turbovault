@@ -6,8 +6,8 @@
 //! `filters` (an expression, or `and`/`or`/`not` lists of them), `formulas`
 //! (named expressions, read as `formula.<name>`), `properties` (display
 //! names), and `views`, each with a `type`, `name`, its own `filters`,
-//! `order` (the columns), `sort`, `groupBy` and `limit`. Properties are read
-//! as `note.status` or `status`, file facts as `file.name`, `file.path`,
+//! `order` (the columns), `sort`, `groupBy`, `groupOrder` and `limit`.
+//! Properties are read as `note.status` or `status`, file facts as `file.name`, `file.path`,
 //! `file.folder`, `file.ext`, `file.size`, `file.ctime`, `file.mtime`,
 //! `file.tags`, `file.links`, `file.backlinks`, `file.embeds` and
 //! `file.properties`, and the base's own file as `this.file`.
@@ -18,8 +18,17 @@
 //! in `filter`/`map`/`reduce`) have no faithful SQL form. A function or
 //! method it doesn't evaluate is refused up front, by name, never guessed
 //! at. What it evaluates is listed in `expr::FUNCTIONS` and
-//! `expr::METHODS`; `summaries`, `groupOrder` and the HTML, image, icon,
-//! `random`, `relative` and regular-expression functions are not.
+//! `expr::METHODS`; `summaries` and the HTML, image, icon, `random`,
+//! `relative` and regular-expression functions are not.
+//!
+//! A property's type is the one `.obsidian/types.json` gives it, when the
+//! vault has that file. A `date` or `datetime` property is a date, a `text`
+//! property stays text, and a property with no type there is a date when
+//! its text is an ISO date or date-time (`2026-10-20`, `2026-10-20T09:30`),
+//! so `due + "7d"`, `due.year` and `due - today()` work on it.
+//!
+//! Text sorts case-insensitively, with case breaking ties. Obsidian's
+//! documentation says only that text sorts "alphabetically".
 //!
 //! Rows are the vault's notes (Markdown). Obsidian also lists attachments
 //! in a base; those aren't indexed here, so a base meant to list them
@@ -40,6 +49,7 @@ use turbovault_core::prelude::*;
 use turbovault_core::{LinkType, VaultFile, property_tags};
 use turbovault_vault::VaultManager;
 
+pub(crate) use self::eval::parse_date;
 use self::eval::{Env, FileInfo, Row, to_json, truthy};
 use self::expr::Expr;
 
@@ -71,6 +81,8 @@ pub(crate) struct View {
     pub(crate) order: Vec<(String, Expr)>,
     pub(crate) sort: Vec<SortKey>,
     pub(crate) group_by: Option<SortKey>,
+    /// The groups to show, in order (`groupOrder`); `None` shows them all.
+    pub(crate) group_order: Option<Vec<Json>>,
 }
 
 /// A parsed `.base` file.
@@ -208,7 +220,7 @@ fn parse_sort_key(value: &Json, at: &str) -> std::result::Result<SortKey, String
         }
     };
     Ok(SortKey {
-        expr: compile(&property)?,
+        expr: expr::property_id(&property),
         property,
         descending,
     })
@@ -239,8 +251,8 @@ fn parse_view(value: &Json, index: usize) -> std::result::Result<View, String> {
         Some(Json::Array(items)) => items
             .iter()
             .filter_map(Json::as_str)
-            .map(|id| Ok((id.to_string(), compile(id)?)))
-            .collect::<std::result::Result<Vec<_>, String>>()?,
+            .map(|id| (id.to_string(), expr::property_id(id)))
+            .collect(),
         _ => Vec::new(),
     };
     let sort = match value.get("sort") {
@@ -256,6 +268,11 @@ fn parse_view(value: &Json, index: usize) -> std::result::Result<View, String> {
         .filter(|g| !g.is_null())
         .map(|g| parse_sort_key(g, &format!("{at}.groupBy")))
         .transpose()?;
+    let group_order = match value.get("groupOrder") {
+        None | Some(Json::Null) => None,
+        Some(Json::Array(items)) => Some(items.clone()),
+        Some(_) => return Err(format!("{at}.groupOrder must be a list")),
+    };
     Ok(View {
         kind,
         name,
@@ -264,6 +281,7 @@ fn parse_view(value: &Json, index: usize) -> std::result::Result<View, String> {
         order,
         sort,
         group_by,
+        group_order,
     })
 }
 
@@ -369,13 +387,11 @@ pub async fn query_base(
             order: Vec::new(),
             sort: Vec::new(),
             group_by: None,
+            group_order: None,
         }),
     };
     let columns: Vec<(String, Expr)> = if view.order.is_empty() {
-        vec![(
-            "file.name".to_string(),
-            compile("file.name").map_err(Error::validation_error)?,
-        )]
+        vec![("file.name".to_string(), expr::property_id("file.name"))]
     } else {
         view.order.clone()
     };
@@ -401,6 +417,9 @@ pub async fn query_base(
     });
     let note_count = files.len() - 1;
 
+    let mut warnings = Vec::new();
+    let types = property_types(manager.vault_path(), &mut warnings);
+
     let graph = manager.link_graph_flushed().await;
     let graph = graph.read().await;
     let env = Env {
@@ -408,9 +427,9 @@ pub async fn query_base(
         graph: &graph,
         now,
         formulas: base.formulas.iter().cloned().collect::<HashMap<_, _>>(),
+        types,
     };
 
-    let mut warnings = Vec::new();
     let warn = |warnings: &mut Vec<String>, path: &str, error: String| {
         if warnings.len() < MAX_WARNINGS {
             warnings.push(format!("{path}: {error}"));
@@ -419,6 +438,8 @@ pub async fn query_base(
 
     struct Pending {
         index: usize,
+        /// Where the row's group stands in `groupOrder`.
+        group_rank: usize,
         keys: Vec<eval::Value>,
         values: serde_json::Map<String, Json>,
         group: Option<Json>,
@@ -448,6 +469,21 @@ pub async fn query_base(
                 eval::Value::Null
             }));
         }
+        // `groupOrder` shows only the groups it lists, in its order; `null`
+        // there stands for notes with no value.
+        let group_rank = match (&view.group_order, keys.first()) {
+            (Some(order), Some(group)) if view.group_by.is_some() => {
+                let rank = order.iter().position(|listed| match (listed, group) {
+                    (Json::Null, value) => matches!(value, eval::Value::Null),
+                    (listed, value) => row.equals(value, &eval::from_json(listed)),
+                });
+                match rank {
+                    Some(rank) => rank,
+                    None => continue,
+                }
+            }
+            _ => 0,
+        };
         let mut values = serde_json::Map::new();
         for (id, expr) in &columns {
             let value = row.eval(expr).unwrap_or_else(|error| {
@@ -459,6 +495,7 @@ pub async fn query_base(
         let group = view.group_by.as_ref().map(|_| to_json(&keys[0], &env));
         pending.push(Pending {
             index,
+            group_rank,
             keys,
             values,
             group,
@@ -472,7 +509,11 @@ pub async fn query_base(
         .map(|key| key.descending)
         .collect();
     let comparer = Row::new(&env, 0);
+    let ordered_groups = view.group_by.is_some() && view.group_order.is_some();
     pending.sort_by(|a, b| {
+        if ordered_groups && a.group_rank != b.group_rank {
+            return a.group_rank.cmp(&b.group_rank);
+        }
         for (i, descending) in directions.iter().enumerate() {
             let ordering = match (&a.keys[i], &b.keys[i]) {
                 // Empty values stay last in either direction.
@@ -607,6 +648,29 @@ fn file_info(manager: &VaultManager, note: &VaultFile) -> FileInfo {
         tags,
         links,
         embeds,
+    }
+}
+
+/// The property types in the vault's `.obsidian/types.json`, by property
+/// name. A file that can't be read is reported and treated as absent.
+fn property_types(root: &Path, warnings: &mut Vec<String>) -> HashMap<String, String> {
+    let path = root.join(".obsidian/types.json");
+    match crate::periodic::read_json(&path) {
+        Ok(Some(json)) => json
+            .get("types")
+            .and_then(Json::as_object)
+            .map(|types| {
+                types
+                    .iter()
+                    .filter_map(|(name, kind)| Some((name.clone(), kind.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Ok(None) => HashMap::new(),
+        Err(error) => {
+            warnings.push(format!("{error}; property types are inferred instead"));
+            HashMap::new()
+        }
     }
 }
 

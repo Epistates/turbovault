@@ -269,7 +269,7 @@ impl ObsidianProvider {
 
     /// Evaluate a base
     #[tool(
-        description = "Run an Obsidian base (.base file): its filters, formulas, sort, grouping and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, file.hasTag, file.inFolder, file.hasLink, if, date arithmetic, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
+        description = "Run an Obsidian base (.base file): its filters, formulas, sort, grouping (with groupOrder) and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, ISO date properties as dates, file.hasTag, file.inFolder, file.hasLink, if, date and duration arithmetic, list literals, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
         title = "Query Base",
         tags = ["read", "bases"],
         read_only = true,
@@ -311,7 +311,7 @@ impl ObsidianProvider {
 
     /// Query tasks
     #[tool(
-        description = "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅 due, ⏳ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
+        description = "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
         title = "Query Tasks",
         tags = ["read", "tasks"],
         read_only = true,
@@ -338,7 +338,7 @@ impl ObsidianProvider {
         #[description("Only tasks scheduled on or after this date, YYYY-MM-DD.")]
         scheduled_after: Option<String>,
         #[description(
-            "Only tasks carrying this tag, with or without #. `work` also matches `#work/client`."
+            "Only tasks carrying this tag anywhere on the task's line, with or without #. `work` also matches `#work/client`."
         )]
         tag: Option<String>,
         #[description(
@@ -405,7 +405,7 @@ impl ObsidianProvider {
 
     /// Get or create a periodic note
     #[tool(
-        description = "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its {{date}}, {{title}} and {{time}} variables filled; an existing note is never replaced.",
+        description = "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its variables filled the way the plugin that owns the note fills them ({{date}}, {{title}}, {{time}}, and under Periodic Notes date offsets such as {{date+1d:YYYY-MM-DD}} and weekday variables such as {{monday:YYYY-MM-DD}}); an existing note is never replaced. Locale week names (gggg-[W]ww) follow the Calendar plugin's locale and week start when the vault sets them, otherwise US weeks.",
         title = "Get Periodic Note",
         tags = ["write", "periodic"],
         read_only = false,

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - **`url` 2.5.9**, for [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592): `Url::origin()` overflowed the stack on a URL with deeply nested `blob:` prefixes. TurboVault's server never takes that path. `url` comes in through turbomcp, `reqwest` and `oauth2`, and the only calls are in turbomcp's HTTP client, which the server doesn't run.
+- **`find_notes_from_template` no longer returns absolute host paths.** It listed each note by its full path on the server's disk, which told a client where the vault lives. It returns vault-relative paths, sorted.
 
 ### Added
 
@@ -30,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`VaultConfig`, `VaultGitConfig` and `GitAuthor` implement `PartialEq` and `Eq`.**
 - **Undo on a Git-backed vault.** `audit_log`, `rollback_preview`, `rollback_note` and `diff_notes` with an `operation_id` answered "use git log / git revert", which an agent without a shell can't follow. They now read the branch's history: `audit_log` lists its commits, newest first, with the files each changed; an operation id is a commit id; and `rollback_note` undoes a commit as a new commit, refusing unless forced when a later commit changed one of its files.
 - **Undo moves and whole batches.** On a plain-folder vault `rollback_note` of a MOVE answered "not supported", and `batch_execute` returned a `transaction_id` no tool accepted, so undoing a 14-page ingest took 14 calls. A move is now undone by moving the note back, and `audit_log` and `rollback_note` take `transaction_id` to show or undo a whole write, batch or rollback in one step. On a Git vault the id is in the commit's trailer.
+- **`QualityTools::stale_notes` and `StaleNote`** return each stale note's path, last modified time and its ages. `find_stale_notes` keeps returning scores for library callers.
+- **`find_stale_notes` reports each note's ages**: `modified` (RFC 3339), `days_since_modified` and `days_since_created`, beside the quality score fields it returned. `compact: true` returns only the ages, four short fields per note where the score sheet was 13.6 KB for 20 notes. `QualityTools::stale_notes`, `stale_note_records`, `StaleNote` and `StaleNoteRecord` are new; `find_stale_notes` keeps returning scores for library callers.
 
 ### Fixed
 
@@ -123,6 +126,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A move or an overwrite keeps a copy of what it replaces.** A rename onto an existing note recorded only the moved note, and notes saved in another encoding kept no copy. Undoing such a move brings both notes back.
 - **A move that changes no bytes is recorded as a MOVE.** A default move on a plain-folder vault with nothing linking to the note wrote a create and a delete. One that rewrites links is still a write and a remove, undone together through its `transaction_id`.
 - **Snapshots are written atomically and checked against their id.** A snapshot cut short by a crash was restored into a note as if it were whole.
+- **`query_metadata` matches list elements, numbers and dates.** `tags: contains("work")`, the tool's own example, found nothing for `tags: [work, home]`. Equality compares against a value's text, so `priority: 5` and `published: "true"` match, and `<` and `>` compare numbers or ISO dates.
+- **A task's tags include every `#tag` on its line**, as the Tasks plugin reads them, and every field emoji works with or without the variation selector, including 📆, 🗓 and ⌛. Any one status character is read, as the document parser reads it.
+- **Bases read property names, dates and group order as Obsidian does.** `note.due-date` was a subtraction, an ISO date was text, and `groupOrder` was ignored. `replace()` replaces every occurrence, `link.linksTo(file)` works, dates subtract into durations, list literals parse, and text sorts ignoring case.
+- **Periodic notes fill Periodic Notes templates as the plugin does.** A bare `{{date}}` is the note's own name format, offsets such as `{{date+1d:FORMAT}}` are filled, moment's long date tokens render, and `X` is no longer off by the UTC offset. Locale weeks follow the Calendar plugin's `localeOverride` and `weekStart`.
+- **`query_frontmatter_sql` keeps fractions when notes mix whole and decimal numbers.** An integer ahead of `4.5` made `SUM` and `MAX` truncate and `4 = 4.5` hold.
+- **`diff_notes` pairs rewritten lines in order**, so three lines rewritten in place are three changes. With `operation_id` it refuses an audit entry about another note.
+- **`note_quality` counts frontmatter tags, and Chinese and Japanese words by character.** A note tagged through Obsidian's Properties editor was told to add tags, and a long Chinese note had three words.
+- **Templates write every field given.** A task's `due_date` and a doc's `tags` were accepted and written nowhere. A field the body has no place for is now a property, and a field left out takes its default.
+- **The broken links export is ordered**, by note, line and target, and the low link density advice goes by links per note rather than by every possible pair, which rose with the vault.
 
 ### Changed
 
@@ -150,10 +162,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A write based on a person's uncommitted edit goes ahead on a Git-backed vault.** Such a note could not be written at all, and the retry the error suggested could never work. A write whose `expected_hash` is the hash `read_note` returned for the file as it is now first commits the person's edit to that one note, on its own (`Outside edit to <path>`), then lands on top of it, in one ref move. That commit is authored as the repository's own `user.name` and `user.email`, since the content is the person's, with TurboVault as committer; without an identity it falls back to `git.author`, then the default. Only the note being written is committed, never the person's other uncommitted files, and TurboVault pushes nothing. `edit_note`, `update_frontmatter` and `manage_tags` with no hash, on their own or in a batch, are held to the text they read, so they go ahead the same way. Staged changes still refuse every write. To keep 4.1's refusal, set `git.commit_outside_edits: false`; the refusal then says to commit or discard the edit. `VaultGitConfig::commit_outside_edits` is new.
 - **Open fanouts survive a server shutdown.** Every shutdown, which happens whenever a client closes its connection, abandoned every open fanout and deleted its work. They now stay until their merge lands or they are abandoned, and `list_orphan_fanouts` lists them. Abandon one with `fanout` and `action: abandon`.
 - **Snapshot retention applies when a vault opens and with the first new snapshot.** It applied only after a process's 32nd new snapshot, so a server running one process per conversation never pruned. This affects only a `ServerConfig` with `snapshot_retention` set, which library callers pass to `ObsidianMcpServer::with_config`; the server binary sets no limit, so it keeps every snapshot as before. **If you set a limit and want to keep your snapshots, raise or remove `snapshot_retention` before upgrading:** the first open after the upgrade deletes the snapshots past it. The pass runs in the background after the vault opens, and the log says how many it pruned.
+- **`query_metadata` refuses text after one condition.** It was ignored, so a query with two conditions matched nothing without a word. The error points at `query_frontmatter_sql`, which takes any number.
+- **`vault_health` gives one score and verdict at every depth.** The quick check scored broken links and orphans only, so a vault could be healthy at depth quick and unhealthy at depth full; dead ends and isolated clusters now count at every depth, so a vault's quick score can drop. `hub_notes_count` is left out below depth full, in `vault_health` and in `get_vault_context`, instead of reported as 0; run `vault_health` with `depth: full` for it.
+- **A template create refuses a value that doesn't fit its field**, such as a date that isn't a real calendar date or a choice the field doesn't offer. It wrote such values as given.
+- **The SQL `links` table includes broken links**, with `is_valid = FALSE`, so the crate's own broken-link query finds them. A query counting rows in `links` counts them too; add `WHERE is_valid` for the 4.1 count.
 
 ### Deprecated
 
 - **`batch_execute`'s top-level `changes` list.** Each record's `operation` holds the same line, so read `records` instead. `changes` keeps its 4.1 meaning through 4.x, is marked deprecated in the tool's output schema and description, and is removed in 5.0.
+- **`find_stale_notes`' quality score fields** (`overall_score`, `readability`, `structure`, `completeness`, `staleness`, `recommendations`). Call `note_quality` on the paths it returns, or pass `compact: true`. They are marked deprecated in the tool's output schema and description, and are removed in 5.0.
 
 ## [4.1.0] - 2026-11-18
 

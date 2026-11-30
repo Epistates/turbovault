@@ -15,7 +15,7 @@ Coming from 3.x, [the 4.0 migration guide](../migration/4.0.md) maps every old t
 - `move_note`: Rename or relocate a note, rewriting the wikilinks, embeds, Markdown links and canvas references that point at it on every kind of vault (one commit on a Git-backed vault); never replaces a note unless asked to
 - `get_notes_info`: Existence, size, modified time, chosen frontmatter values, tags and hash for several notes at once
 - `move_file` *(advanced)*: Move or rename any file, such as an image, a PDF or a canvas, rewriting the links and embeds that point at it; never replaces a file unless asked to
-- `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version
+- `diff_notes` *(advanced)*: Unified diff between two notes, or between a note and an audited version of the same note, with each rewritten line paired with its replacement
 
 ## Batch & Git Fanout (3)
 - `batch_execute`: One all-or-nothing commit with `write_backend: git`; direct stays sequential. Each operation reports its type, path, status and the note's new hash
@@ -26,7 +26,7 @@ Coming from 3.x, [the 4.0 migration guide](../migration/4.0.md) maps every old t
 - `get_links`: A note's backlinks (`incoming`, canvases included) or outgoing links
 - `get_related_notes`: Multi-hop graph traversal
 - `graph_report`: One list about the graph: `hubs`, `centrality`, `dead_ends`, `isolated_clusters`, `cycles` or `broken_links`
-- `vault_health`: 0-100 health score with counts; `depth: full` adds dead-end and hub counts
+- `vault_health`: 0-100 health score with the counts it is made of, the same score at every depth; `depth: full` adds the hub count
 
 `centrality` ranks notes by three measures, each from 0 to 1 and each reading a link as a connection in both directions. `betweenness` is the share of shortest paths between other notes that pass through the note, so a note joining two groups scores high and a note inside a tightly linked group scores 0. `closeness` is the share of other notes it can reach over its average distance to them. `eigenvector` is how well linked its neighbors are, scaled so the vault's top note has 1. `score` averages the three, each as a share of the vault's highest. Up to 2,000 notes the figures are exact. In a larger vault betweenness and closeness are estimated from a fixed sample of notes, the same on every call, and the result carries `sampled_notes` and a warning.
 
@@ -36,7 +36,7 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 ## Search & Similarity (6)
 - `search`: BM25 search by keyword, with the note named for the query first; narrowed by tags, folders and frontmatter, or `related_to` a note. Each result has the passage that matched, its line and its heading
 - `find_similar`: Notes that share the most distinctive words with a topic or a given note (TF-IDF over the words as written)
-- `query_metadata`: One frontmatter condition (`equals`, `contains`, `>`, `<`), with each match's frontmatter
+- `query_metadata`: One frontmatter condition, with each match's frontmatter: equals (`status: "draft"`, `priority: 5`), contains (a list element or text inside text), and `>` or `<` over numbers and ISO dates. A second condition is an error that points at `query_frontmatter_sql`
 - `find_duplicates` *(advanced)*: Every pair of notes at or above a similarity threshold, most alike first
 - `compare_notes` *(advanced)*: How alike two notes are and how strongly the graph links them
 - `suggest_links` *(advanced)*: Notes a note could link to, with reasons
@@ -50,14 +50,14 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 ## Canvases, Bases, Tasks & Periodic Notes (5)
 - `read_canvas`: Read a `.canvas` (JSON Canvas 1.0): nodes, edges and the notes it points at
 - `write_canvas`: Create or replace a canvas, validated against the spec and written the way Obsidian writes it
-- `query_base`: Run a `.base` file's filters, formulas, sort, grouping and limit over the vault's notes
-- `query_tasks`: Find tasks by status, due and scheduled dates, tag, folder, priority and text (Tasks plugin emoji and Dataview fields)
-- `get_periodic_note`: Find or create the daily, weekly, monthly, quarterly or yearly note, using the vault's Daily notes or Periodic Notes settings
+- `query_base`: Run a `.base` file's filters, formulas, sort, grouping (with `groupOrder`) and limit over the vault's notes
+- `query_tasks`: Find tasks by status (a custom checkbox character is `other`), due and scheduled dates, tag anywhere on the line, folder, priority and text (Tasks plugin emoji, including its alternates, and Dataview fields)
+- `get_periodic_note`: Find or create the daily, weekly, monthly, quarterly or yearly note, using the vault's Daily notes or Periodic Notes settings, and filling its template the way that plugin does
 
 ## Quality & Open Knowledge Format (8)
 - `validate_vault`: Problems Obsidian would trip on (pre-1.9 `tags`/`aliases`, bad frontmatter, broken links), by note and severity, for one note or the vault; a vault-wide check also lists notes that couldn't be indexed
-- `note_quality` *(advanced)*: Quality score for one note, or the vault-wide report
-- `find_stale_notes` *(advanced)*: Notes not modified within a threshold of days
+- `note_quality` *(advanced)*: Quality score for one note, or the vault-wide report; tags count from the frontmatter and the body, and Chinese and Japanese text counts a word per character
+- `find_stale_notes` *(advanced)*: Notes not modified within a threshold of days, each with its last modified time and age
 - `analyze_grounding` *(advanced)*: A note's claims and citations for an external judge, or the vault's uncited notes
 - `okf_validate` *(advanced)*: Validate the vault as an [OKF](https://github.com/GoogleCloudPlatform/knowledge-catalog) v0.1 bundle; usable as a CI gate
 - `generate_index` *(advanced)*: Generate or refresh `index.md` files for progressive disclosure (idempotent)
@@ -65,9 +65,9 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 - `visualize` *(advanced)*: Render the graph as a self-contained HTML file
 
 ## Templates & OFM (4)
-- `list_templates`: Available templates with their fields, or one by `template_id`
-- `create_from_template`: Render and write a templated note
-- `find_notes_from_template` *(advanced)*: Notes created from a template
+- `list_templates`: Available templates with their fields, ordered by id, or one by `template_id`
+- `create_from_template`: Render and write a templated note; a field the body has no place for (such as `due_date` or `tags`) is written as a property, and a field left out takes its default
+- `find_notes_from_template` *(advanced)*: Notes created from a template, as sorted vault-relative paths
 - `get_ofm_guide`: The Obsidian Flavored Markdown `quick_ref`, full `syntax` guide or an `example` note
 
 ## Vaults (4)
@@ -80,7 +80,7 @@ The health score starts at 100 and loses up to 30 points for the share of links 
 - `audit_log` *(advanced)*: Change log with operation ids, or `summary: true` for statistics and the hash-chain check
 - `rollback_preview` *(advanced)*: What a rollback would change (read-only)
 - `rollback_note` *(advanced)*: Undo a change by operation id (audited, itself undoable)
-- `export` *(advanced)*: A `health`, `broken_links`, `stats` or `analysis` report as JSON or CSV
+- `export` *(advanced)*: A `health`, `broken_links` (ordered by note, line and target), `stats` or `analysis` report as JSON or CSV
 
 ## How `search` works
 
