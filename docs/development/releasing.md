@@ -39,7 +39,14 @@ cargo semver-checks --workspace --baseline-rev "$(git describe --tags --abbrev=0
    the token exchange or its upload. Neither the image tags nor the GitHub
    Release exist yet. Fix the cause and re-run the failed jobs; the publish
    job skips the crates that already landed, and the image and the release
-   follow.
+   follow. A re-run uses the workflow as it was at the tag, so if the fix is
+   to the workflow itself, merge it and start a new run for the tag instead:
+
+   ```sh
+   gh workflow run release.yml -f tag=vX.Y.Z
+   ```
+
+   That run builds the tag's source and finishes the release the same way.
 5. **Publish to the MCP Registry** once the crate and image are live, with
    [mcp-publisher](https://github.com/modelcontextprotocol/registry):
 

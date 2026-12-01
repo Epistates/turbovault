@@ -4,10 +4,25 @@ on:
   push:
     tags:
       - 'v*'
+  # A run started by hand builds and checks the branch it was started from.
+  # Given a tag, it releases that tag instead: every job checks out the tag's
+  # source, and the publish, image and release jobs run as they would on the
+  # tag's push. That finishes a release whose tag run failed, with the
+  # workflow as it is now (re-running a tag's run uses the workflow file at
+  # the tag). Crates already on crates.io are skipped.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing release tag to release (vX.Y.Z). Leave empty to only build and check.
+        required: false
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
+  # The tag being released: the one given to a run started by hand, else the
+  # pushed tag, else empty (a run that only builds and checks). Scripts read
+  # it from here, never by expanding the input into their text.
+  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 permissions:
   contents: read
@@ -20,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || '' }}
           # The semver check needs the previous release tag.
           fetch-depth: 0
 
@@ -32,12 +48,20 @@ jobs:
         with:
           key: verify
 
+      # The tag must be a release tag, the commit checked out, and the version
+      # in Cargo.toml and the CHANGELOG.
       - name: Verify release version
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         shell: bash
         run: |
+          set -euo pipefail
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::${RELEASE_TAG} is not a release tag (vX.Y.Z)."
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
           VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
-          test "v${VERSION}" = "${GITHUB_REF_NAME}"
+          test "v${VERSION}" = "${RELEASE_TAG}"
           grep -q "^## \[${VERSION}\]" CHANGELOG.md
 
       - name: Verify formatting
@@ -55,7 +79,7 @@ jobs:
         shell: bash
         run: |
           EXCLUDE=()
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then EXCLUDE=(--exclude "${GITHUB_REF_NAME}"); fi
+          if [ -n "${RELEASE_TAG}" ]; then EXCLUDE=(--exclude "${RELEASE_TAG}"); fi
           BASELINE="$(git describe --tags --abbrev=0 --match 'v*' "${EXCLUDE[@]}" HEAD)"
           echo "Previous release: ${BASELINE}"
           cargo semver-checks --workspace --baseline-rev "${BASELINE}"
@@ -108,13 +132,15 @@ jobs:
     name: Publish Crates
     runs-on: ubuntu-latest
     needs: [verify, build]
-    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Epistates/turbovault'
+    if: (startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')) && github.repository == 'Epistates/turbovault'
     environment: release
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || '' }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
           toolchain: stable
@@ -132,13 +158,16 @@ jobs:
       # rest. Nothing here is a hand-maintained list. It runs before the token
       # exchange, so the token's 30 minutes all go to publishing. A dry run
       # that fails for any other reason stops the job here, with its output.
+      # The log is read as text, so it is written without color: the
+      # workflow's CARGO_TERM_COLOR=always wraps `warning` in escape codes
+      # that the pattern below doesn't match.
       - name: Find the crates to publish
         id: plan
         shell: bash
         run: |
           set -euo pipefail
           LOG="${RUNNER_TEMP}/publish-dry-run.log"
-          if ! cargo publish --workspace --locked --dry-run > "${LOG}" 2>&1; then
+          if ! CARGO_TERM_COLOR=never cargo publish --workspace --locked --dry-run > "${LOG}" 2>&1; then
             cat "${LOG}"
             echo "::error::The publish dry run failed (output above), so nothing was published."
             exit 1
@@ -231,6 +260,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || '' }}
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
@@ -408,7 +439,7 @@ jobs:
     name: Image (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     needs: verify
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     permissions:
       contents: read
       packages: write
@@ -424,6 +455,8 @@ jobs:
       IMAGE: ghcr.io/epistates/turbovault
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || '' }}
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -471,7 +504,7 @@ jobs:
     name: Publish image
     runs-on: ubuntu-latest
     needs: [image, publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     permissions:
       contents: read
       packages: write
@@ -500,10 +533,12 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          # Named from the release tag, which on a run started by hand is not
+          # the ref the run is on.
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}},value=${{ env.RELEASE_TAG }}
 
       - name: Create the multi-arch tags
         working-directory: digests
@@ -530,12 +565,14 @@ jobs:
   # ── Create GitHub Release ─────────────────────────────────────────────
   # Created only once the crates are on crates.io, for the same reason: a
   # GitHub Release names a version users can install. If publishing fails,
-  # re-running the failed jobs publishes what is missing and then releases.
+  # re-running the failed jobs publishes what is missing and then releases. If
+# the fix is to this workflow, start a run by hand with the tag instead (see
+# `workflow_dispatch` above), since a re-run uses the workflow at the tag.
   release:
     name: Create Release
     runs-on: ubuntu-latest
     needs: [verify, build, publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     permissions:
       contents: write
       # Sigstore-signed build provenance and SBOM attestations, stored by
@@ -545,6 +582,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || '' }}
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
@@ -594,7 +633,7 @@ jobs:
           cargo cyclonedx --manifest-path crates/turbovault/Cargo.toml \
             --format json --spec-version 1.5 --features release,unix --target all \
             --override-filename turbovault.cdx -q
-          cp crates/turbovault/turbovault.cdx.json "final-release/turbovault-${GITHUB_REF_NAME}.cdx.json"
+          cp crates/turbovault/turbovault.cdx.json "final-release/turbovault-${RELEASE_TAG}.cdx.json"
         shell: bash
 
       - name: Generate combined checksums
@@ -617,11 +656,14 @@ jobs:
           subject-path: |
             final-release/*.tar.gz
             final-release/*.zip
-          sbom-path: final-release/turbovault-${{ github.ref_name }}.cdx.json
+          sbom-path: final-release/turbovault-${{ env.RELEASE_TAG }}.cdx.json
 
       - name: Create Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          # Verify checked that the tag exists and is the commit built, so this
+          # never creates a tag.
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             final-release/*.tar.gz
             final-release/*.zip
