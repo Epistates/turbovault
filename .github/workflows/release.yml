@@ -67,7 +67,7 @@ jobs:
       - name: Verify formatting
         run: cargo fmt --all --check
 
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-semver-checks@0.51.0
 
@@ -296,7 +296,7 @@ jobs:
       # `cargo audit bin` can check a shipped binary years later. It wraps
       # cargo on the host, so the cross-compiled targets (built inside cross's
       # container) go without; the release SBOM covers them.
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         if: ${{ !matrix.use_cross }}
         with:
           tool: cargo-auditable@0.7.7
@@ -510,6 +510,9 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      # The provenance attestation pushed to the registry also records the
+      # image as an artifact of this repository, which needs this.
+      artifact-metadata: write
     env:
       IMAGE: ghcr.io/epistates/turbovault
     steps:
@@ -589,7 +592,7 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-cyclonedx@0.5.9
 
@@ -651,7 +654,7 @@ jobs:
             final-release/*.zip
 
       - name: Attest SBOM
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             final-release/*.tar.gz
