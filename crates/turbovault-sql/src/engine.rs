@@ -433,9 +433,12 @@ fn run_select(glue: &mut Glue<MemoryStorage>, sql: &str) -> Result<Vec<Payload>>
         .map(|statement| glue.storage.plan(StatementPlan::from(statement)))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sql_error)?;
+    // Every statement is planned before any runs, so these are run as planned:
+    // `execute_stmt` would plan each again, and planning a schemaless query
+    // twice rewrites its column lookups twice.
     plans
         .iter()
-        .map(|plan| glue.execute_stmt(plan).map_err(sql_error))
+        .map(|plan| glue.execute_prepared(plan).map_err(sql_error))
         .collect()
 }
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies are current.** `query_frontmatter_sql` and `inspect_frontmatter` run on GlueSQL 0.21 (was 0.20), and the vector plugin on model2vec-rs 0.6. Every other dependency takes its latest compatible release, and the Docker image builds with Rust 1.100.1. `sqlparser` stays at 0.52, the version GlueSQL parses with, because the SQL limits rewrite the statements GlueSQL parses.
+
 ## [4.2.0] - 2026-11-30
 
 Writes hold to the text they read, deletes and moves keep links intact by default, search ranks by relevance, a Git-backed vault honors its settings and can undo, and a vault can be kept as a knowledge base: `.turbovault.yaml` with immutable source folders and a conventions note, a lint in `validate_vault`, four prompts, and OKF 0.3. The server is also harder to misuse: reads and writes stay inside the vault, its audit trail and credentials are private to their owner, any vault content or query gets an answer within set limits, a browser page reaches it only from an origin you list, and more calls ask before they replace or remove a note. Some of these change what existing callers see. Each is under Changed with the way to get the old behavior back, and two output fields are deprecated for 5.0. A vault with a note the Markdown parser fails on now opens without that note and reports it, and the Docker image moves to Debian 13. Every crate moves to 4.2.0 with the workspace, turbovault-vector and turbovault-plugin-vector move to 0.2.0, and turbovault-plugin-api is unchanged.

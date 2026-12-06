@@ -181,10 +181,13 @@ fn bench_reads(c: &mut Criterion) {
         b.to_async(&rt)
             .iter(|| async { files.read_file(black_box(&leaf)).await.unwrap() })
     });
+    // About 1.7 ms a call: 100 samples need close to 9 s, past the default 5.
+    group.measurement_time(Duration::from_secs(10));
     group.bench_function("get_backlinks_hub", |b| {
         b.to_async(&rt)
             .iter(|| async { search_tools.find_backlinks(black_box(&hub)).await.unwrap() })
     });
+    group.measurement_time(Duration::from_secs(5));
     group.sample_size(10);
     group.bench_function("quick_health_check", |b| {
         b.to_async(&rt)

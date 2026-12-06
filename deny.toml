@@ -22,16 +22,16 @@ yanked = "deny"
 # about an ignore that no longer matches anything.
 ignore = [
     # chrono 0.4 is unmaintained (informational; no fixed release). Our own
-    # crates use it for timestamps, and gluesql-core 0.20, oauth2 5, schemars'
+    # crates use it for timestamps, and gluesql-core 0.21, oauth2 5, schemars'
     # `chrono` impls and turbomcp 3 link it too, so dropping our use alone
     # would not remove it. Moving our crates to `jiff` or `time` is its own
     # change.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; used directly and via gluesql-core, oauth2, schemars and turbomcp 3" },
-    # im 15.1.0, sized-chunks 0.6.5 and bitmaps 2.1.0 via gluesql-core 0.20.0
-    # (the `sql` feature, which the release binaries enable). gluesql 0.20.0 is
+    # im 15.1.0, sized-chunks 0.6.5 and bitmaps 2.1.0 via gluesql-core 0.21.0
+    # (the `sql` feature, which the release binaries enable). gluesql 0.21.0 is
     # its latest release.
-    { id = "RUSTSEC-2023-0126", reason = "im OrdSet aliasing; gluesql-core 0.20.0 uses only im::HashSet, never OrdSet, so the code path is not reachable" },
-    { id = "RUSTSEC-2026-0248", reason = "im unmaintained, via gluesql-core 0.20.0 (latest gluesql)" },
+    { id = "RUSTSEC-2023-0126", reason = "im OrdSet aliasing; gluesql-core 0.21.0 uses only im::HashSet, never OrdSet, so the code path is not reachable" },
+    { id = "RUSTSEC-2026-0248", reason = "im unmaintained, via gluesql-core 0.21.0 (latest gluesql)" },
     { id = "RUSTSEC-2026-0251", reason = "sized-chunks unmaintained, via im via gluesql-core" },
     { id = "RUSTSEC-2026-0255", reason = "sized-chunks double free needs an element whose Drop panics; gluesql stores its own Value types in im::HashSet, whose Drop cannot panic" },
     { id = "RUSTSEC-2026-0247", reason = "bitmaps unmaintained, via im and sized-chunks via gluesql-core" },
@@ -57,12 +57,83 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# model2vec-rs names its license only as a file (`license-file = "LICENSE"`),
+# which is the MIT license. Tied to the file's contents, so a change to it
+# shows up here again.
+[[licenses.clarify]]
+crate = "model2vec-rs"
+expression = "MIT"
+license-files = [{ path = "LICENSE", hash = 0x6fd19d50 }]
+
 [bans]
 multiple-versions = "warn"
 # A "*" version requirement, not path dependencies (workspace members always
 # pin an explicit version alongside their path).
 wildcards = "deny"
 allow-workspace = true
+# Older copies of a crate that our dependencies still pull while the rest of
+# the graph has moved on. None is one of our own requirements: a workspace
+# crate always asks for the newest. Each entry names the older version and what
+# holds it there. A duplicate not listed here still warns, and cargo-deny
+# warns about an entry that no longer matches, so drop it when its upstream
+# catches up.
+skip = [
+    # GlueSQL (gluesql-core 0.21, the `sql` feature) and what it brings:
+    # im, md-5 and rust_decimal.
+    { crate = "itertools@0.12.1", reason = "gluesql-core 0.21" },
+    { crate = "ordered-float@4.6.0", reason = "gluesql-core 0.21" },
+    { crate = "heck@0.4.1", reason = "strum_macros 0.25 via gluesql-core 0.21" },
+    { crate = "rand@0.8.8", reason = "gluesql-core 0.21, rust_decimal and oauth2 5" },
+    { crate = "rand_chacha@0.3.1", reason = "rand 0.8 (gluesql-core, oauth2)" },
+    { crate = "rand_core@0.6.4", reason = "rand 0.8 and im 15 (gluesql-core)" },
+    { crate = "rand_xoshiro@0.6.0", reason = "im 15 via gluesql-core 0.21" },
+    { crate = "thiserror@1.0.69", reason = "gluesql-core 0.21, oauth2 5 and sysctl" },
+    { crate = "thiserror-impl@1.0.69", reason = "thiserror 1 (gluesql-core, oauth2, sysctl)" },
+    { crate = "digest@0.10.7", reason = "md-5 0.10 (gluesql-core) and sha2 0.10 (oauth2)" },
+    { crate = "block-buffer@0.10.4", reason = "digest 0.10 (md-5, sha2 0.10)" },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10 (md-5, sha2 0.10)" },
+
+    # TurboMCP 3's auth, rate limits, telemetry and transports.
+    { crate = "sha2@0.10.9", reason = "oauth2 5 via turbomcp-auth" },
+    { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 via oauth2" },
+    { crate = "base64@0.22.1", reason = "oauth2 5 and metrics-exporter-prometheus via turbomcp" },
+    { crate = "getrandom@0.2.17", reason = "oauth2 5 and ring" },
+    { crate = "getrandom@0.3.4", reason = "governor (turbomcp), jsonschema 0.64 and tokenizers" },
+    { crate = "r-efi@5.3.0", reason = "getrandom 0.3" },
+    { crate = "rand@0.9.5", reason = "governor and metrics-util (turbomcp), opentelemetry_sdk, tantivy-columnar and tokenizers" },
+    { crate = "rand_core@0.9.5", reason = "rand 0.9" },
+    { crate = "hashbrown@0.16.1", reason = "governor and metrics-util via turbomcp" },
+    { crate = "hashbrown@0.14.5", reason = "dashmap 6 via turbomcp" },
+    { crate = "sketches-ddsketch@0.3.2", reason = "metrics-util via turbomcp-telemetry" },
+    { crate = "tower-http@0.6.11", reason = "reqwest 0.13 (turbomcp-server is on 0.7)" },
+    { crate = "untrusted@0.7.1", reason = "aws-lc-rs via rustls (turbomcp)" },
+
+    # Search (tantivy) and the vector plugin (tokenizers, hnsw_rs, mmap-rs,
+    # cached, indicatif).
+    { crate = "itertools@0.14.0", reason = "tantivy and tokenizers" },
+    { crate = "base64@0.13.1", reason = "spm_precompiled via tokenizers (vector plugin)" },
+    { crate = "nix@0.30.1", reason = "mmap-rs via hnsw_rs (vector plugin); turbomcp-transport is on 0.32" },
+    { crate = "hashbrown@0.15.5", reason = "hnsw_rs, cached, petgraph and rkyv" },
+    { crate = "foldhash@0.1.5", reason = "hashbrown 0.15" },
+    { crate = "darling@0.20.11", reason = "cached_proc_macro and derive_builder_core (vector plugin)" },
+    { crate = "darling_core@0.20.11", reason = "darling 0.20" },
+    { crate = "darling_macro@0.20.11", reason = "darling 0.20" },
+    { crate = "syn@2.0.119", reason = "most derive macros (async-stream, axum, darling 0.20, derive_builder) are still on syn 2" },
+
+    # Windows bindings, which each crate pins to the generation it was built
+    # against.
+    { crate = "windows-sys@0.59.0", reason = "console (vector plugin) and fs4 (tantivy)" },
+    { crate = "windows-sys@0.61.2", reason = "errno, mio, rustix, quinn-udp and others" },
+    { crate = "windows-link@0.2.1", reason = "chrono, jiff, parking_lot_core and windows-sys 0.61" },
+    { crate = "windows-targets@0.48.5", reason = "windows 0.48" },
+    { crate = "windows_aarch64_gnullvm@0.48.5", reason = "windows-targets 0.48" },
+    { crate = "windows_aarch64_msvc@0.48.5", reason = "windows-targets 0.48" },
+    { crate = "windows_i686_gnu@0.48.5", reason = "windows-targets 0.48" },
+    { crate = "windows_i686_msvc@0.48.5", reason = "windows-targets 0.48" },
+    { crate = "windows_x86_64_gnu@0.48.5", reason = "windows-targets 0.48" },
+    { crate = "windows_x86_64_gnullvm@0.48.5", reason = "windows-targets 0.48" },
+    { crate = "windows_x86_64_msvc@0.48.5", reason = "windows-targets 0.48" },
+]
 
 [sources]
 unknown-registry = "deny"
