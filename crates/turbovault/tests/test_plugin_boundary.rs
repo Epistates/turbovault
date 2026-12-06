@@ -1252,24 +1252,38 @@ async fn a_plugin_is_told_about_edits_made_outside_the_host() {
 
     std::fs::write(harness._temp.path().join("theirs.md"), "# Theirs\n").expect("external write");
     std::fs::remove_file(harness._temp.path().join("ours.md")).expect("external delete");
-    // Past the reconcile debounce, which is the bound the host promises.
-    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
 
     // Any gated tool call is enough to advance the feed; a plugin's own tool
     // call is gated too, precisely so a plugin that never calls a host tool
-    // still keeps up.
-    let seen = structured(
-        harness
-            .call("probe_feed", serde_json::json!({}))
-            .await
-            .expect("drain again"),
-    );
-    let events: Vec<&str> = seen["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
+    // still keeps up. The gate looks at most every 500ms or 20 times its last
+    // pass, whichever is longer, so on a slow machine one call can land inside
+    // the debounce; keep calling, up to a bound well past it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut events: Vec<String> = Vec::new();
+    loop {
+        let seen = structured(
+            harness
+                .call("probe_feed", serde_json::json!({}))
+                .await
+                .expect("drain again"),
+        );
+        events.extend(
+            seen["events"]
+                .as_array()
+                .expect("events array")
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned),
+        );
+        let both = ["modified theirs.md", "deleted ours.md"]
+            .iter()
+            .all(|wanted| events.iter().any(|event| event == wanted));
+        if both || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let events: Vec<&str> = events.iter().map(String::as_str).collect();
     assert!(
         events.contains(&"modified theirs.md"),
         "a note created outside the host must reach the feed: {events:?}"
