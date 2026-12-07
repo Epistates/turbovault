@@ -367,6 +367,24 @@ mod tests {
         assert!(canvas.problems().is_empty(), "{:?}", canvas.problems());
     }
 
+    /// RUSTSEC-2026-0650 through a canvas: an unknown field is kept as a
+    /// `Value`, and before serde_json 1.0.157 JSON nested in
+    /// `$serde_json::private::RawValue` strings passed its nesting limit and
+    /// overflowed the stack.
+    #[test]
+    fn nested_raw_values_in_a_canvas_are_refused() {
+        let mut nested = "1".to_string();
+        for _ in 0..100 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let canvas = format!(r#"{{"nodes":[],"edges":[],"plugin":{nested}}}"#);
+        let err = parse_canvas(&canvas).unwrap_err();
+        assert!(err.contains("RawValue"), "{err}");
+    }
+
     #[test]
     fn writes_back_what_it_read() {
         let canvas = parse_canvas(SAMPLE).unwrap();

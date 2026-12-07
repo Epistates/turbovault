@@ -1,12 +1,14 @@
-//! A client's message is untrusted input, and a stack overflow aborts the
-//! whole server. serde_json holds parsing to 128 levels of nesting, but
-//! before 1.0.157 a message could nest JSON inside
-//! `$serde_json::private::RawValue` strings and pass that limit
+//! A client's message and a vault's notes are untrusted input, and a stack
+//! overflow aborts the whole server. serde_json holds parsing to 128 levels
+//! of nesting, but before 1.0.157 JSON nested inside
+//! `$serde_json::private::RawValue` strings passed that limit
 //! (RUSTSEC-2026-0650). TurboMCP turns on serde_json's `raw_value` feature,
-//! so every TurboVault build parsed those strings. The real binary, spawned
-//! over stdio, must answer the next request after such a message.
+//! so every TurboVault build parsed those strings, in messages and, through
+//! `Value`, in frontmatter. The real binary, spawned over stdio, must start
+//! and answer.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -26,13 +28,34 @@ fn nested_raw_value(layers: usize) -> String {
     nested
 }
 
-#[test]
-fn a_deeply_nested_raw_value_does_not_crash_the_server() {
-    let vault = TempDir::new().unwrap();
+/// A note whose frontmatter holds the payload as a YAML block mapping, its
+/// brackets written as YAML escapes so the parser's depth check can't see
+/// them.
+fn nested_raw_value_note(layers: usize) -> String {
+    // The JSON text the top key's string holds.
+    let text = format!(
+        "{}{}{}",
+        "[".repeat(120),
+        nested_raw_value(layers - 1),
+        "]".repeat(120)
+    );
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('[', "\\x5b")
+        .replace(']', "\\x5d")
+        .replace('{', "\\x7b")
+        .replace('}', "\\x7d");
+    format!("---\nk:\n  \"$serde_json::private::RawValue\": \"{escaped}\"\n---\n# Note\n")
+}
+
+/// Starts the server on `vault`, sends `first` (if any) and then
+/// `initialize`, and returns the answer to `initialize`.
+fn initialize_after(vault: &Path, first: Option<String>) -> serde_json::Value {
     let cache = TempDir::new().unwrap();
     let mut server = Command::new(env!("CARGO_BIN_EXE_turbovault"))
         .arg("--vault")
-        .arg(vault.path())
+        .arg(vault)
         .arg("--init")
         // Keep the spawned server's vault registry out of the user's cache.
         .env("XDG_CACHE_HOME", cache.path())
@@ -43,12 +66,9 @@ fn a_deeply_nested_raw_value_does_not_crash_the_server() {
         .expect("spawn the server");
 
     let mut stdin = server.stdin.take().unwrap();
-    writeln!(
-        stdin,
-        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}}"#,
-        nested_raw_value(100)
-    )
-    .unwrap();
+    if let Some(first) = first {
+        writeln!(stdin, "{first}").unwrap();
+    }
     writeln!(
         stdin,
         r#"{{"jsonrpc":"2.0","id":2,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"untrusted-json","version":"0"}}}}}}"#
@@ -86,6 +106,30 @@ fn a_deeply_nested_raw_value_does_not_crash_the_server() {
         }
     };
     let _ = server.kill();
+    answered
+}
+
+#[test]
+fn a_deeply_nested_raw_value_does_not_crash_the_server() {
+    let vault = TempDir::new().unwrap();
+    let message = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}}"#,
+        nested_raw_value(100)
+    );
+    let answered = initialize_after(vault.path(), Some(message));
+    assert!(
+        answered["result"]["serverInfo"].is_object(),
+        "initialize failed: {answered}"
+    );
+}
+
+/// Every note is parsed at startup, so a note like this one kept the server
+/// from starting for as long as it was in the vault.
+#[test]
+fn a_note_with_deeply_nested_raw_values_does_not_crash_the_server() {
+    let vault = TempDir::new().unwrap();
+    std::fs::write(vault.path().join("Crafted.md"), nested_raw_value_note(100)).unwrap();
+    let answered = initialize_after(vault.path(), None);
     assert!(
         answered["result"]["serverInfo"].is_object(),
         "initialize failed: {answered}"
