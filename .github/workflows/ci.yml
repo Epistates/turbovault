@@ -1,10 +1,11 @@
 name: CI
 
 on:
+  # release/X.Y holds a released line's patch releases.
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   # New advisories are published against code that has not changed, so a job
   # that only runs on push and pull_request reports "green" on a main nobody
   # has audited in weeks. Monday morning, UTC.
@@ -60,7 +61,7 @@ jobs:
 
       # A declared dependency nothing uses is still compiled, audited and
       # published as a requirement. Fails on any, per crate.
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-machete@0.9.2
 
@@ -182,7 +183,7 @@ jobs:
         with:
           key: feature-powerset
 
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-hack@0.6.46
 
@@ -204,7 +205,7 @@ jobs:
         with:
           key: coverage
 
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov@0.9.1
 
@@ -234,14 +235,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.20.2
       # Unmaintained and unsound crates fail the job too. The ones only an
       # upstream release can remove are listed, each with its reason, in
       # .cargo/audit.toml and deny.toml.
+      # The fuzz targets lock their own dependencies, so a yanked or
+      # vulnerable crate there needs its own check.
       - name: Run security audit
-        run: cargo audit --deny warnings
+        run: |
+          cargo audit --deny warnings
+          cargo audit --deny warnings --file fuzz/Cargo.lock
       - name: Run cargo-deny (advisories, licenses, bans, sources)
         run: cargo deny check
 
@@ -281,7 +286,7 @@ jobs:
         with:
           key: semver
 
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-semver-checks@0.51.0
 

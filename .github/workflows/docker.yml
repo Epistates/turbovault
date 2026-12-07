@@ -4,10 +4,11 @@ name: Docker
 # the image is built from changes, since a cold image build compiles the
 # whole release feature set; main and the nightly run cover the rest.
 on:
+  # release/X.Y holds a released line's patch releases.
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
     paths:
       - Dockerfile
       - .dockerignore

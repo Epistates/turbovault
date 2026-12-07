@@ -11,8 +11,11 @@ updates:
     cooldown:
       default-days: 7
 
+  # The fuzz targets are outside the workspace, with a lockfile of their own.
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/fuzz"
     schedule:
       interval: "weekly"
     groups:
@@ -20,6 +23,11 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # turbovault-sql edits the queries GlueSQL parses, so sqlparser has to
+      # be the version gluesql-core uses (see crates/turbovault-sql/Cargo.toml).
+      # It moves when GlueSQL does.
+      - dependency-name: "sqlparser"
 
   # The digest-pinned base images in Dockerfile.
   - package-ecosystem: "docker"
