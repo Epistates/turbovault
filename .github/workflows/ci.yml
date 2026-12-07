@@ -1,10 +1,11 @@
 name: CI
 
 on:
+  # release/X.Y holds a released line's patch releases.
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   # New advisories are published against code that has not changed, so a job
   # that only runs on push and pull_request reports "green" on a main nobody
   # has audited in weeks. Monday morning, UTC.
