@@ -4,8 +4,8 @@
 //! TCP: a cross-origin `fetch` POST, which needs no preflight, puts an HTTP
 //! request on the wire; its header lines failed to parse and were skipped,
 //! and each line of its body ran as a JSON-RPC request. The page can't read
-//! the reply, but a delete needs none. TurboVault's TCP loop now refuses a
-//! connection that does not open with JSON.
+//! the reply, but a delete needs none. A connection whose first line isn't
+//! JSON is now closed before anything runs.
 //!
 //! WebSocket: any page served from localhost was admitted, and a page can
 //! read what a WebSocket sends back. Only configured origins are now.
@@ -65,10 +65,15 @@ const MESSAGES: [&str; 4] = [
 async fn serve_tcp(server: ObsidianMcpServer) -> u16 {
     let port = free_port();
     tokio::spawn(async move {
-        let config = turbomcp::ServerConfig::builder()
-            .protocol(turbomcp::ProtocolConfig::multi_version())
-            .build();
-        let _ = turbovault::tcp::serve(server, &format!("127.0.0.1:{port}"), config).await;
+        use turbomcp::McpServerExt;
+
+        // Served the way the CLI serves it.
+        let _ = server
+            .builder()
+            .with_protocol(turbomcp::ProtocolConfig::multi_version())
+            .transport(turbomcp::Transport::tcp(format!("127.0.0.1:{port}")))
+            .serve()
+            .await;
     });
     tokio::task::spawn_blocking(move || wait_for_listener(port))
         .await
