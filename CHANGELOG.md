@@ -19,7 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **`serde_json` 1.0.157**, for [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649). serde_json holds parsing to 128 levels of nesting, but a message could nest JSON inside `$serde_json::private::RawValue` strings and pass that limit, and the stack overflow aborted the server. TurboMCP turns on the `raw_value` feature that reads those strings, so any client that could send TurboVault a message could stop it. A test now sends the advisory's message to the real server and checks that it answers the next request. The second advisory (a `RawValue` read from a `Map` could hold more than one JSON value) isn't known to reach TurboVault: neither TurboVault nor TurboMCP reads a `RawValue` from a `Map`.
+- **`serde_json` 1.0.157**, for [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649). serde_json holds parsing to 128 levels of nesting, but JSON nested inside `$serde_json::private::RawValue` strings passed that limit, and the stack overflow aborted the server. TurboMCP turns on the `raw_value` feature that reads those strings, so TurboVault 4.0.0 to 4.2.0 are all affected, in three ways:
+  - **A client message.** Any client that can send the server a message can stop it, on every transport. Over stdio that's the client that started it; over HTTP, WebSocket, TCP or a Unix socket it's anyone who can connect (and, on HTTP with auth, authenticate).
+  - **A note's frontmatter.** `Value` follows the same key from YAML, and the frontmatter depth check counts only brackets written as brackets, so a note whose frontmatter writes them as YAML escapes crashed the server whenever it read the note, including at startup. While such a note was in the vault the server couldn't start. Anyone who can put a note in the vault (a shared or synced folder, a cloned repository) could do this.
+  - **A canvas or the periodic notes settings.** Both are JSON files in the vault, read into JSON values (a canvas keeps the fields it doesn't know that way), so a crafted `.canvas` file or `.obsidian` settings file crashed the server when a tool read it.
+
+  The crash can't read or change a note. Tests now send the payload to the real server as a message and as a note, and parse it as a canvas and as frontmatter. Each crashed before this release. The second advisory (a `RawValue` read from a `Map` could hold more than one JSON value) isn't known to reach TurboVault: neither TurboVault nor TurboMCP reads a `RawValue` from a `Map`.
 
 ## [4.2.0] - 2026-11-30
 
