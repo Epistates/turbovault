@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.1] - 2026-12-07
+
+A client message or a crafted note could crash the server. This release fixes that, and changes nothing else.
+
+### Security
+
+- **`serde_json` 1.0.157**, for [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649). serde_json holds parsing to 128 levels of nesting, but JSON nested inside `$serde_json::private::RawValue` strings passed that limit, and the stack overflow aborted the server. TurboMCP turns on the `raw_value` feature that reads those strings, so TurboVault 4.0.0 to 4.2.0 are all affected, in three ways:
+  - **A client message.** Any client that can send the server a message can stop it, on every transport. Over stdio that's the client that started it; over HTTP, WebSocket, TCP or a Unix socket it's anyone who can connect (and, on HTTP with auth, authenticate).
+  - **A note's frontmatter.** `Value` follows the same key from YAML, and the frontmatter depth check counts only brackets written as brackets, so a note whose frontmatter writes them as YAML escapes crashed the server whenever it read the note, including at startup. While such a note was in the vault the server couldn't start. Anyone who can put a note in the vault (a shared or synced folder, a cloned repository) could do this.
+  - **A canvas or the periodic notes settings.** Both are JSON files in the vault, read into JSON values (a canvas keeps the fields it doesn't know that way), so a crafted `.canvas` file or `.obsidian` settings file crashed the server when a tool read it.
+
+  The crash can't read or change a note. Tests now send the payload to the real server as a message and as a note, and parse it as a canvas and as frontmatter. Each crashed before this release. The second advisory (a `RawValue` read from a `Map` could hold more than one JSON value) isn't known to reach TurboVault: neither TurboVault nor TurboMCP reads a `RawValue` from a `Map`.
+- **`pin-project-lite` 0.2.19.** 4.2.0 locked 0.2.18, which is now yanked along with every earlier release, because they accepted code that broke Rust's drop guarantee. Everything TurboVault builds with compiles under 0.2.19, which refuses that code, so nothing changes at run time; the yanked crate is just gone from the lockfile.
+
+Every crate moves to 4.2.1 with the workspace; turbovault-vector, turbovault-plugin-vector and turbovault-plugin-api are unchanged. A Rust project that depends on the TurboVault crates picks up serde_json 1.0.157 with `cargo update -p serde_json`, without this release.
+
 ## [4.2.0] - 2026-11-30
 
 Writes hold to the text they read, deletes and moves keep links intact by default, search ranks by relevance, a Git-backed vault honors its settings and can undo, and a vault can be kept as a knowledge base: `.turbovault.yaml` with immutable source folders and a conventions note, a lint in `validate_vault`, four prompts, and OKF 0.3. The server is also harder to misuse: reads and writes stay inside the vault, its audit trail and credentials are private to their owner, any vault content or query gets an answer within set limits, a browser page reaches it only from an origin you list, and more calls ask before they replace or remove a note. Some of these change what existing callers see. Each is under Changed with the way to get the old behavior back, and two output fields are deprecated for 5.0. A vault with a note the Markdown parser fails on now opens without that note and reports it, and the Docker image moves to Debian 13. Every crate moves to 4.2.0 with the workspace, turbovault-vector and turbovault-plugin-vector move to 0.2.0, and turbovault-plugin-api is unchanged.
