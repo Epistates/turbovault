@@ -240,8 +240,12 @@ jobs:
       # Unmaintained and unsound crates fail the job too. The ones only an
       # upstream release can remove are listed, each with its reason, in
       # .cargo/audit.toml and deny.toml.
+      # The fuzz targets lock their own dependencies, so a yanked or
+      # vulnerable crate there needs its own check.
       - name: Run security audit
-        run: cargo audit --deny warnings
+        run: |
+          cargo audit --deny warnings
+          cargo audit --deny warnings --file fuzz/Cargo.lock
       - name: Run cargo-deny (advisories, licenses, bans, sources)
         run: cargo deny check
 
