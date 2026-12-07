@@ -466,12 +466,14 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let addr = format!("{}:{}", args.host, args.port);
             tracing::info!("Running TCP server on {}", addr);
             tracing::info!("Output format: {:?}", output_format);
-            // TurboVault's own accept loop, which refuses a web page's
-            // request before any of it is read as a message.
-            let config = turbomcp_server::ServerConfig::builder()
-                .protocol(ProtocolConfig::multi_version())
-                .build();
-            crate::tcp::serve(server, &addr, config).await?;
+            // TurboMCP closes a connection whose first line isn't JSON, so a
+            // web page's request is refused before any of it runs.
+            server
+                .builder()
+                .with_protocol(ProtocolConfig::multi_version())
+                .transport(turbomcp::Transport::tcp(&addr))
+                .serve()
+                .await?;
         }
         #[cfg(feature = "unix")]
         "unix" => {

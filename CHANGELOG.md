@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Dependencies are current.** `query_frontmatter_sql` and `inspect_frontmatter` run on GlueSQL 0.21 (was 0.20), and the vector plugin on model2vec-rs 0.6. Every other dependency takes its latest compatible release, and the Docker image builds with Rust 1.100.1. `sqlparser` stays at 0.52, the version GlueSQL parses with, because the SQL limits rewrite the statements GlueSQL parses.
+- **The TCP transport is TurboMCP's own server again.** TurboVault served TCP with its own accept loop, because TurboMCP's ran each line of a web page's request body as a message; TurboMCP 3.7.2 makes the same check. A connection whose first line isn't valid JSON is closed unanswered (TurboVault's loop looked only at the first character), a client turned away at the connection limit gets a JSON-RPC error instead of a closed socket, and Ctrl-C stops the server cleanly.
+
+### Deprecated
+
+- **`turbovault::tcp::serve` and `turbovault::tcp::opens_with_json`.** Serve TCP with `ObsidianMcpServer::builder()` and `turbomcp::Transport::tcp`, as the CLI does; `serve` now calls TurboMCP's TCP server. Both are removed in 5.0.
 
 ## [4.2.0] - 2026-11-30
 
