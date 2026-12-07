@@ -662,7 +662,7 @@ jobs:
           sbom-path: final-release/turbovault-${{ env.RELEASE_TAG }}.cdx.json
 
       - name: Create Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           # Verify checked that the tag exists and is the commit built, so this
           # never creates a tag.
