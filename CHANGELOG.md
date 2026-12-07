@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`turbovault::tcp::serve` and `turbovault::tcp::opens_with_json`.** Serve TCP with `ObsidianMcpServer::builder()` and `turbomcp::Transport::tcp`, as the CLI does; `serve` now calls TurboMCP's TCP server. Both are removed in 5.0.
 
+## [4.2.1] - 2026-12-07
+
+A client message or a crafted note could crash the server. This release fixes that, and changes nothing else.
+
 ### Security
 
 - **`serde_json` 1.0.157**, for [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649). serde_json holds parsing to 128 levels of nesting, but JSON nested inside `$serde_json::private::RawValue` strings passed that limit, and the stack overflow aborted the server. TurboMCP turns on the `raw_value` feature that reads those strings, so TurboVault 4.0.0 to 4.2.0 are all affected, in three ways:
@@ -25,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **A canvas or the periodic notes settings.** Both are JSON files in the vault, read into JSON values (a canvas keeps the fields it doesn't know that way), so a crafted `.canvas` file or `.obsidian` settings file crashed the server when a tool read it.
 
   The crash can't read or change a note. Tests now send the payload to the real server as a message and as a note, and parse it as a canvas and as frontmatter. Each crashed before this release. The second advisory (a `RawValue` read from a `Map` could hold more than one JSON value) isn't known to reach TurboVault: neither TurboVault nor TurboMCP reads a `RawValue` from a `Map`.
+- **`pin-project-lite` 0.2.19.** 4.2.0 locked 0.2.18, which is now yanked along with every earlier release, because they accepted code that broke Rust's drop guarantee. Everything TurboVault builds with compiles under 0.2.19, which refuses that code, so nothing changes at run time; the yanked crate is just gone from the lockfile.
+
+Every crate moves to 4.2.1 with the workspace; turbovault-vector, turbovault-plugin-vector and turbovault-plugin-api are unchanged. A Rust project that depends on the TurboVault crates picks up serde_json 1.0.157 with `cargo update -p serde_json`, without this release.
 
 ## [4.2.0] - 2026-11-30
 
