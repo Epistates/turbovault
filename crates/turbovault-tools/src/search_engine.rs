@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tantivy::collector::sort_key::{SortBySimilarityScore, SortByString};
+use tantivy::collector::sort_key::SortBySimilarityScore;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::{Directory, INDEX_WRITER_LOCK};
 use tantivy::query::{
@@ -78,6 +78,7 @@ use turbovault_vault::VaultManager;
 
 use crate::plain_text::note_text;
 use crate::search_directory::CacheDirectory;
+use crate::search_order::{PathKey, SortByPath};
 use crate::tokenizer;
 
 /// Search result metadata for LLM consumption
@@ -1206,7 +1207,7 @@ impl SearchEngine {
             });
         }
         let page = TopDocs::with_limit(limit).and_offset(query.offset);
-        let by_path = (SortByString::for_field(PATH_FIELD), Order::Asc);
+        let by_path = (SortByPath::for_field(PATH_FIELD), Order::Asc);
         if wanted.is_some() && !phrase.is_empty() {
             // The page and the window past it, ranked without the phrase,
             // then rescored with it. The phrase matches no note the rest
@@ -1462,9 +1463,9 @@ impl Parsed {
 fn rescore(
     searcher: &Searcher,
     phrase: &[Box<dyn Query>],
-    candidates: Vec<((Score, Option<String>), DocAddress)>,
-) -> tantivy::Result<Vec<(Score, Option<String>, DocAddress)>> {
-    let mut by_segment: BTreeMap<u32, Vec<(Score, Option<String>, DocAddress)>> = BTreeMap::new();
+    candidates: Vec<((Score, Option<PathKey>), DocAddress)>,
+) -> tantivy::Result<Vec<(Score, Option<PathKey>, DocAddress)>> {
+    let mut by_segment: BTreeMap<u32, Vec<(Score, Option<PathKey>, DocAddress)>> = BTreeMap::new();
     for ((score, path), address) in candidates {
         by_segment
             .entry(address.segment_ord)

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Dependencies are current.** `query_frontmatter_sql` and `inspect_frontmatter` run on GlueSQL 0.21 (was 0.20), and the vector plugin on model2vec-rs 0.6. Every other dependency takes its latest compatible release, and the Docker image builds with Rust 1.100.1. `sqlparser` stays at 0.52, the version GlueSQL parses with, because the SQL limits rewrite the statements GlueSQL parses.
+- **Search no longer reads a path for every hit it ranks.** Hits with equal scores are ordered by path, and tantivy looked up the path of each segment's best hits one by one before merging them, a cost that grew with the number of index segments (2-12 ms a search on a 10,000-note index with many segments). A path is now read only when two hits from different segments tie. The order is unchanged.
 
 ## [4.2.0] - 2026-11-30
 

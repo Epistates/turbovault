@@ -185,6 +185,7 @@ mod read_modify_write;
 pub mod relationship_tools;
 mod search_directory;
 pub mod search_engine;
+mod search_order;
 pub mod search_tools;
 pub mod similarity_engine;
 pub mod task_query;
