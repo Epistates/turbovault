@@ -509,6 +509,44 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 
+    /// RUSTSEC-2026-0650 through a note. serde_json's `Value` parses the
+    /// string under a `$serde_json::private::RawValue` key as JSON, whatever
+    /// format it came from, and before serde_json 1.0.157 each such string
+    /// started a fresh nesting limit, so strings nested in strings overflowed
+    /// the stack. The brackets are YAML escapes, which [`flow_depth`] doesn't
+    /// count, so only serde_json can refuse this.
+    #[test]
+    fn nested_raw_values_in_frontmatter_are_refused() {
+        let yaml = nested_raw_value_frontmatter(100);
+        assert!(yaml.len() <= MAX_FRONTMATTER_BYTES);
+        assert!(flow_depth(&yaml) <= MAX_FRONTMATTER_DEPTH);
+        let err = parse_frontmatter_yaml::<Value>(&yaml).unwrap_err();
+        assert!(err.contains("RawValue"), "{err}");
+    }
+
+    /// Frontmatter whose `k` holds the RUSTSEC-2026-0650 payload: `layers`
+    /// strings, each holding 120 levels of arrays around the next.
+    fn nested_raw_value_frontmatter(layers: usize) -> String {
+        let mut nested = "1".to_string();
+        for layer in 0..layers {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120));
+            if layer + 1 == layers {
+                nested = text;
+                break;
+            }
+            let text = text.replace('\\', "\\u005c").replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let escaped = nested
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('[', "\\x5b")
+            .replace(']', "\\x5d")
+            .replace('{', "\\x7b")
+            .replace('}', "\\x7d");
+        format!("k:\n  \"$serde_json::private::RawValue\": \"{escaped}\"\n")
+    }
+
     #[test]
     fn nesting_at_the_limit_still_parses() {
         let yaml = format!(
