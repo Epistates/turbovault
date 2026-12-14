@@ -479,6 +479,7 @@ pub enum CalloutType {
 
 /// A callout block in vault content
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Callout {
     /// The callout's type, from `[!type]`.
     pub type_: CalloutType,
@@ -508,6 +509,30 @@ pub struct Callout {
     /// Optional theme metadata after the first pipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
+}
+
+impl Callout {
+    /// A callout of `type_`, spelled `identifier` in its `[!identifier]`
+    /// header, at `position`: no title, body, fold marker or metadata yet.
+    pub fn new(
+        type_: CalloutType,
+        identifier: impl Into<String>,
+        position: SourcePosition,
+    ) -> Self {
+        Self {
+            type_,
+            title: None,
+            content: String::new(),
+            position,
+            is_foldable: false,
+            body_position: SourcePosition::default(),
+            quote_depth: 0,
+            body_omitted: false,
+            initially_expanded: None,
+            identifier: identifier.into(),
+            metadata: None,
+        }
+    }
 }
 
 /// A block in vault content (Obsidian block reference with ^id)

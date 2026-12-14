@@ -1165,23 +1165,22 @@ impl<'a> ParseEngine<'a> {
             quote.start
         };
 
-        Some(Callout {
-            type_: parse_callout_type(header.type_),
-            title: (!header.title.is_empty()).then(|| header.title.to_string()),
-            content: String::new(),
-            body_position: SourcePosition::from_offset_indexed(
-                &self.index,
-                header_end,
-                quote.end.saturating_sub(header_end),
-            ),
-            body_omitted: false,
-            quote_depth: depth,
-            position: SourcePosition::from_offset_indexed(&self.index, start, header_end - start),
-            is_foldable: header.foldable,
-            initially_expanded: header.expanded,
-            metadata: header.metadata.map(str::to_owned),
-            identifier: header.type_.to_owned(),
-        })
+        let mut callout = Callout::new(
+            parse_callout_type(header.type_),
+            header.type_,
+            SourcePosition::from_offset_indexed(&self.index, start, header_end - start),
+        );
+        callout.title = (!header.title.is_empty()).then(|| header.title.to_string());
+        callout.body_position = SourcePosition::from_offset_indexed(
+            &self.index,
+            header_end,
+            quote.end.saturating_sub(header_end),
+        );
+        callout.quote_depth = depth;
+        callout.is_foldable = header.foldable;
+        callout.initially_expanded = header.expanded;
+        callout.metadata = header.metadata.map(str::to_owned);
+        Some(callout)
     }
 
     /// The task the list item at `item_start` is, when it opens with a

@@ -34,6 +34,7 @@ use turbovault_git::{CommitHook, CommitLocks, VaultRepo};
 /// NOT `Clone`: [`Self::error`] carries a typed [`Error`], which is not
 /// clonable (it wraps `io::Error`). Clone the individual fields instead.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct ApplyOutcome {
     /// `(vault-relative path, present-after-apply)` for every path that
     /// actually landed — feeds the manager's link-graph + file-cache update

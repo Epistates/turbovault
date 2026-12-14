@@ -551,6 +551,7 @@ pub struct OperationReport {
 
 /// What a batch did, one compact [`OperationReport`] per operation.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[non_exhaustive]
 pub struct BatchReport {
     /// Commit containing the operations, when written through Git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -585,6 +586,27 @@ pub struct BatchReport {
     pub transaction_id: String,
     /// Execution duration in milliseconds.
     pub duration_ms: u64,
+}
+
+impl BatchReport {
+    /// The report of a batch of `total` operations before any has run:
+    /// nothing executed, no records, errors or commit yet.
+    pub fn new(transaction_id: impl Into<String>, total: usize) -> Self {
+        Self {
+            commit: None,
+            recovery_pending: false,
+            success: false,
+            executed: 0,
+            total,
+            failed_at: None,
+            partial: false,
+            changes: Vec::new(),
+            errors: Vec::new(),
+            records: Vec::new(),
+            transaction_id: transaction_id.into(),
+            duration_ms: 0,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -121,8 +121,8 @@ pub struct CanvasEdge {
     pub extra: Map<String, Value>,
 }
 
-/// A note or file a canvas points at: a file node, or a link written in a
-/// text node.
+/// A note or file a canvas points at: a file node, a link written in a
+/// text node, or a group's background image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanvasReference {
     /// A file node: `file` is a vault path, with its extension.
@@ -134,19 +134,20 @@ pub enum CanvasReference {
         /// The heading or block within the file, if any.
         subpath: Option<String>,
     },
-    /// A group background image, relative to the vault root.
-    Background {
-        /// The group node.
-        node_id: String,
-        /// The background image.
-        path: String,
-    },
     /// A wikilink, embed or Markdown link inside a text node.
     Text {
         /// The text node's id.
         node_id: String,
         /// The link, with its span in the node's text.
         link: turbovault_core::Link,
+    },
+    /// A group background image, relative to the vault root. Last, so
+    /// the variants 4.2 had keep their discriminants.
+    Background {
+        /// The group node.
+        node_id: String,
+        /// The background image.
+        path: String,
     },
 }
 

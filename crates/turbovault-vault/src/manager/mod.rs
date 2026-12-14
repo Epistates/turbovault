@@ -91,6 +91,7 @@ pub const PROTECTED_COMPONENTS: [&str; 1] = [".turbovault"];
 
 /// One note found by a vault scan, with the metadata the scan already read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScannedNote {
     /// Absolute path to the note.
     pub path: PathBuf,

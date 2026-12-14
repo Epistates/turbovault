@@ -1688,37 +1688,24 @@ struct RanBatch {
 impl RanBatch {
     /// A batch of `operations` before any of them has run.
     fn new(operations: &[BatchOperation]) -> Self {
-        Self {
-            report: BatchReport {
-                commit: None,
-                recovery_pending: false,
+        let mut report = BatchReport::new(uuid::Uuid::new_v4().to_string(), operations.len());
+        report.records = operations
+            .iter()
+            .enumerate()
+            .map(|(index, operation)| OperationReport {
+                operation_index: index,
+                kind: operation.kind().to_string(),
+                operation: describe_op(operation),
+                path: operation.target().to_string(),
+                status: OperationStatus::NotApplied,
                 success: false,
-                executed: 0,
-                total: operations.len(),
-                failed_at: None,
-                partial: false,
-                changes: Vec::new(),
-                errors: Vec::new(),
-                records: operations
-                    .iter()
-                    .enumerate()
-                    .map(|(index, operation)| OperationReport {
-                        operation_index: index,
-                        kind: operation.kind().to_string(),
-                        operation: describe_op(operation),
-                        path: operation.target().to_string(),
-                        status: OperationStatus::NotApplied,
-                        success: false,
-                        hash: None,
-                        links_updated: Vec::new(),
-                        affected_files: Vec::new(),
-                        error: None,
-                    })
-                    .collect(),
-                transaction_id: uuid::Uuid::new_v4().to_string(),
-                duration_ms: 0,
-            },
-        }
+                hash: None,
+                links_updated: Vec::new(),
+                affected_files: Vec::new(),
+                error: None,
+            })
+            .collect();
+        Self { report }
     }
 
     /// Record that the batch stopped on `error`, at operation `index` when

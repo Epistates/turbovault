@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 /// Errors from the git write substrate.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The vault root is not a git repository (feature is git-gated).
     #[error("not a git repository: {0}")]
