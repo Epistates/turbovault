@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+5.0 makes every write say what it did and refuse what it can't do safely: each tool result lists the writes it landed, plain-folder writes keep their undo data before they change a file, a Git commit that landed is reported as landed, and moves and batches check links before they write. Some refusals are new, and each is under Changed with what to do instead. The fields 4.2 deprecated are removed, and the Rust types these changes extend are marked `#[non_exhaustive]` so later additions don't break callers again; Removed and Changed list each break with how to update. Every crate moves to 5.0.0 with the workspace, turbovault-vector and turbovault-plugin-vector move to 0.2.1, and turbovault-plugin-api moves to 0.1.1.
+
 ### Added
 
 - **Write receipts.** Every manager write in a tool call is reported under `meta.writes`: transaction ID, Git commit, number of changed paths, whether it was partial, whether recovery is pending, direct audit durability and whether undo data was kept. An error result whose request still landed a change carries them in `_meta["io.turbovault/writes"]` and says so in its text. Batch reports gain `commit` and `recovery_pending`. In Rust, `ApplyOutcome` gains `transaction_id`, `audit_durable`, `undo_available` and `recovery_pending`, and `turbovault_git::Error` gains `Committed`.
 - **Parser views.** `turbovault-parser` exposes versioned `ParseReport` and `DestinationMap` views with source revisions, sections, block IDs, link destinations, editor positions, diagnostics, Dataview fields with typed literals (`FieldValue`), and image and PDF parameters. `EditorDocument` takes versioned UTF-16 edits and `visit_plain_text` renders block by block. See the [parser guide](crates/turbovault-parser/README.md).
+- **`NoteListing::revision`** in turbovault-plugin-api: the note's content revision when the host index already has it. `looks_unchanged_from` compares it too, so a plugin notices an edit that kept the size and modification time.
 - **Quote-preserving property edits.** Changing an existing YAML property keeps its quoting and comments where the edit is supported. New top-level keys are written as before.
 
 ### Changed
@@ -27,15 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Symlinked notes.** A note that is a symbolic link reads, copies and parses as in 4.2.1 when it leads to a regular file inside the vault and outside `.git`, `.obsidian`, `.turbovault` and `node_modules`. Any other link is refused with a message naming the note. Writes, deletes and moves act on the link, never on the file it points to. Writing onto a link to nothing replaces the link.
 - **Bounded undo reads.** Rollback previews and rollbacks refuse a note or snapshot over the read budget (128 MiB, or `max_file_size` if larger) with `FileTooLarge`, and change nothing. Plugin configuration files are read up to 1 MiB.
 - **SQL workers are always reaped.** A worker that times out or whose caller goes away is killed and waited for in the background.
-- **Rust API.** Code matching `CanvasReference` exhaustively must handle `Background`, and `Callout` struct literals need the new fields. Older serialized callouts load with defaults. These are breaking for Rust callers.
+- **Rust API (breaking).** `turbovault_git::Error`, `ApplyOutcome`, `ScannedNote`, `BatchReport` and `Callout` are `#[non_exhaustive]`: match `Error` with a wildcard arm, and build a `BatchReport` or `Callout` with the new `BatchReport::new` or `Callout::new` and set its fields. Code matching `CanvasReference` exhaustively must handle the new `Background` variant, declared last so `File` and `Text` keep their discriminants. Older serialized callouts and batch reports load with defaults.
 - **Serde floors.** The workspace requires serde 1.0.230 and serde_json 1.0.157, and both lockfiles are refreshed.
 - **Dependencies are current.** `query_frontmatter_sql` and `inspect_frontmatter` run on GlueSQL 0.21 (was 0.20), and the vector plugin on model2vec-rs 0.6. Every other dependency takes its latest compatible release, and the Docker image builds with Rust 1.100.1. `sqlparser` stays at 0.52, the version GlueSQL parses with, because the SQL limits rewrite the statements GlueSQL parses.
 - **The TCP transport is TurboMCP's own server again.** TurboVault served TCP with its own accept loop, because TurboMCP's ran each line of a web page's request body as a message; TurboMCP 3.7.2 makes the same check. A connection whose first line isn't valid JSON is closed unanswered (TurboVault's loop looked only at the first character), a client turned away at the connection limit gets a JSON-RPC error instead of a closed socket, and Ctrl-C stops the server cleanly.
 - **Search no longer reads a path for every hit it ranks.** Hits with equal scores are ordered by path, and tantivy looked up the path of each segment's best hits one by one before merging them, a cost that grew with the number of index segments (2-12 ms a search on a 10,000-note index with many segments). A path is now read only when two hits from different segments tie. The order is unchanged.
 
-### Deprecated
+### Removed
 
-- **`turbovault::tcp::serve` and `turbovault::tcp::opens_with_json`.** Serve TCP with `ObsidianMcpServer::builder()` and `turbomcp::Transport::tcp`, as the CLI does; `serve` now calls TurboMCP's TCP server. Both are removed in 5.0.
+The items 4.2 marked for removal in this major release:
+
+- **`batch_execute`'s top-level `changes` list.** Read `records`: each record's `operation` holds the same line, and its `status` says whether it landed. `BatchTools::batch_execute`'s `BatchResult` still has `changes`.
+- **`find_stale_notes`' quality score fields** (`overall_score`, `readability`, `structure`, `completeness`, `staleness`, `recommendations`). Call `note_quality` on the paths it returns. Each note carries its path, modified time and ages, and `compact` is still accepted but changes nothing, so a 4.x call keeps working.
+- **`turbovault::tcp`** (`serve` and `opens_with_json`). Serve TCP with `ObsidianMcpServer::builder()` and `turbomcp::Transport::tcp`, as the CLI does. The `tcp` feature stays for that.
+- **`turbovault_tools::QueryFilter`**, which `query_metadata` stopped using in 4.2.
 
 ## [4.2.1] - 2026-12-07
 

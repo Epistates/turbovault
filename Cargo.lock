@@ -5641,7 +5641,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5684,7 +5684,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-audit"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "chrono",
  "schemars 1.2.3",
@@ -5701,7 +5701,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-batch"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -5711,7 +5711,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-core"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "chrono",
  "libc",
@@ -5734,7 +5734,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-export"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -5744,7 +5744,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-git"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "criterion",
  "git2",
@@ -5756,7 +5756,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-graph"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "petgraph",
  "serde",
@@ -5767,7 +5767,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-parser"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "chrono",
  "percent-encoding",
@@ -5787,7 +5787,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -5800,7 +5800,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-plugin-vector"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -5814,7 +5814,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-sql"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "gluesql",
  "serde",
@@ -5829,7 +5829,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-tools"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "aho-corasick",
  "chrono",
@@ -5861,7 +5861,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-vault"
-version = "4.2.1"
+version = "5.0.0"
 dependencies = [
  "futures",
  "git2",
@@ -5886,7 +5886,7 @@ dependencies = [
 
 [[package]]
 name = "turbovault-vector"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bm25",
