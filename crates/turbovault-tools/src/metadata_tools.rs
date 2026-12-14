@@ -14,28 +14,6 @@ use turbovault_core::property_tags;
 use turbovault_parser::parse_tags;
 use turbovault_vault::VaultManager;
 
-/// Metadata query filter
-///
-/// `query_metadata` no longer produces or reads this type: it parses a
-/// pattern into one condition of its own, which can also compare dates and
-/// match list elements. The enum stays so code that names it still compiles.
-#[deprecated(note = "query_metadata parses its pattern internally; this type is unused")]
-#[derive(Debug, Clone)]
-pub enum QueryFilter {
-    /// The property equals the value.
-    Equals(String, Value),
-    /// The property is a number greater than this.
-    GreaterThan(String, f64),
-    /// The property is a number less than this.
-    LessThan(String, f64),
-    /// The property's text contains this.
-    Contains(String, String),
-    /// Every filter holds.
-    And(Vec<QueryFilter>),
-    /// Any filter holds.
-    Or(Vec<QueryFilter>),
-}
-
 /// One `query_metadata` condition: a property, how it is tested, and the
 /// value it is tested against.
 #[derive(Debug, Clone, PartialEq)]

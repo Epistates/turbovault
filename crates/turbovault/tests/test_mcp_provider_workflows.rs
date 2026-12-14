@@ -1684,25 +1684,18 @@ async fn okf_maintenance_grounding_visualization_and_staleness_are_public_workfl
     assert_eq!(stale["count"], 1);
     let stale_path = stale["data"][0]["path"].as_str().expect("stale-note path");
     assert!(!stale_path.starts_with(temp.path().to_str().unwrap()));
-    // Through 4.x each stale note keeps the quality score 4.1 returned,
-    // beside its ages.
+    // Since 5.0 a stale note carries only its ages; note_quality scores it.
     assert_eq!(
         fields(&stale),
         [
-            "completeness",
             "days_since_created",
             "days_since_modified",
             "modified",
-            "overall_score",
-            "path",
-            "readability",
-            "recommendations",
-            "staleness",
-            "structure"
+            "path"
         ]
     );
 
-    // compact leaves the deprecated score out.
+    // A 4.x call that still passes compact gets the same answer.
     let compact = call(
         &server,
         "find_stale_notes",

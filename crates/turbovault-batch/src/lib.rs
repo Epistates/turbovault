@@ -572,10 +572,6 @@ pub struct BatchReport {
     /// plain-folder vault does that: it applies operations in order and
     /// rolls nothing back. A Git-backed vault's batch is all or nothing.
     pub partial: bool,
-    /// Each operation that landed, in a line. Deprecated: read `records`,
-    /// whose `operation` holds the same line. Removed in 5.0.
-    #[schemars(extend("deprecated" = true))]
-    pub changes: Vec<String>,
     /// What went wrong, each naming the operation and path it is about.
     pub errors: Vec<String>,
     /// The operations that ran, in order: those that landed and the one
@@ -600,7 +596,6 @@ impl BatchReport {
             total,
             failed_at: None,
             partial: false,
-            changes: Vec::new(),
             errors: Vec::new(),
             records: Vec::new(),
             transaction_id: transaction_id.into(),

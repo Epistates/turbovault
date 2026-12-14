@@ -258,11 +258,10 @@ async fn batch_records_are_compact_and_carry_the_new_hash() {
         ]
     );
     assert_eq!(records[0]["operation"], "created big.md");
-    // The 4.1 fields stay through 4.x: `changes` lists what landed.
-    assert_eq!(
-        data["changes"],
-        serde_json::json!(["created big.md", "moved old.md -> archive/new.md"])
-    );
+    // The 4.x `changes` list is gone in 5.0: each record's `operation` says
+    // what landed.
+    assert!(data.get("changes").is_none(), "{data}");
+    assert_eq!(records[1]["operation"], "moved old.md -> archive/new.md");
     assert_eq!(records[1]["path"], "archive/new.md");
     assert_eq!(records[1]["links_updated"], serde_json::json!(["index.md"]));
 

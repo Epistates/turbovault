@@ -55,7 +55,12 @@ impl BatchTools {
             executed: report.executed,
             total: report.total,
             failed_at: report.failed_at,
-            changes: report.changes,
+            changes: report
+                .records
+                .iter()
+                .filter(|record| record.status == OperationStatus::Applied)
+                .map(|record| record.operation.clone())
+                .collect(),
             errors: report.errors,
             records,
             transaction_id: report.transaction_id,
@@ -1735,13 +1740,6 @@ impl RanBatch {
         self.report
             .records
             .retain(|record| record.status != OperationStatus::NotApplied);
-        self.report.changes = self
-            .report
-            .records
-            .iter()
-            .filter(|record| record.status == OperationStatus::Applied)
-            .map(|record| record.operation.clone())
-            .collect();
         self.report.duration_ms = started.elapsed().as_millis() as u64;
         self
     }

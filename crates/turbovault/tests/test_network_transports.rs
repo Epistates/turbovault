@@ -158,43 +158,6 @@ async fn tcp_serves_an_mcp_session() {
     assert_session_works(&client).await;
 }
 
-/// `turbovault::tcp::serve` is deprecated but kept through 4.x, so 4.2
-/// callers still get a working server.
-#[cfg(feature = "tcp")]
-#[tokio::test]
-#[allow(deprecated)]
-async fn deprecated_tcp_serve_still_serves_an_mcp_session() {
-    let (addr, stopped) = start_on_free_port(|port| {
-        let stopped: Stopped = Arc::default();
-        let record = stopped.clone();
-        let server = ObsidianMcpServer::new().expect("server");
-        tokio::spawn(async move {
-            let config = turbomcp::ServerConfig::builder()
-                .protocol(ProtocolConfig::multi_version())
-                .build();
-            let outcome =
-                turbovault::tcp::serve(server, &format!("127.0.0.1:{port}"), config).await;
-            let _ = record.set(match outcome {
-                Ok(()) => "serve() returned".to_string(),
-                Err(error) => format!("serve() failed: {error}"),
-            });
-        });
-        stopped
-    })
-    .await;
-
-    let client = connect_when_ready(&stopped, || {
-        let addr = addr.clone();
-        async move {
-            turbomcp_client::Client::connect_tcp(addr)
-                .await
-                .map_err(|e| e.to_string())
-        }
-    })
-    .await;
-    assert_session_works(&client).await;
-}
-
 #[cfg(feature = "websocket")]
 #[tokio::test]
 async fn websocket_serves_an_mcp_session() {
