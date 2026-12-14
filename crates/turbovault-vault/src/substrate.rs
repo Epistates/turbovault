@@ -626,13 +626,7 @@ impl DirectSubstrate {
             if !entries.is_empty() {
                 let _ = tokio::fs::remove_file(intent).await;
             }
-            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::concurrency_error(format!(
-                    "File changed during write at '{path}'. Read again."
-                ))
-            } else {
-                Error::io_at(path, e)
-            });
+            return Err(publish_error(change, path, e));
         }
         Ok(entries)
     }
@@ -996,8 +990,47 @@ fn git_err_to_core(e: turbovault_git::Error) -> Error {
     }
 }
 
+/// The error for a change that failed to publish. A delete whose file is
+/// gone is a missing file. A write or move keeps the I/O error with its
+/// path: there a not-found means a folder on the way couldn't be used (a
+/// file in place of a folder, which Windows reports as a missing path and
+/// Unix as not a directory), not that the note is missing.
+fn publish_error(change: &Change, path: &str, e: std::io::Error) -> Error {
+    match (change, e.kind()) {
+        (_, std::io::ErrorKind::AlreadyExists) => Error::concurrency_error(format!(
+            "File changed during write at '{path}'. Read again."
+        )),
+        (Change::Remove { .. }, _) => Error::io_at(path, e),
+        _ => Error::IoAt {
+            path: path.into(),
+            source: e,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_write_blocked_on_the_way_is_an_io_error_on_every_platform() {
+        let windows_style = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let write = Change::Upsert {
+            path: "blocker.md/child.md".into(),
+            content: b"x".to_vec(),
+        };
+        let error = super::publish_error(&write, "blocker.md/child.md", windows_style());
+        assert!(
+            error
+                .to_string()
+                .starts_with("I/O error on blocker.md/child.md:"),
+            "{error}"
+        );
+        let delete = Change::Remove {
+            path: "gone.md".into(),
+        };
+        let error = super::publish_error(&delete, "gone.md", windows_style());
+        assert!(matches!(error, Error::FileNotFound { .. }), "{error}");
+    }
     use super::*;
     use crate::edit::compute_hash;
     use tempfile::TempDir;
