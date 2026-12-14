@@ -5,9 +5,9 @@ use std::ops::Deref;
 
 use turbovault_parser::{Canvas, CanvasEdge, CanvasNode, CanvasReference};
 use turbovault_tools::CanvasTools;
-use turbovault_tools::bases::{BaseResult, query_base};
+use turbovault_tools::bases::{BaseResult, query_base_page};
 use turbovault_tools::periodic::{self, Period, PeriodicNote, get_periodic_note};
-use turbovault_tools::task_query::{Priority, TaskMatch, TaskQuery, TaskState, query_tasks};
+use turbovault_tools::task_query::{Priority, TaskMatch, TaskQuery, TaskState, query_task_page};
 
 use super::super::*;
 
@@ -156,11 +156,41 @@ impl ObsidianProvider {
         // node is read from the canvas's own folder first, as a note's is.
         let canvas_full = manager.vault_path().join(&path);
         let relative = |resolved: &PathBuf| manager.relative_path(resolved);
+        // A card names one file by its full vault path, matched without
+        // regard to case, as the backlink index and the move planner match
+        // it. No name, alias or suffix lookup: a card that points nowhere is
+        // shown unresolved rather than tied to a note that doesn't list it.
+        let card = |path: &str| -> Option<String> {
+            let wanted = path.trim_start_matches("./").replace('\\', "/");
+            if !std::path::Path::new(&wanted)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            graph
+                .resolve(path)
+                .map(relative)
+                .filter(|found| found.eq_ignore_ascii_case(&wanted))
+                .or_else(|| {
+                    manager
+                        .vault_path()
+                        .join(&wanted)
+                        .is_file()
+                        .then_some(wanted)
+                })
+        };
         let references = references
             .into_iter()
             .map(|reference| match reference {
+                CanvasReference::Background { node_id, path } => CanvasRef {
+                    resolved: card(&path),
+                    node_id,
+                    kind: "background",
+                    target: path,
+                },
                 CanvasReference::File { node_id, path, .. } => CanvasRef {
-                    resolved: graph.resolve(&path).map(relative),
+                    resolved: card(&path),
                     node_id,
                     kind: "file",
                     target: path,
@@ -175,6 +205,8 @@ impl ObsidianProvider {
             .filter(|reference| on_page.contains(reference.node_id.as_str()))
             .collect();
         drop(graph);
+        // `resolved` comes from the link graph, so it carries the same caveat
+        // as any other answer read from it.
         StandardResponse::new(
             vault_name,
             "read_canvas",
@@ -189,6 +221,7 @@ impl ObsidianProvider {
             },
         )
         .with_page(page)
+        .with_observation_warning(&manager)
         .with_next_step("write_canvas")
         .to_json()
     }
@@ -293,17 +326,18 @@ impl ObsidianProvider {
         offset: Option<usize>,
     ) -> McpResult<serde_json::Value> {
         let (vault_name, manager) = self.get_vault_pair().await?;
-        let mut result = query_base(
+        let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
+        let (result, total) = query_base_page(
             &manager,
             &path,
             view.as_deref(),
             chrono::Local::now().naive_local(),
+            request.offset,
+            request.limit,
         )
         .await
         .map_err(to_mcp_error)?;
-        let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
-        let (rows, page) = request.slice(std::mem::take(&mut result.rows));
-        result.rows = rows;
+        let page = request.page_of(result.rows.len(), total);
         StandardResponse::new(vault_name, "query_base", result)
             .with_page(page)
             .to_json()
@@ -394,9 +428,11 @@ impl ObsidianProvider {
             text,
         };
         let (vault_name, manager) = self.get_vault_pair().await?;
-        let tasks = query_tasks(&manager, &query).await.map_err(to_mcp_error)?;
         let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
-        let (tasks, page) = request.slice(tasks);
+        let (tasks, total) = query_task_page(&manager, &query, request.offset, request.limit)
+            .await
+            .map_err(to_mcp_error)?;
+        let page = request.page_of(tasks.len(), total);
         StandardResponse::new(vault_name, "query_tasks", tasks)
             .with_page(page)
             .with_next_step("edit_note")

@@ -21,6 +21,57 @@ fuzz_target!(|text: &str| {
             text.len()
         );
     }
+    use turbovault_parser::{DestinationMap, ParseOptions, ParseReport, ParsedContent};
+    let report = ParseReport::parse(text);
+    let selective = ParsedContent::parse_with_options(text, ParseOptions::links_only());
+    assert_eq!(selective.wikilinks, report.parsed.wikilinks);
+    assert_eq!(selective.embeds, report.parsed.embeds);
+    assert_eq!(selective.markdown_links, report.parsed.markdown_links);
+    for field in &report.fields {
+        assert!(text.get(field.range.clone()).is_some());
+    }
+    if let Some(scalars) = turbovault_parser::yaml_scalars(text) {
+        for scalar in scalars {
+            assert!(text.get(scalar.range).is_some());
+        }
+    }
+    // Replace the first line, exercising CRLF boundary changes, then
+    // compare the incremental editor index to a fresh parse.
+    let mut editor = turbovault_parser::EditorDocument::new(text.to_owned());
+    let end = text
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or("")
+        .encode_utf16()
+        .count();
+    editor.replace(0, (0, 0)..(0, end), "😀\r").unwrap();
+    let updated = editor.report();
+    for row in 0..4 {
+        for column in 0..4 {
+            assert_eq!(
+                editor.byte_offset(row, column),
+                updated.byte_offset(row, column)
+            );
+        }
+    }
+    let mut map = DestinationMap::new(text);
+    for link in report.links() {
+        if let Some(dest) = map.locate(link) {
+            assert!(text.get(dest.path).is_some());
+        }
+    }
+    for section in &report.sections {
+        assert!(text.get(section.range.clone()).is_some());
+    }
+    for comment in &report.comments {
+        let raw = &text[comment.clone()];
+        assert!(raw.starts_with("%%") && raw.ends_with("%%"));
+    }
+    let _ = turbovault_parser::parse_citations(text);
+    if let Ok(board) = turbovault_parser::parse_canvas(text) {
+        let _ = board.references();
+        let _ = board.problems();
+    }
     for definition in turbovault_parser::parse_reference_definitions(text) {
         assert!(text.get(definition.destination.clone()).is_some());
     }

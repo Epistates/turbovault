@@ -36,6 +36,9 @@ const CONFIG_KEY: &str = "config.json";
 /// Key holding the reconcile cursor: `HashMap<path, NoteListing>` as last
 /// observed, so a restart does not treat every note as newly changed.
 const MANIFEST_KEY: &str = "manifest.json";
+/// Bump when the reader-visible text used for embedding changes.
+const PROJECTION_KEY: &str = "projection.version";
+const PROJECTION_VERSION: &[u8] = b"2";
 /// Key holding the chunk-id allocator's high-water mark.
 const META_KEY: &str = "meta.json";
 /// Directory under which each note's [`NoteRecord`] is stored, one key per
@@ -202,6 +205,20 @@ impl EngineHandle {
     /// them. Calls the embedder for nothing.
     async fn restore(&self, vault: &str, index_engine: &IndexEngine) -> PluginResult<()> {
         let keys = self.storage.list(vault, NOTES_DIR).await?;
+        // The manifest compares file metadata, so a new parser alone never
+        // changes its cursor. Discard only derived records, publishing the
+        // marker last so an interrupted migration can be retried.
+        if self.storage.get(vault, PROJECTION_KEY).await?.as_deref() != Some(PROJECTION_VERSION) {
+            for key in keys.iter().filter(|k| k.starts_with("notes/")) {
+                self.storage.delete(vault, key).await?;
+            }
+            self.storage.delete(vault, MANIFEST_KEY).await?;
+            self.storage.delete(vault, META_KEY).await?;
+            self.storage
+                .put(vault, PROJECTION_KEY, PROJECTION_VERSION)
+                .await?;
+            return Ok(());
+        }
         let mut notes = Vec::with_capacity(keys.len());
         for key in &keys {
             let Some(bytes) = self.storage.get(vault, key).await? else {
@@ -747,6 +764,23 @@ mod tests {
         // index or re-persist anything.
         let changed_again = handle.reconcile().await.expect("second reconcile");
         assert_eq!(changed_again, 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_text_projection_reindexes_unchanged_notes() {
+        let store = Arc::new(FakeStore::default());
+        let vault = Arc::new(FakeVault::default());
+        vault.put_note("a.md", "visible %% hidden %%");
+        let embedder = Arc::new(CountingEmbedder::new(DIMS));
+        let handle = handle_with(store.clone(), vault.clone(), embedder.clone());
+        assert_eq!(handle.reconcile().await.unwrap(), 1);
+        store.delete(VAULT, PROJECTION_KEY).await.unwrap();
+        let restarted = handle_with(store.clone(), vault, embedder);
+        assert_eq!(restarted.reconcile().await.unwrap(), 1);
+        let record = store.get(VAULT, &note_key("a.md")).await.unwrap().unwrap();
+        let text = String::from_utf8(record).unwrap();
+        assert!(text.contains("visible") && !text.contains("hidden"));
+        assert_eq!(restarted.reconcile().await.unwrap(), 0);
     }
 
     #[tokio::test]

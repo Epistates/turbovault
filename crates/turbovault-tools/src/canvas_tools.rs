@@ -78,16 +78,13 @@ impl CanvasTools {
 
     /// Every canvas file in the vault, as vault-relative paths, sorted.
     pub async fn canvas_paths(&self) -> Result<Vec<String>> {
-        let mut paths: Vec<String> = self
+        Ok(self
             .manager
-            .scan_vault()
-            .await?
-            .iter()
-            .map(|path| self.manager.relative_path(path))
-            .filter(|path| is_canvas(path))
-            .collect();
-        paths.sort();
-        Ok(paths)
+            .canvas_references()
+            .await
+            .into_iter()
+            .map(|(path, _)| self.manager.relative_path(&path))
+            .collect())
     }
 
     /// The canvases that point at the note `note` (vault-relative), sorted.
@@ -97,29 +94,20 @@ impl CanvasTools {
         // As the vault stores it, which is how the graph and a canvas's own
         // file nodes name the note.
         let target = self.manager.resolve_path(Path::new(note))?;
-        let note = self.manager.relative_path(&target);
-        let note = note.as_str();
-        let graph = self.manager.link_graph_flushed().await;
-        let graph = graph.read().await;
-        let mut found = Vec::new();
-        for canvas_path in self.canvas_paths().await? {
-            let Ok(content) = self.manager.read_file(Path::new(&canvas_path)).await else {
-                continue;
-            };
-            let Ok(canvas) = parse_canvas(&content) else {
-                continue;
-            };
-            let points_here = canvas.references().iter().any(|reference| match reference {
-                CanvasReference::File { path, .. } => same_vault_path(path, note),
-                CanvasReference::Text { link, .. } => {
-                    graph.resolve(&link.target).is_some_and(|p| p == &target)
-                }
-            });
-            if points_here {
-                found.push(canvas_path);
-            }
-        }
-        Ok(found)
+        Ok(self.manager.incoming_canvases(&target).await)
+    }
+
+    /// The canvases that could not be read or parsed, as vault-relative
+    /// paths, sorted. What they point at is unknown, so a list of backlinks
+    /// that leaves them out may be missing some.
+    pub async fn unreadable_canvases(&self) -> Vec<String> {
+        self.manager
+            .canvas_references()
+            .await
+            .into_iter()
+            .filter(|(_, references)| references.is_none())
+            .map(|(path, _)| self.manager.relative_path(&path))
+            .collect()
     }
 
     /// Each canvas that points at `from`, rewritten to point at `to`
@@ -158,18 +146,32 @@ impl CanvasTools {
             .relative_path(&self.manager.resolve_path(Path::new(from))?);
         let from = from.as_str();
         let mut rewrites = Vec::new();
-        for canvas_path in self.canvas_paths().await? {
-            let Ok(content) = self.manager.read_file(Path::new(&canvas_path)).await else {
+        for (path, refs) in self.manager.canvas_references().await {
+            let canvas_path = self.manager.relative_path(&path);
+            if refs.as_ref().is_some_and(|refs| {
+                !refs.iter().any(|r| match r {
+                    CanvasReference::File { path, .. }
+                    | CanvasReference::Background { path, .. } => same_vault_path(path, from),
+                    CanvasReference::Text { link, .. } => {
+                        (links.points_here)(&canvas_path, &link.target)
+                    }
+                })
+            }) {
                 continue;
-            };
-            let Ok(mut canvas) = parse_canvas(&content) else {
-                continue;
-            };
+            }
+            let content = self.manager.read_file(Path::new(&canvas_path)).await?;
+            let mut canvas = parse_canvas(&content)
+                .map_err(|e| Error::parse_error(format!("{canvas_path}: {e}")))?;
             let mut changed = false;
             for node in &mut canvas.nodes {
                 match node.kind.as_str() {
-                    "file" => {
-                        if let Some(file) = &mut node.file
+                    "file" | "group" => {
+                        let slot = if node.kind == "file" {
+                            &mut node.file
+                        } else {
+                            &mut node.background
+                        };
+                        if let Some(file) = slot
                             && same_vault_path(file, from)
                         {
                             *file = to.to_string();
@@ -191,7 +193,7 @@ impl CanvasTools {
                             name_reaches_it: (links.name_reaches_it)(&canvas_path),
                         };
                         let rewritten =
-                            rewrite_links_to_moved(&canvas_path, text, &pointing, &moved);
+                            rewrite_links_to_moved(&canvas_path, text, &pointing, &moved)?;
                         if rewritten != *text {
                             *text = rewritten;
                             changed = true;
@@ -233,7 +235,7 @@ fn require_canvas(path: &str) -> Result<()> {
 /// Whether two vault-relative paths name the same file. A canvas stores the
 /// path with `/` separators; case is ignored, as on the filesystems most
 /// vaults live on.
-fn same_vault_path(a: &str, b: &str) -> bool {
+pub(crate) fn same_vault_path(a: &str, b: &str) -> bool {
     let normalize = |p: &str| p.trim_start_matches("./").replace('\\', "/");
     normalize(a).eq_ignore_ascii_case(&normalize(b))
 }

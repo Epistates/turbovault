@@ -552,6 +552,12 @@ pub struct OperationReport {
 /// What a batch did, one compact [`OperationReport`] per operation.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BatchReport {
+    /// Commit containing the operations, when written through Git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// A write landed but checkout or audit finalization needs recovery. Do not replay the batch.
+    #[serde(default)]
+    pub recovery_pending: bool,
     /// Whether every operation landed.
     pub success: bool,
     /// How many operations landed.

@@ -246,3 +246,48 @@ async fn on_git_a_batch_is_found_and_undone_by_its_transaction_id() {
     assert_eq!(read(&dir, "ingest/0.md"), None);
     assert_eq!(read(&dir, "Seed.md").as_deref(), Some("seed\n"));
 }
+
+/// A direct undo of several notes that stops partway is an error, but the
+/// note it already removed is gone. The error says so and carries the
+/// receipt, so a caller doesn't take it for a write that never happened.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_undo_that_stops_partway_reports_what_landed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let server = server_on(&dir, WriteBackend::Direct).await;
+    let batch = call(
+        &server,
+        "batch_execute",
+        json!({"operations": [
+            {"type": "CreateNote", "path": "locked/First.md", "content": "first\n"},
+            {"type": "CreateNote", "path": "Second.md", "content": "second\n"},
+        ]}),
+    )
+    .await;
+    let transaction = batch["data"]["transaction_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let locked = dir.path().join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let result = server
+        .call_tool(
+            "rollback_note",
+            json!({"transaction_id": transaction}),
+            &RequestContext::new(),
+        )
+        .await
+        .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(result.is_error(), "{result:?}");
+    let text = result.first_text().unwrap_or_default().to_string();
+    assert!(text.contains("landed before the error"), "{text}");
+    let receipts = &result.meta.as_ref().expect("receipts in _meta")["io.turbovault/writes"];
+    assert_eq!(receipts[0]["changed_paths"], 1, "{receipts}");
+    assert_eq!(receipts[0]["partial"], true, "{receipts}");
+    assert_eq!(read(&dir, "Second.md"), None);
+    assert_eq!(read(&dir, "locked/First.md").as_deref(), Some("first\n"));
+}

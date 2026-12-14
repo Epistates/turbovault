@@ -2501,3 +2501,108 @@ async fn results_suggest_only_listed_tools() {
         "{named:?}"
     );
 }
+
+/// A file card names a note by its full vault path. `read_canvas` resolves
+/// it the way backlinks and moves do, so a card for `Plan.md` at the root is
+/// not tied to `folder/Plan.md`, which doesn't list the canvas as linking in.
+#[tokio::test]
+async fn canvas_file_cards_resolve_by_full_path_as_backlinks_do() {
+    let (temp, server) = registered_server("cards").await;
+    write_note(&server, "folder/Plan.md", "# Plan\n").await;
+    write_note(&server, "Notes.md", "# Notes\n").await;
+    std::fs::write(
+        temp.path().join("Board.canvas"),
+        json!({
+            "nodes": [
+                {"id": "a", "type": "file", "file": "Plan.md", "x": 0, "y": 0, "width": 10, "height": 10},
+                {"id": "b", "type": "file", "file": "notes.md", "x": 0, "y": 20, "width": 10, "height": 10},
+            ],
+            "edges": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let page = call(&server, "read_canvas", json!({"path": "Board.canvas"})).await;
+    let resolved: Vec<_> = page["data"]["references"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .map(|reference| reference["resolved"].clone())
+        .collect();
+    assert_eq!(resolved, [Value::Null, json!("Notes.md")], "{page}");
+}
+
+/// A canvas that can't be parsed points at nothing anyone can see, but it may
+/// point at the note. Backlinks leave it out, and say so.
+#[tokio::test]
+async fn get_links_warns_about_canvases_it_could_not_read() {
+    let (temp, server) = registered_server("broken-canvas").await;
+    write_note(&server, "Plan.md", "# Plan\n").await;
+    std::fs::write(temp.path().join("Broken.canvas"), "{ not json").unwrap();
+
+    let links = call(&server, "get_links", json!({"path": "Plan.md"})).await;
+    let warnings = links["warnings"].to_string();
+    assert!(warnings.contains("Broken.canvas"), "{links}");
+    assert!(warnings.contains("could not be read"), "{links}");
+
+    // Once the canvas is gone the warning goes with it.
+    std::fs::remove_file(temp.path().join("Broken.canvas")).unwrap();
+    server
+        .get_active_vault_manager_test()
+        .await
+        .expect("active vault")
+        .reconcile_now()
+        .await;
+    let links = call(&server, "get_links", json!({"path": "Plan.md"})).await;
+    assert!(!links["warnings"].to_string().contains("could not be read"));
+}
+
+/// A vault scan that could not finish leaves the index possibly short of what
+/// is on disk. Reads from the index say so until a scan completes.
+#[cfg(unix)]
+#[tokio::test]
+async fn index_reads_warn_while_the_last_scan_is_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (temp, server) = registered_server("incomplete-scan").await;
+    write_note(&server, "Plan.md", "# Plan\n\nroadmap\n").await;
+    let manager = server
+        .get_active_vault_manager_test()
+        .await
+        .expect("active vault");
+
+    // A folder the scan can't open is one it can't finish walking.
+    let locked = temp.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as a user the mode doesn't bind.
+        return;
+    }
+    manager.reconcile_now().await;
+    assert!(manager.observation_problem().is_some());
+
+    for (tool, arguments) in [
+        ("search", json!({"query": "roadmap"})),
+        ("get_links", json!({"path": "Plan.md"})),
+        ("vault_health", json!({})),
+        ("graph_report", json!({"kind": "hubs"})),
+    ] {
+        let response = call(&server, tool, arguments).await;
+        let warnings = response["warnings"].to_string();
+        assert!(
+            warnings.contains("last scan of the vault did not finish"),
+            "{tool}: {response}"
+        );
+    }
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    manager.reconcile_now().await;
+    assert_eq!(manager.observation_problem(), None);
+    let response = call(&server, "vault_health", json!({})).await;
+    assert!(
+        !response["warnings"].to_string().contains("did not finish"),
+        "{response}"
+    );
+}

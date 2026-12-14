@@ -161,14 +161,16 @@ Every change is recorded: in a hash-chained audit trail under `.turbovault/` on 
 - **Protected folders.** `.obsidian`, `.git`, `node_modules` and TurboVault's own `.turbovault` are unreachable through the note tools on both backends. A vault can protect more folders, never fewer.
 - **Network transports.** HTTP takes bearer tokens or OAuth JWTs (`--auth-mode`), with per-client rate limiting, and won't listen beyond loopback without authentication. WebSocket and TCP stay on loopback. The Unix socket lives in a private directory.
 - **Read-only.** `--profile read-only` refuses every mutating tool; `allowed_operations: read` makes one vault read-only.
-- **Bounds.** Files over 10 MiB (configurable) aren't read, written or scanned; every result count is capped; `query_frontmatter_sql` runs only `SELECT`, for at most 10 seconds and 1000 rows.
-- No shell execution anywhere.
+- **Bounds.** The default per-file limit is 10 MiB. CLI SQL allows one read-only statement with a 10 second deadline and up to 1,000 rows.
+- The CLI SQL worker uses private pipes to a separate instance of the same executable. It invokes no shell.
+
+Every write a tool call makes is reported under `meta.writes`. A receipt with `recovery_pending` landed: don't replay it. On a plain-folder vault, `.turbovault/audit/pending-audit.json` means an audit record wasn't finished, and further writes are refused until someone compares it with the files and archives it. Use separate processes for separate trust domains.
 
 Report vulnerabilities through [GitHub private vulnerability reporting](SECURITY.md).
 
 ## Observability
 
-Logs go to stderr as JSON on stdio (`RUST_LOG` overrides the profile's level). `--otlp-endpoint` exports traces over OTLP, `--metrics-port` serves Prometheus metrics on 127.0.0.1, and every tool call is a span with the tool, vault, outcome and duration, never its arguments or note content.
+Logs go to stderr as JSON on stdio (`RUST_LOG` overrides the profile's level). `--otlp-endpoint` exports traces over OTLP, `--metrics-port` serves Prometheus metrics on 127.0.0.1, and the tool-call span records the tool, vault, outcome and duration. Protect logs and exports because diagnostics can include paths and other operational details.
 
 ## Performance
 

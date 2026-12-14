@@ -18,11 +18,47 @@ impl VaultManager {
     ) -> Result<ApplyOutcome> {
         ensure_plain_relative_paths(plan)?;
         self.check_allowed_operations(plan, moves)?;
+        // A multi-file plan can arrive from batch, restore or a link rewrite.
+        // Check the final bytes, including generated content, before any apply.
+        let limit = self.config.max_file_size;
+        let budget = plan_budget(limit);
+        let mut total = 0u64;
+        for change in &plan.changes {
+            if let Change::Upsert { path, content } = change {
+                let len = content.len() as u64;
+                if len > limit {
+                    return Err(Error::file_too_large(
+                        self.vault_path.join(path),
+                        len,
+                        limit,
+                    ));
+                }
+                total = total.saturating_add(len);
+                if total > budget {
+                    return Err(Error::validation_error(format!(
+                        "Write plan exceeds {budget} bytes. Split it into smaller batches."
+                    )));
+                }
+            }
+        }
+        // A file the plan replaces, removes or moves is read for its undo
+        // data. That read is bounded by the plan budget rather than the
+        // per-file limit, so an attachment over `max_file_size` can still be
+        // moved, deleted or replaced by something smaller.
+        for path in plan.touched_paths() {
+            let resolved = self.vault_path.join(path);
+            if let Ok(metadata) = tokio::fs::metadata(&resolved).await
+                && metadata.len() > budget
+            {
+                return Err(Error::file_too_large(resolved, metadata.len(), budget));
+            }
+        }
         let held = self.plan_under_policy(plan)?;
         let plan = held.as_ref().unwrap_or(plan);
         let outcome = {
             let _claim = WriteClaim::new(&self.write_claims, plan.touched_paths());
             let outcome = self.substrate.apply(plan).await?;
+            outcome.capture();
             self.sync_index(&outcome.changed).await;
             outcome
         };
@@ -145,7 +181,7 @@ impl VaultManager {
     /// NOTE: Always reads raw file content from disk (including frontmatter).
     /// The file cache stores parsed VaultFile with frontmatter stripped from content,
     /// so it cannot be used here — callers expect the complete raw file.
-    #[instrument(skip(self), fields(file = ?path), name = "vault_read_file")]
+    #[instrument(skip_all, name = "vault_read_file")]
     pub async fn read_file(&self, path: &Path) -> Result<String> {
         let vault_path = self.resolve_path(path)?;
         self.ensure_size_within_limit(&vault_path).await?;
@@ -165,7 +201,7 @@ impl VaultManager {
                 "'{relative}' is a folder, not a note. Give the path of a file inside it"
             )));
         }
-        let bytes = tokio::fs::read(&vault_path)
+        let bytes = read_bounded(&self.files, &vault_path, self.config.max_file_size)
             .await
             .map_err(|e| Error::io_at(&relative, e))?;
         String::from_utf8(bytes).map_err(|_| {
@@ -223,7 +259,7 @@ impl VaultManager {
     /// and delegates to `self.substrate`; the fs-write + precondition +
     /// audit work itself lives in `DirectSubstrate::apply`. This method only
     /// does path resolution and the post-apply link-graph/cache sync (R7).
-    #[instrument(skip(self, content), fields(file = ?path, size = content.len()), name = "vault_write_file")]
+    #[instrument(skip_all, name = "vault_write_file")]
     pub async fn write_file(
         &self,
         path: &Path,
@@ -293,7 +329,7 @@ impl VaultManager {
     /// `(from, to)`, and where the plan holds both halves of one, they need
     /// the `move` operation, as a rename does, rather than `write` and
     /// `delete`. It changes nothing else about how the plan is applied.
-    #[instrument(skip(self, plan, moves), fields(changes = plan.changes.len()), name = "vault_apply_changes")]
+    #[instrument(skip_all, name = "vault_apply_changes")]
     pub async fn apply_changes_with_moves(
         &self,
         plan: &ChangePlan,
@@ -390,7 +426,7 @@ impl VaultManager {
     /// # Returns
     /// EditResult with the old and new hash, the applied blocks count and a
     /// unified diff of the change, on a dry run and on a real edit alike
-    #[instrument(skip(self, edits), fields(file = ?path, dry_run), name = "vault_edit_file")]
+    #[instrument(skip_all, name = "vault_edit_file")]
     pub async fn edit_file(
         &self,
         path: &Path,
@@ -407,9 +443,7 @@ impl VaultManager {
         // write is held to this exact pre-image (below), so an edit landing
         // in between is refused rather than overwritten, and matching the
         // blocks doesn't stall every other reader and writer of the cache.
-        let current_content = tokio::fs::read_to_string(&vault_path)
-            .await
-            .map_err(|e| Error::io_at(self.relative_path(&vault_path), e))?;
+        let current_content = self.read_file(path).await?;
 
         // Preserve the exact pre-image that the edit was calculated from. The
         // write below revalidates this hash.
@@ -451,6 +485,13 @@ impl VaultManager {
         edit_result.old_hash = validated_hash.clone();
         edit_result.new_hash = self.hash_bytes(new_content.as_bytes())?;
 
+        if new_content.len() as u64 > self.config.max_file_size {
+            return Err(Error::file_too_large(
+                &vault_path,
+                new_content.len() as u64,
+                self.config.max_file_size,
+            ));
+        }
         // If dry run, return preview without writing
         if dry_run {
             return Ok(edit_result);
@@ -496,7 +537,7 @@ impl VaultManager {
     /// and let it fail" behavior — both now surface as a loud error rather
     /// than an `Io` error specifically, an accepted refinement — see
     /// `DirectSubstrate::check_precondition`).
-    #[instrument(skip(self), fields(file = ?path), name = "vault_delete_file")]
+    #[instrument(skip_all, name = "vault_delete_file")]
     pub async fn delete_file(
         &self,
         path: &Path,
@@ -526,7 +567,7 @@ impl VaultManager {
     /// pre-M3a behavior of clobbering an existing destination passes
     /// `dest_precondition = Precondition::Blind` (a real destination guard is
     /// `ChangePlan::rename`'s semantic-builder territory, not used here).
-    #[instrument(skip(self), fields(from = ?from, to = ?to), name = "vault_move_file")]
+    #[instrument(skip_all, name = "vault_move_file")]
     pub async fn move_file(
         &self,
         from: &Path,
@@ -567,7 +608,7 @@ impl VaultManager {
     /// Direct, a commit on Git, and the destination indexed. The source is read
     /// as bytes, so an attachment copies as well as a note, and is held to the
     /// same `max_file_size` as any read.
-    #[instrument(skip(self), fields(from = ?from, to = ?to), name = "vault_copy_file")]
+    #[instrument(skip_all, name = "vault_copy_file")]
     pub async fn copy_file(
         &self,
         from: &Path,
@@ -578,7 +619,7 @@ impl VaultManager {
         let from_path = self.resolve_path(from)?;
         let to_path = self.resolve_path(to)?;
         self.ensure_size_within_limit(&from_path).await?;
-        let content = tokio::fs::read(&from_path)
+        let content = read_bounded(&self.files, &from_path, self.config.max_file_size)
             .await
             .map_err(|e| Error::io_at(self.relative_path(&from_path), e))?;
         let rel_to = self.relative_path(&to_path);
@@ -613,4 +654,10 @@ fn ensure_plain_relative_paths(plan: &ChangePlan) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The most bytes one plan may write, and the most a change may read back for
+/// undo data: 128 MiB, or the per-file limit when that is larger.
+pub(super) fn plan_budget(max_file_size: u64) -> u64 {
+    max_file_size.max(128 * 1024 * 1024)
 }

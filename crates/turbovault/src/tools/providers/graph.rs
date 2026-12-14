@@ -239,6 +239,29 @@ fn skipped_notes_warning(skipped: &[String]) -> Option<String> {
     ))
 }
 
+/// The warning for backlinks that leave out canvases that could not be read.
+/// Names the first few; a vault with many broken canvases has a bigger problem
+/// than this list.
+fn unreadable_canvases_warning(canvases: &[String]) -> String {
+    const NAMED: usize = 5;
+    let mut names = canvases
+        .iter()
+        .take(NAMED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if canvases.len() > NAMED {
+        names.push_str(&format!(" and {} more", canvases.len() - NAMED));
+    }
+    let (count, verb) = match canvases.len() {
+        1 => ("1 canvas".to_string(), "was"),
+        n => (format!("{n} canvases"), "were"),
+    };
+    format!(
+        "{count} {verb} left out because it could not be read, so these backlinks may be missing canvases that link to this note: {names}"
+    )
+}
+
 #[turbomcp::server(name = "obsidian-vault", version = env!("CARGO_PKG_VERSION"))]
 impl GraphProvider {
     // ==================== Links ====================
@@ -273,17 +296,20 @@ impl GraphProvider {
         let direction = direction.unwrap_or_default();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = SearchTools::new(manager.clone());
+        let mut unreadable_canvases = Vec::new();
         let links = match direction {
             LinkDirection::Incoming => {
                 let mut backlinks = tools.find_backlinks(&path).await.map_err(to_mcp_error)?;
                 // Canvases are not in the link graph; the ones that point at
                 // the note are its backlinks too.
+                let canvases = turbovault_tools::CanvasTools::new(manager.clone());
                 backlinks.extend(
-                    turbovault_tools::CanvasTools::new(manager.clone())
+                    canvases
                         .canvases_referencing(&path)
                         .await
                         .map_err(to_mcp_error)?,
                 );
+                unreadable_canvases = canvases.unreadable_canvases().await;
                 backlinks
             }
             LinkDirection::Outgoing => tools
@@ -302,7 +328,13 @@ impl GraphProvider {
                     LinkDirection::Outgoing => "outgoing",
                 }),
             )
+            .with_observation_warning(&manager)
             .with_next_step("get_related_notes");
+        if !unreadable_canvases.is_empty() {
+            // Their links are unknown, not absent: any of them may point at
+            // this note.
+            response = response.with_warning(unreadable_canvases_warning(&unreadable_canvases));
+        }
         if page.total == Some(0) && direction == LinkDirection::Incoming {
             response = response.with_warning("Note has no incoming links".to_string());
         }
@@ -347,6 +379,7 @@ impl GraphProvider {
         let (related, page) = request.slice(relative_paths(&manager, related));
 
         let response = StandardResponse::new(vault_name, "get_related_notes", related)
+            .with_observation_warning(&manager)
             .with_page(page)
             .with_meta("max_hops", serde_json::json!(max_hops));
 
@@ -497,8 +530,9 @@ impl GraphProvider {
             items,
             sampled_notes,
         };
-        let mut response =
-            StandardResponse::new(vault_name, "graph_report", report).with_next_steps(&next_steps);
+        let mut response = StandardResponse::new(vault_name, "graph_report", report)
+            .with_observation_warning(&manager)
+            .with_next_steps(&next_steps);
         for warning in warnings {
             response = response.with_warning(warning);
         }
@@ -539,13 +573,15 @@ impl GraphProvider {
         };
         let report = VaultHealth::new(health.clone(), matches!(depth, HealthDepth::Full));
 
-        let mut response = StandardResponse::new(vault_name, "vault_health", report).with_meta(
-            "depth",
-            serde_json::json!(match depth {
-                HealthDepth::Quick => "quick",
-                HealthDepth::Full => "full",
-            }),
-        );
+        let mut response = StandardResponse::new(vault_name, "vault_health", report)
+            .with_observation_warning(&manager)
+            .with_meta(
+                "depth",
+                serde_json::json!(match depth {
+                    HealthDepth::Quick => "quick",
+                    HealthDepth::Full => "full",
+                }),
+            );
         if health.broken_links_count > 0 || health.orphaned_notes_count > 0 {
             response = response.with_next_step("graph_report");
         }
@@ -681,10 +717,12 @@ impl GraphProvider {
             },
         };
 
-        let mut response = StandardResponse::new(vault_name, "explain_vault", overview).with_meta(
-            "view_type".to_string(),
-            serde_json::json!("holistic_gestalt"),
-        );
+        let mut response = StandardResponse::new(vault_name, "explain_vault", overview)
+            .with_observation_warning(&manager)
+            .with_meta(
+                "view_type".to_string(),
+                serde_json::json!("holistic_gestalt"),
+            );
         if !concise {
             response = response.with_meta(
                 "alternatives".to_string(),

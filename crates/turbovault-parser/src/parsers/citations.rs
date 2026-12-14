@@ -14,17 +14,8 @@
 //! at the next heading of the same or higher level, and citation targets may be
 //! external URLs or bundle/relative paths.
 
-use regex::Regex;
-use std::sync::LazyLock;
+use crate::{ParseOptions, ParsedContent};
 use turbovault_core::Citation;
-
-use crate::parse_headings;
-
-/// Matches a single citation entry: an optional `[N]` ordinal followed by a
-/// markdown link `[text](url)`.
-static CITATION_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:\[(?P<idx>\d+)\]\s*)?\[(?P<text>[^\[\]]+)\]\((?P<url>[^()\s]+)\)"#).unwrap()
-});
 
 /// Parse citations from the `# Citations` section of a markdown body.
 ///
@@ -51,53 +42,50 @@ pub fn parse_citations(content: &str) -> Vec<Citation> {
         return Vec::new();
     }
 
-    let headings = parse_headings(content);
-    let Some(start) = headings
+    let parsed = ParsedContent::parse_with_options(
+        content,
+        ParseOptions {
+            parse_headings: true,
+            parse_markdown_links: true,
+            ..ParseOptions::none()
+        },
+    );
+    let Some(start) = parsed
+        .headings
         .iter()
         .find(|h| h.text.trim().eq_ignore_ascii_case("citations"))
     else {
         return Vec::new();
     };
-
-    // Section runs until the next heading at the same or higher level.
-    let section_level = start.level;
-    let start_line = start.position.line; // 1-indexed
-    let end_line = headings
+    let end = parsed
+        .headings
         .iter()
-        .filter(|h| h.position.line > start_line && h.level <= section_level)
-        .map(|h| h.position.line)
-        .min();
-
-    let lines: Vec<&str> = content.lines().collect();
-    let from = start_line; // skip the heading line itself (lines are 1-indexed)
-    let to = end_line.map(|l| l - 1).unwrap_or(lines.len());
-
-    let mut citations = Vec::new();
-    for line in lines.iter().take(to).skip(from) {
-        for caps in CITATION_LINE.captures_iter(line) {
-            // Skip images: a link preceded by '!' is not a citation.
-            let m = caps.get(0).expect("regex match always has group 0");
-            if m.start() > 0 && line.as_bytes().get(m.start() - 1) == Some(&b'!') {
-                continue;
+        .find(|h| h.position.offset > start.position.offset && h.level <= start.level)
+        .map_or(content.len(), |h| h.position.offset);
+    let from = start.position.offset + start.position.length;
+    parsed
+        .markdown_links
+        .into_iter()
+        .filter_map(|link| {
+            let pos = link.position.offset;
+            if !(from..end).contains(&pos)
+                || link.target.is_empty()
+                || !content[pos..].starts_with('[')
+            {
+                return None;
             }
-            let index = caps
-                .name("idx")
-                .and_then(|m| m.as_str().parse::<u32>().ok());
-            let text = caps
-                .name("text")
-                .map(|m| m.as_str().trim().to_string())
-                .unwrap_or_default();
-            let url = caps
-                .name("url")
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
-            if !url.is_empty() {
-                citations.push(Citation { index, text, url });
-            }
-        }
-    }
-
-    citations
+            let prefix = content[..pos].trim_end_matches([' ', '\t']);
+            let index = prefix
+                .strip_suffix(']')
+                .and_then(|text| text.rsplit_once('['))
+                .and_then(|(_, n)| n.parse().ok());
+            Some(Citation {
+                index,
+                text: link.display_text.unwrap_or_default(),
+                url: link.target,
+            })
+        })
+        .collect()
 }
 
 /// Case-insensitive substring search over bytes, without allocating.

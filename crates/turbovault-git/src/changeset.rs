@@ -130,7 +130,6 @@ impl VaultRepo {
     #[instrument(
         skip(self, plan),
         fields(
-            message = %plan.message,
             n_changes = plan.changes.len(),
             n_preconditions = plan.preconditions.len(),
         ),
@@ -271,13 +270,9 @@ impl VaultRepo {
                     _ => None,
                 })
                 .collect();
-            if let Err(error) = self.materialize_written(commit, &changed, &written) {
-                return Err(Error::other(format!(
-                    "commit {commit} landed, but writing it to the working tree failed: \
-                     {error}. It will be written out before the next write"
-                )));
-            }
-            self.clear_resync_marker()?;
+            let checkout = self
+                .materialize_written(commit, &changed, &written)
+                .and_then(|()| self.clear_resync_marker());
 
             // Fire the GWS.14 reindex hook inside the commit lock so the
             // queue observes commits in commit order (matches the order
@@ -286,6 +281,10 @@ impl VaultRepo {
                 hook(parent_at_apply, commit);
             }
 
+            checkout.map_err(|error| Error::Committed {
+                commit,
+                reason: error.to_string(),
+            })?;
             Ok(ChangesetResult {
                 commit,
                 paths: changed,

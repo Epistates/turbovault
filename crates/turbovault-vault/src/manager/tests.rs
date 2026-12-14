@@ -1140,6 +1140,76 @@ async fn test_refresh_file_state_tracks_external_delete_and_restore() {
     assert_eq!(manager.get_forward_links(source).await.unwrap().len(), 1);
 }
 
+/// The canvas backlink index is cached per generation. A rollback restores a
+/// note through `refresh_file_state`; the index built after it must follow the
+/// graph the rollback left, whether the note was removed or came back, and
+/// the number it is cached under must be one that names published state.
+#[tokio::test]
+async fn test_canvas_backlinks_follow_refresh_file_state() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = create_test_config(temp_dir.path());
+    let manager = VaultManager::new(config).unwrap();
+    std::fs::write(temp_dir.path().join("target.md"), "# Target\n").unwrap();
+    std::fs::write(
+        temp_dir.path().join("Board.canvas"),
+        r#"{"nodes":[{"id":"a","type":"text","x":0,"y":0,"width":10,"height":10,"text":"[[target]]"}],"edges":[]}"#,
+    )
+    .unwrap();
+    manager.initialize().await.unwrap();
+
+    let target = Path::new("target.md");
+    let full = temp_dir.path().join(target);
+    assert_eq!(manager.incoming_canvases(&full).await, ["Board.canvas"]);
+
+    tokio::fs::remove_file(&full).await.unwrap();
+    manager.refresh_file_state(target).await.unwrap();
+    assert!(manager.incoming_canvases(&full).await.is_empty());
+
+    tokio::fs::write(&full, "# Back\n").await.unwrap();
+    manager.refresh_file_state(target).await.unwrap();
+    assert_eq!(manager.incoming_canvases(&full).await, ["Board.canvas"]);
+
+    // An external edit that changes where the link points moves the backlink
+    // with it: the canvas now names a note that does not exist.
+    tokio::fs::write(
+        temp_dir.path().join("Board.canvas"),
+        r#"{"nodes":[{"id":"a","type":"text","x":0,"y":0,"width":10,"height":10,"text":"[[elsewhere]]"}],"edges":[]}"#,
+    )
+    .await
+    .unwrap();
+    manager.verify_links().await.unwrap();
+    assert!(manager.incoming_canvases(&full).await.is_empty());
+}
+
+/// `refresh_file_state` publishes the generation after the graph, so the
+/// number a reader sees at the end already describes the final state.
+#[tokio::test]
+async fn test_refresh_file_state_advances_generation_after_publishing() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = create_test_config(temp_dir.path());
+    let manager = VaultManager::new(config).unwrap();
+    std::fs::write(temp_dir.path().join("target.md"), "# Target\n").unwrap();
+    std::fs::write(temp_dir.path().join("other.md"), "# Other\n").unwrap();
+    manager.initialize().await.unwrap();
+
+    let before = manager.index_generation();
+    std::fs::write(temp_dir.path().join("target.md"), "# Target\n\n[[other]]\n").unwrap();
+    manager
+        .refresh_file_state(Path::new("target.md"))
+        .await
+        .unwrap();
+    // One bump to say the vault is changing, one once the graph holds it.
+    assert_eq!(manager.index_generation(), before + 2);
+    assert_eq!(
+        manager
+            .get_forward_links(Path::new("target.md"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 /// Moving a file to a subdirectory that doesn't exist yet should create
 /// the intermediate directories automatically.
 #[tokio::test]
@@ -1721,6 +1791,30 @@ async fn reconcile_settles_a_note_that_grew_past_the_size_limit() {
         1,
         "a second pass must find nothing new: {changes:?}"
     );
+}
+
+/// A scan that cannot finish is remembered, so a reader that answers from the
+/// index can say its view may be incomplete. The next complete pass clears it.
+#[tokio::test]
+async fn observation_problem_is_recorded_until_a_scan_completes() {
+    let temp_dir = TempDir::new().unwrap();
+    let mut config = create_test_config(temp_dir.path());
+    config.max_file_size = 64;
+    let manager = VaultManager::new(config).unwrap();
+    std::fs::write(temp_dir.path().join("note.md"), "# Note\n").unwrap();
+    manager.initialize().await.unwrap();
+    manager.verify_links().await.unwrap();
+    assert_eq!(manager.observation_problem(), None);
+
+    // A canvas over the size limit is one the scan cannot read.
+    std::fs::write(temp_dir.path().join("Big.canvas"), "x".repeat(200)).unwrap();
+    assert!(manager.verify_links().await.is_err());
+    let problem = manager.observation_problem().expect("the failure is kept");
+    assert!(problem.contains("Big.canvas"), "{problem}");
+
+    std::fs::remove_file(temp_dir.path().join("Big.canvas")).unwrap();
+    manager.verify_links().await.unwrap();
+    assert_eq!(manager.observation_problem(), None);
 }
 
 /// A note written through a symlinked folder is one the scan never finds,
@@ -2410,6 +2504,142 @@ async fn max_file_size_is_enforced_on_reads_and_writes() {
         .write_file(Path::new("small.md"), "fits", Precondition::Blind, "test")
         .await
         .expect("within the limit");
+}
+
+/// A note that isn't UTF-8 can't be read for links. Verification says to
+/// repair it, not to wait for a vault that will never settle.
+#[tokio::test]
+async fn an_unreadable_note_asks_for_repair_before_link_sensitive_writes() {
+    let temp = TempDir::new().unwrap();
+    let manager = VaultManager::new(create_test_config(temp.path())).unwrap();
+    manager.initialize().await.unwrap();
+    std::fs::write(temp.path().join("Small.md"), "hello").unwrap();
+    std::fs::write(
+        temp.path().join("bad.md"),
+        [b'[', b'[', 0xff, 0xfe, b']', b']'],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let error = manager.verify_links().await.unwrap_err().to_string();
+        assert!(error.contains("Repair unreadable notes"), "{error}");
+    }
+    std::fs::write(temp.path().join("bad.md"), "[[Small]]").unwrap();
+    manager.verify_links().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_oversized_linker_refuses_verification_without_stalling_periodic_refresh() {
+    let temp = TempDir::new().unwrap();
+    let mut config = create_test_config(temp.path());
+    config.max_file_size = 32;
+    let manager = VaultManager::new(config).unwrap();
+    manager.initialize().await.unwrap();
+    std::fs::write(temp.path().join("big.md"), "[[Small]]".repeat(10)).unwrap();
+    std::fs::write(temp.path().join("Small.md"), "hello").unwrap();
+    assert!(manager.verify_links().await.is_err());
+    manager.reconcile.lock().await.last_verified = Some(Instant::now() - Duration::from_secs(301));
+    manager.reconcile_now().await;
+    assert_eq!(manager.cached_notes().await.len(), 1);
+}
+
+/// A file over `max_file_size` can't be read as a note, but it can still be
+/// moved, replaced by something within the limit, and deleted: those read it
+/// only for undo data, which the larger plan budget bounds.
+#[tokio::test]
+async fn an_oversized_file_can_still_be_moved_and_deleted() {
+    for git in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut config = if git {
+            init_git_repo(dir.path());
+            create_git_test_config(dir.path())
+        } else {
+            create_test_config(dir.path())
+        };
+        config.max_file_size = 32;
+        let manager = VaultManager::new(config).unwrap();
+        let big = "x".repeat(64);
+        std::fs::write(dir.path().join("big.pdf"), &big).unwrap();
+        std::fs::write(dir.path().join("big.md"), &big).unwrap();
+
+        let hash = manager.hash_bytes(big.as_bytes()).unwrap();
+        let plan = ChangePlan::new("move").rename("big.pdf", "media/big.pdf", hash);
+        manager
+            .apply_changes(&plan)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("media/big.pdf")).unwrap(),
+            big
+        );
+
+        // On Git an out-of-band file is an outside edit, refused on its own
+        // terms, so the replacement is checked on the direct backend.
+        if !git {
+            manager
+                .write_file(
+                    Path::new("big.md"),
+                    "repaired",
+                    Precondition::Blind,
+                    "repair",
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                manager.read_file(Path::new("big.md")).await.unwrap(),
+                "repaired"
+            );
+        }
+        let plan = ChangePlan::new("delete").remove("media/big.pdf");
+        manager
+            .apply_changes(&plan)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert!(!dir.path().join("media/big.pdf").exists(), "git={git}");
+    }
+}
+
+#[tokio::test]
+async fn limits_cover_previews_and_entire_plans_on_both_backends() {
+    for git in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut config = if git {
+            init_git_repo(dir.path());
+            create_git_test_config(dir.path())
+        } else {
+            create_test_config(dir.path())
+        };
+        config.max_file_size = 32;
+        let manager = VaultManager::new(config).unwrap();
+        let path = Path::new("small.md");
+        manager
+            .write_file(path, "fits\n", Precondition::Blind, "seed")
+            .await
+            .unwrap();
+        let large = "x".repeat(64);
+        for dry in [true, false] {
+            let edits = format!("<<<<<<< SEARCH\nfits\n=======\n{large}\n>>>>>>> REPLACE");
+            let result = manager
+                .edit_file(path, &edits, Precondition::ExpectExists, dry, "edit")
+                .await;
+            assert!(
+                matches!(result, Err(Error::FileTooLarge { .. })),
+                "{result:?}"
+            );
+        }
+        let plan = ChangePlan::new("oversize")
+            .create("first.md", "ok")
+            .create("large.md", large);
+        assert!(matches!(
+            manager.apply_changes(&plan).await,
+            Err(Error::FileTooLarge { .. })
+        ));
+        assert!(!dir.path().join("first.md").exists());
+        assert_eq!(manager.read_file(path).await.unwrap(), "fits\n");
+    }
 }
 
 #[tokio::test]

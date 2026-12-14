@@ -7,7 +7,7 @@ use turbovault_core::error::Error;
 use turbovault_core::{PathValidator, Result};
 
 use crate::log::{AuditEntry, AuditLog, OperationType};
-use crate::snapshot::SnapshotStore;
+use crate::snapshot::{DEFAULT_READ_LIMIT, SnapshotStore};
 
 /// Preview of what a rollback would do
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +59,7 @@ pub struct RollbackResult {
 pub struct RollbackEngine {
     audit_log: Arc<AuditLog>,
     snapshot_store: Arc<SnapshotStore>,
+    read_limit: u64,
 }
 
 impl RollbackEngine {
@@ -68,7 +69,19 @@ impl RollbackEngine {
         Self {
             audit_log,
             snapshot_store,
+            read_limit: DEFAULT_READ_LIMIT,
         }
+    }
+
+    /// Refuse to read a note longer than `limit` bytes ([`DEFAULT_READ_LIMIT`]
+    /// unless set), with [`Error::FileTooLarge`]. A server passes its write
+    /// plan budget, which is what a change reads back for undo data, so a
+    /// note the vault could write is a note a rollback can check. The
+    /// snapshots a rollback restores have their own limit
+    /// ([`SnapshotStore::with_read_limit`]).
+    pub fn with_read_limit(mut self, limit: u64) -> Self {
+        self.read_limit = limit;
+        self
     }
 
     /// Preview what a rollback would change (dry run)
@@ -79,12 +92,7 @@ impl RollbackEngine {
             .await?
             .ok_or_else(|| Error::not_found(format!("Audit entry not found: {}", operation_id)))?;
 
-        let file_path = PathValidator::validate_path_in_vault(vault_path, Path::new(&entry.path))?;
-        let current = match tokio::fs::read(&file_path).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(Error::io(error)),
-        };
+        let current = read_in_vault(vault_path, &entry.path, self.read_limit).await?;
         let current_exists = current.is_some();
         let current_hash = current.as_deref().map(turbovault_core::compute_hash_bytes);
 
@@ -142,7 +150,7 @@ impl RollbackEngine {
                 // Moved back: the note leaves its new path and reappears at
                 // the one it came from.
                 let new_path = entry.new_path.as_deref().unwrap_or_default();
-                let at_new = read_in_vault(vault_path, new_path).await?;
+                let at_new = read_in_vault(vault_path, new_path, self.read_limit).await?;
                 if at_new.is_none() {
                     warnings.push(format!(
                         "Nothing is at {new_path} now, where the note was moved; nothing to move back"
@@ -176,29 +184,24 @@ impl RollbackEngine {
         }
 
         // Build diff preview if we're modifying
-        let diff_preview = if would_modify {
-            if let (Some(before_id), true) = (&entry.before_snapshot_id, current_exists) {
-                if let Ok(before_content) = self.snapshot_store.retrieve(before_id).await {
-                    if let Ok(current_content) = tokio::fs::read_to_string(&file_path).await {
+        let diff_preview = match (&entry.before_snapshot_id, &current) {
+            (Some(before_id), Some(current)) if would_modify => {
+                match self.snapshot_store.retrieve(before_id).await {
+                    Ok(before_content) => std::str::from_utf8(current).ok().map(|current| {
                         // Use similar for a basic diff preview
-                        let diff = similar::TextDiff::from_lines(&current_content, &before_content);
-                        Some(
-                            diff.unified_diff()
-                                .header("current", "rollback-target")
-                                .context_radius(3)
-                                .to_string(),
-                        )
-                    } else {
-                        None
+                        similar::TextDiff::from_lines(current, &before_content)
+                            .unified_diff()
+                            .header("current", "rollback-target")
+                            .context_radius(3)
+                            .to_string()
+                    }),
+                    Err(error @ Error::FileTooLarge { .. }) => {
+                        return Err(snapshot_too_large(&entry.path, error));
                     }
-                } else {
-                    None
+                    Err(_) => None,
                 }
-            } else {
-                None
             }
-        } else {
-            None
+            _ => None,
         };
 
         Ok(RollbackPreview {
@@ -231,21 +234,21 @@ impl RollbackEngine {
             .get_entry(operation_id)
             .await?
             .ok_or_else(|| Error::not_found(format!("Audit entry not found: {}", operation_id)))?;
-        let file_path = PathValidator::validate_path_in_vault(vault_path, Path::new(&entry.path))?;
 
         let restore_snapshot_id = match target_state(&entry)? {
             Target::Absent => None,
             Target::Snapshot(id) => Some(id),
         };
         let restore = match &restore_snapshot_id {
-            Some(id) => Some(self.snapshot_store.retrieve(id).await?),
+            Some(id) => Some(
+                self.snapshot_store
+                    .retrieve(id)
+                    .await
+                    .map_err(|error| snapshot_too_large(&entry.path, error))?,
+            ),
             None => None,
         };
-        let current = match tokio::fs::read(&file_path).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(Error::io_at(entry.path.clone(), error)),
-        };
+        let current = read_in_vault(vault_path, &entry.path, self.read_limit).await?;
 
         if !force && let Some(change) = changed_since(&entry, current.as_deref()) {
             return Err(Error::concurrency_error(format!(
@@ -293,10 +296,10 @@ impl RollbackEngine {
         vault_path: &Path,
         force: bool,
     ) -> Result<UndoPlan> {
-        let current = read_in_vault(vault_path, &entry.path).await?;
+        let current = read_in_vault(vault_path, &entry.path, self.read_limit).await?;
         if let Some(new_path) = moved_to(&entry) {
             let new_path = new_path.to_string();
-            let Some(moved) = read_in_vault(vault_path, &new_path).await? else {
+            let Some(moved) = read_in_vault(vault_path, &new_path, self.read_limit).await? else {
                 return Err(Error::concurrency_error(format!(
                     "'{new_path}' is gone, so the move of '{}' to it can't be undone",
                     entry.path
@@ -337,7 +340,11 @@ impl RollbackEngine {
                     })?;
                     Some(UndoStep::Restore {
                         path: new_path.clone(),
-                        content: self.snapshot_store.retrieve_bytes(&snapshot_id).await?,
+                        content: self
+                            .snapshot_store
+                            .retrieve_bytes(&snapshot_id)
+                            .await
+                            .map_err(|error| snapshot_too_large(&entry.path, error))?,
                         snapshot_id,
                         current: Some(moved.clone()),
                     })
@@ -368,7 +375,11 @@ impl RollbackEngine {
             }),
             Target::Snapshot(snapshot_id) => Some(UndoStep::Restore {
                 path: entry.path.clone(),
-                content: self.snapshot_store.retrieve_bytes(&snapshot_id).await?,
+                content: self
+                    .snapshot_store
+                    .retrieve_bytes(&snapshot_id)
+                    .await
+                    .map_err(|error| snapshot_too_large(&entry.path, error))?,
                 snapshot_id,
                 current,
             }),
@@ -592,12 +603,41 @@ fn moved_to(entry: &AuditEntry) -> Option<&str> {
 }
 
 /// The bytes at the vault-relative `path`, or `None` when nothing is there.
-async fn read_in_vault(vault_path: &Path, path: &str) -> Result<Option<Vec<u8>>> {
-    let file_path = PathValidator::validate_path_in_vault(vault_path, Path::new(path))?;
-    match tokio::fs::read(&file_path).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::io_at(path.to_string(), error)),
+///
+/// A note over `limit` bytes is refused with [`Error::FileTooLarge`], so a
+/// rollback never reads one into memory whole. A symlink inside the vault is
+/// followed, as the unbounded read did: the path is resolved first, which
+/// refuses one that leads outside, and the file it resolves to is read
+/// without following anything further.
+async fn read_in_vault(vault_path: &Path, path: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    let real_root = PathValidator::real_root(vault_path)?;
+    let resolved = PathValidator::resolve_in_vault_at(vault_path, &real_root, Path::new(path))?;
+    let real = real_root.join(resolved.real_relative);
+    let read = tokio::task::spawn_blocking(move || {
+        let read = turbovault_core::safe_fs::read_regular_file(&real, limit);
+        // The read stops one byte past the limit; say how big the note is.
+        let size = matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge)
+            .then(|| std::fs::metadata(&real).map_or(limit.saturating_add(1), |meta| meta.len()));
+        (read, size)
+    })
+    .await
+    .map_err(|e| Error::Other(format!("rollback read task failed: {e}")))?;
+    match read {
+        (Ok(bytes), _) => Ok(Some(bytes)),
+        (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        (Err(error), Some(size)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            Err(Error::file_too_large(path, size, limit))
+        }
+        (Err(error), _) => Err(Error::io_at(path.to_string(), error)),
+    }
+}
+
+/// A snapshot too large to read back, reported against the note it would
+/// restore: the snapshot's own name means nothing to the caller.
+fn snapshot_too_large(note: &str, error: Error) -> Error {
+    match error {
+        Error::FileTooLarge { size, max, .. } => Error::file_too_large(note, size, max),
+        other => other,
     }
 }
 
@@ -697,6 +737,138 @@ mod tests {
         tokio::fs::read_to_string(temp_dir.path().join(path))
             .await
             .unwrap()
+    }
+
+    /// A rollback reads the note it is about to replace, so one past the
+    /// engine's read limit is refused as too large, by its vault-relative
+    /// path, and left as it was.
+    #[tokio::test]
+    async fn rollback_refuses_a_note_over_the_read_limit() {
+        let (temp_dir, audit_log, snapshot_store, engine) = setup_engine().await;
+        let engine = engine.with_read_limit(16);
+        let bulky = "a note longer than the limit\n";
+        let id = recorded_update(&temp_dir, &audit_log, &snapshot_store, bulky).await;
+
+        let error = engine.preview(&id, temp_dir.path()).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::FileTooLarge { path, max: 16, .. } if path == Path::new("test.md")),
+            "{error:?}"
+        );
+        for force in [false, true] {
+            let error = engine
+                .execute_checked(&id, temp_dir.path(), force)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::FileTooLarge { .. }), "{error:?}");
+            assert!(matches!(
+                engine.plan(&id, temp_dir.path(), force).await,
+                Err(Error::FileTooLarge { .. })
+            ));
+            assert!(matches!(
+                engine.plan_undo(&id, temp_dir.path(), force).await,
+                Err(Error::FileTooLarge { .. })
+            ));
+        }
+        assert_eq!(read(&temp_dir, "test.md").await, bulky);
+        let rollbacks = audit_log
+            .query(&AuditFilter::default().with_operation(OperationType::Rollback))
+            .await
+            .unwrap();
+        assert!(rollbacks.is_empty());
+    }
+
+    /// The note a move put in place is read to move it back, under the same
+    /// limit.
+    #[tokio::test]
+    async fn undoing_a_move_refuses_a_note_over_the_read_limit() {
+        let (temp_dir, audit_log, _snapshot_store, engine) = setup_engine().await;
+        let engine = engine.with_read_limit(16);
+        tokio::fs::write(
+            temp_dir.path().join("new.md"),
+            "a note longer than the limit\n",
+        )
+        .await
+        .unwrap();
+        let entry = AuditEntry::new(OperationType::Move, "old.md").with_new_path("new.md");
+        audit_log.record(&entry).await.unwrap();
+
+        let error = engine
+            .preview(&entry.id, temp_dir.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::FileTooLarge { path, .. } if path == Path::new("new.md")),
+            "{error:?}"
+        );
+        let error = engine
+            .plan_undo(&entry.id, temp_dir.path(), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::FileTooLarge { .. }), "{error:?}");
+        assert!(temp_dir.path().join("new.md").exists());
+        assert!(!temp_dir.path().join("old.md").exists());
+    }
+
+    /// A snapshot past the store's read limit can't be restored, and the
+    /// refusal names the note it would have replaced rather than the
+    /// snapshot's hash.
+    #[tokio::test]
+    async fn rollback_refuses_a_snapshot_over_the_read_limit() {
+        let (temp_dir, audit_log, snapshot_store, _engine) = setup_engine().await;
+        let id = recorded_update(&temp_dir, &audit_log, &snapshot_store, "new\n").await;
+        let small =
+            Arc::new(SnapshotStore::new(audit_log.snapshot_dir().to_path_buf()).with_read_limit(3));
+        let engine = RollbackEngine::new(audit_log.clone(), small);
+
+        let error = engine.execute(&id, temp_dir.path()).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::FileTooLarge { path, max: 3, .. } if path == Path::new("test.md")),
+            "{error:?}"
+        );
+        assert!(matches!(
+            engine.plan_undo(&id, temp_dir.path(), false).await,
+            Err(Error::FileTooLarge { .. })
+        ));
+        assert_eq!(read(&temp_dir, "test.md").await, "new\n");
+    }
+
+    /// The limit refuses what is too large and nothing else: a note at the
+    /// limit, or one reached through a link that stays inside the vault,
+    /// still rolls back.
+    #[tokio::test]
+    async fn rollback_still_works_within_the_read_limit() {
+        let (temp_dir, audit_log, snapshot_store, engine) = setup_engine().await;
+        let engine = engine.with_read_limit("new\n".len() as u64);
+        let id = recorded_update(&temp_dir, &audit_log, &snapshot_store, "new\n").await;
+
+        let preview = engine.preview(&id, temp_dir.path()).await.unwrap();
+        assert!(preview.would_modify);
+        assert!(preview.diff_preview.is_some());
+        engine.execute(&id, temp_dir.path()).await.unwrap();
+        assert_eq!(read(&temp_dir, "test.md").await, "old\n");
+    }
+
+    /// A note that is a link to another inside the vault was read before the
+    /// limit existed, and still is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_follows_a_link_that_stays_inside_the_vault() {
+        let (temp_dir, audit_log, snapshot_store, engine) = setup_engine().await;
+        let id = recorded_update(&temp_dir, &audit_log, &snapshot_store, "new\n").await;
+        tokio::fs::rename(
+            temp_dir.path().join("test.md"),
+            temp_dir.path().join("real.md"),
+        )
+        .await
+        .unwrap();
+        std::os::unix::fs::symlink("real.md", temp_dir.path().join("test.md")).unwrap();
+
+        let preview = engine.preview(&id, temp_dir.path()).await.unwrap();
+        assert!(preview.current_exists);
+        assert_eq!(
+            preview.current_hash,
+            Some(turbovault_core::compute_hash("new\n"))
+        );
     }
 
     /// A file edited after the operation is not silently put back: the edit

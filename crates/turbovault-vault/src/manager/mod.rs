@@ -24,6 +24,7 @@ use turbovault_core::prelude::*;
 // admits `.txt` and `.canvas`, because those are worth *discovering*, not
 // worth parsing as notes.
 use turbovault_core::is_note;
+use turbovault_core::safe_fs::VaultFiles;
 use turbovault_core::{
     Change, ChangePlan, PathValidator, Precondition, VaultGitConfig, WriteBackend, fold_file_name,
     path_to_slash,
@@ -95,6 +96,8 @@ pub struct ScannedNote {
     pub path: PathBuf,
     /// Size in bytes at scan time.
     pub size_bytes: u64,
+    /// Device, inode and metadata change time where the filesystem supplies them.
+    pub identity: Option<(u64, u64, i64, i64)>,
     /// Last-modified time exactly as the platform reports it.
     ///
     /// Kept as a `SystemTime` rather than a rounded integer because it doubles
@@ -117,6 +120,7 @@ impl ScannedNote {
     fn fingerprint(&self) -> FileFingerprint {
         FileFingerprint {
             size_bytes: self.size_bytes,
+            identity: self.identity,
             modified: self.modified,
         }
     }
@@ -133,6 +137,8 @@ pub struct SkippedNote {
     pub reason: String,
 }
 
+mod canvas;
+use canvas::*;
 mod freshness;
 mod paths;
 mod policy;
@@ -156,6 +162,14 @@ pub struct VaultManager {
     /// same way. See [`Skipped`]. std `Mutex`: the critical sections are map
     /// operations, with no `await`.
     skipped: StdMutex<HashMap<PathBuf, Skipped>>,
+    /// Why the last freshness pass could not finish, until a later pass does.
+    /// Readers that answer from the index report it, since the view they
+    /// read may be missing what the pass could not see. std `Mutex`: set and
+    /// read in one statement, with no `await`.
+    observation_problem: StdMutex<Option<String>>,
+    canvases: RwLock<HashMap<PathBuf, CanvasEntry>>,
+    canvas_index: RwLock<Option<CanvasIndex>>,
+    generation: std::sync::atomic::AtomicU64,
     audit_log: Option<Arc<AuditLog>>,
     snapshot_store: Option<Arc<SnapshotStore>>,
     /// write-substrate-layering M3a: the write dispatch chokepoint (design
@@ -200,6 +214,9 @@ pub struct VaultManager {
     /// The protected directory names, folded the way `protected_component`
     /// compares them, once rather than on every path component.
     protected_names: Vec<String>,
+    /// How the vault's files are opened for reading: a symlinked note reads
+    /// through while it stays inside the vault and outside protected places.
+    files: VaultFiles,
     /// The vault's own rules as last read from [`VAULT_POLICY_FILE`]. std
     /// `Mutex`: the critical section is a `stat` and, when the file changed,
     /// one small read.
@@ -249,9 +266,25 @@ impl VaultManager {
         //     idempotent (`apply` is a function of `(path, present)`). Sharing
         //     one registry + one drainer — repointing the handlers onto this
         //     manager — is bite 3b+4's job. Do NOT add dedup/sharing here.
+        // The vault's own rules are its owner's to write, so the file that
+        // holds them is out of the tools' reach like `.turbovault/` is.
+        let protected_names: Vec<String> = PROTECTED_COMPONENTS
+            .iter()
+            .copied()
+            .chain([VAULT_POLICY_FILE])
+            .chain(config.excluded_paths.iter().map(String::as_str))
+            .map(fold_file_name)
+            .collect();
+        // What a note that is a symlink may lead to: the same places the
+        // path checks keep a note's own path out of.
+        let files = VaultFiles::new(vault_path.clone(), &protected_names);
         let (substrate, reindex_queue) = match default_vault.write_backend {
             WriteBackend::Direct => (
-                WriteSubstrate::Direct(DirectSubstrate::new(vault_path.clone())),
+                WriteSubstrate::Direct(
+                    DirectSubstrate::new(vault_path.clone())
+                        .with_files(files.clone())
+                        .with_limit(write::plan_budget(config.max_file_size)),
+                ),
                 None,
             ),
             WriteBackend::Git => {
@@ -338,20 +371,12 @@ impl VaultManager {
         };
 
         let scan_spec = Arc::new(ScanSpec::new(&config, vault_path.clone()));
-        // The vault's own rules are its owner's to write, so the file that
-        // holds them is out of the tools' reach like `.turbovault/` is.
-        let protected_names = PROTECTED_COMPONENTS
-            .iter()
-            .copied()
-            .chain([VAULT_POLICY_FILE])
-            .chain(config.excluded_paths.iter().map(String::as_str))
-            .map(fold_file_name)
-            .collect();
 
         Ok(Self {
             real_root: OnceLock::new(),
             folds_names: OnceLock::new(),
             protected_names,
+            files,
             policy: StdMutex::new(policy::PolicyState::default()),
             config,
             link_graph: Arc::new(RwLock::new(LinkGraph::with_root(vault_path.clone()))),
@@ -359,6 +384,10 @@ impl VaultManager {
             parser,
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             skipped: StdMutex::new(HashMap::new()),
+            observation_problem: StdMutex::new(None),
+            canvases: RwLock::new(HashMap::new()),
+            canvas_index: RwLock::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
             audit_log: None,
             snapshot_store: None,
             substrate,
@@ -499,6 +528,14 @@ impl VaultManager {
         &self.vault_path
     }
 
+    /// The most bytes one write plan may write, and the most a change reads
+    /// back for undo data: 128 MiB, or `max_file_size` when that is larger.
+    /// Snapshots are written under it, so what reads them back (a rollback
+    /// engine, a snapshot store) takes it as its read limit.
+    pub fn read_budget(&self) -> u64 {
+        write::plan_budget(self.config.max_file_size)
+    }
+
     /// The name of the (single) vault this manager was built for. Lets the tool
     /// layer take one active-vault snapshot instead of re-resolving the active
     /// vault separately for the name and the manager.
@@ -532,6 +569,14 @@ impl VaultManager {
             }
         }
         rendered
+    }
+
+    /// Require an attached audit log before direct writes. The server sets
+    /// this even if opening the audit directory failed. Git has its own log.
+    pub fn require_direct_audit(&mut self) {
+        if let WriteSubstrate::Direct(direct) = &mut self.substrate {
+            direct.require_audit = true;
+        }
     }
 
     /// Set the audit log and snapshot store for operation tracking.

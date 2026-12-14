@@ -7,9 +7,10 @@
 //! the machine, a pipe, or a device that never ends. These helpers open only
 //! what is really a file, where it says it is.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Open `path` for reading, only if it is a regular file.
 ///
@@ -78,7 +79,12 @@ pub fn require_real_dir(path: &Path) -> io::Result<()> {
 ///
 /// This blocks. Call it from `spawn_blocking` in async code.
 pub fn read_regular_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = open_regular_file(path)?;
+    read_limited(open_regular_file(path)?, limit)
+}
+
+/// Read all of `file`, refusing more than `limit` bytes without ever reading
+/// beyond `limit + 1` of them.
+fn read_limited(file: File, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
@@ -88,6 +94,145 @@ pub fn read_regular_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// The folders a vault keeps away from the note tools, because what is in
+/// them is run or trusted: Git hooks, Obsidian plugins, TurboVault's own
+/// audit trail, installed packages.
+pub(crate) const PROTECTED_FOLDERS: [&str; 4] =
+    [".git", ".obsidian", ".turbovault", "node_modules"];
+
+/// Reading the files of one vault, where a note may be a symlink.
+///
+/// [`open_regular_file`] refuses every symlink, which is right for what
+/// TurboVault keeps for itself. A vault's own notes are different: people
+/// link one note to another, or a folder of notes into place, and those links
+/// have always read through. They may go on doing so while they stay inside
+/// the vault. A link is followed only when everything it leads to is
+///
+/// - a regular file,
+/// - inside the vault's real folder, and
+/// - not in or under a protected folder or file (`.git`, `.obsidian`,
+///   `.turbovault`, `node_modules`, and whatever else the vault protects).
+///
+/// Anything else is refused with an error that says which. A path that is no
+/// symlink opens as it does with [`open_regular_file`], so symlinks in the
+/// folders leading to a note stay the business of the vault's path
+/// resolution, which checks where the whole path lands before anything is
+/// opened. Writes are not affected: replacing a symlinked note replaces the link and never the file
+/// it points to.
+#[derive(Debug, Clone)]
+pub struct VaultFiles {
+    root: PathBuf,
+    /// Folded with [`crate::fold_file_name`], as the note tools compare names.
+    protected: HashSet<String>,
+}
+
+impl VaultFiles {
+    /// Files under `root`. `protected` names a link may not lead into, on top
+    /// of `.git`, `.obsidian`, `.turbovault` and `node_modules`.
+    pub fn new<I, S>(root: impl Into<PathBuf>, protected: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self {
+            root: root.into(),
+            protected: PROTECTED_FOLDERS
+                .iter()
+                .map(|name| crate::fold_file_name(name))
+                .chain(
+                    protected
+                        .into_iter()
+                        .map(|name| crate::fold_file_name(name.as_ref())),
+                )
+                .collect(),
+        }
+    }
+
+    /// Open the file at `path` for reading, only if it is a regular file in
+    /// the vault: itself, or what a symlink there leads to. See the type's
+    /// docs for what a link may lead to.
+    ///
+    /// The symlink is resolved first and the resolved path is what gets
+    /// opened, without following anything at its end. The opened file is then
+    /// checked to be the file the link still leads to, so a link swapped for
+    /// another between the two steps is refused rather than read.
+    ///
+    /// This blocks. Call it from `spawn_blocking` in async code.
+    pub fn open(&self, path: &Path) -> io::Result<File> {
+        if !std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return open_regular_file(path);
+        }
+        // A dangling link, or a loop, fails here; a dangling link is not found.
+        let real = std::fs::canonicalize(path)?;
+        let real_root = std::fs::canonicalize(&self.root)?;
+        let inside = real.strip_prefix(&real_root).map_err(|_| {
+            not_a_regular_file("it is a symbolic link to somewhere outside the vault")
+        })?;
+        if let Some(name) = inside.components().find_map(|component| match component {
+            std::path::Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                self.protected
+                    .contains(&crate::fold_file_name(&name))
+                    .then(|| name.into_owned())
+            }
+            _ => None,
+        }) {
+            return Err(not_a_regular_file(&format!(
+                "it is a symbolic link into {name}, which the note tools keep out of reach"
+            )));
+        }
+        // Looked at before the open so a pipe or a device is never opened.
+        if !std::fs::metadata(&real)?.is_file() {
+            return Err(not_a_regular_file(
+                "it is a symbolic link to something that is not a regular file",
+            ));
+        }
+        let file = no_follow(OpenOptions::new().read(true)).open(&real)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(not_a_regular_file(
+                "it is a symbolic link to something that is not a regular file",
+            ));
+        }
+        // Something along the way may have been swapped for a link elsewhere
+        // since the path was resolved, which `open` above would have followed
+        // without a word. What is open must still be what the path leads to.
+        let unchanged = std::fs::canonicalize(path).is_ok_and(|now| now == real)
+            && std::fs::metadata(path).is_ok_and(|now| same_file(&opened, &now));
+        if !unchanged {
+            return Err(not_a_regular_file(
+                "the symbolic link changed while it was being opened",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Read the file at `path` as [`Self::open`] opens it, refusing one
+    /// longer than `limit` bytes. No more than `limit + 1` bytes are ever
+    /// read, whatever size the file reports.
+    ///
+    /// This blocks. Call it from `spawn_blocking` in async code.
+    pub fn read(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        read_limited(self.open(path)?, limit)
+    }
+}
+
+/// Whether two files' metadata are of one file: the same device and inode on
+/// Unix. Elsewhere there is no id to compare, and the paths agreeing is all
+/// there is.
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// Make `options` create a file only its owner can read and write (0600 on
@@ -244,5 +389,116 @@ mod tests {
     fn a_device_is_refused_without_reading_it() {
         let refused = read_regular_file(Path::new("/dev/zero"), 16).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// A vault, a folder beside it standing in for the rest of the machine,
+    /// and the vault's files as the note tools read them.
+    #[cfg(unix)]
+    fn vault() -> (TempDir, PathBuf, PathBuf, VaultFiles) {
+        let dir = TempDir::new().unwrap();
+        let vault = dir.path().join("vault");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(vault.join("notes")).unwrap();
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(vault.join(".turbovault")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let files = VaultFiles::new(&vault, [".DS_Store"]);
+        (dir, vault, outside, files)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_note_in_the_vault_reads_through() {
+        let (_dir, vault, _outside, files) = vault();
+        std::fs::write(vault.join("notes/real.md"), "the note").unwrap();
+        std::os::unix::fs::symlink("notes/real.md", vault.join("alias.md")).unwrap();
+        std::os::unix::fs::symlink(vault.join("notes"), vault.join("folder")).unwrap();
+
+        assert_eq!(
+            files.read(&vault.join("alias.md"), 100).unwrap(),
+            b"the note"
+        );
+        assert_eq!(
+            files.read(&vault.join("folder/real.md"), 100).unwrap(),
+            b"the note"
+        );
+        // The limit holds through a link as it does without one.
+        let too_long = files.read(&vault.join("alias.md"), 3).unwrap_err();
+        assert_eq!(too_long.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_vault_is_refused_and_says_so() {
+        let (_dir, vault, outside, files) = vault();
+        std::fs::write(outside.join("secret.md"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), vault.join("leak.md")).unwrap();
+
+        let refused = files.open(&vault.join("leak.md")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            refused.to_string().contains("outside the vault"),
+            "{refused}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_into_a_protected_place_is_refused() {
+        let (_dir, vault, _outside, files) = vault();
+        std::fs::write(vault.join(".obsidian/app.json"), "{}").unwrap();
+        std::fs::write(vault.join(".turbovault/log"), "log").unwrap();
+        std::fs::write(vault.join("notes/.DS_Store"), "x").unwrap();
+        std::os::unix::fs::symlink(".obsidian/app.json", vault.join("a.md")).unwrap();
+        std::os::unix::fs::symlink(".turbovault/log", vault.join("b.md")).unwrap();
+        std::os::unix::fs::symlink("notes/.DS_Store", vault.join("d.md")).unwrap();
+
+        for link in ["a.md", "b.md", "d.md"] {
+            let refused = files.open(&vault.join(link)).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{link}");
+            assert!(
+                refused.to_string().contains("keep out of reach"),
+                "{link}: {refused}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_something_that_is_not_a_file_is_refused() {
+        let (_dir, vault, _outside, files) = vault();
+        std::os::unix::fs::symlink(vault.join("notes"), vault.join("folder.md")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", vault.join("zero.md")).unwrap();
+        // Outside the vault too, but the device is what is wrong with it.
+        for link in ["folder.md", "zero.md"] {
+            let refused = files.open(&vault.join(link)).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{link}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_not_found_and_a_loop_is_refused() {
+        let (_dir, vault, _outside, files) = vault();
+        std::os::unix::fs::symlink("nowhere.md", vault.join("dangling.md")).unwrap();
+        std::os::unix::fs::symlink("loop-b.md", vault.join("loop-a.md")).unwrap();
+        std::os::unix::fs::symlink("loop-a.md", vault.join("loop-b.md")).unwrap();
+
+        let missing = files.open(&vault.join("dangling.md")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(files.open(&vault.join("loop-a.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_opens_as_it_always_did() {
+        let (_dir, vault, _outside, files) = vault();
+        std::fs::write(vault.join("plain.md"), "plain").unwrap();
+        assert_eq!(files.read(&vault.join("plain.md"), 10).unwrap(), b"plain");
+        assert_eq!(
+            files.open(&vault.join("absent.md")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(files.open(&vault.join("notes")).is_err());
     }
 }

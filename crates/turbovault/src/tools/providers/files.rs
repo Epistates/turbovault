@@ -473,7 +473,11 @@ impl FileProvider {
             .ensure_exists(std::path::Path::new(&path))
             .await
             .map_err(to_mcp_error)?;
-        let backlinks = inbound_backlinks(&manager, &path).await?;
+        let (backlinks, generation, incomplete) = match inbound_backlinks(&manager, &path).await {
+            Ok((links, generation)) => (links, generation, false),
+            Err(_) if mode == "force" => (Vec::new(), manager.index_generation(), true),
+            Err(error) => return Err(error),
+        };
         if mode == "refuse" && !backlinks.is_empty() {
             return Err(McpError::invalid_params(format!(
                 "delete_note refused: '{path}' has {} inbound backlink(s): {}. Pass on_backlinks='rewrite-stale-callout' to strike them through, or force: true (the same as on_backlinks='force') to delete it and leave them broken.",
@@ -486,8 +490,16 @@ impl FileProvider {
                     .join(", ")
             )));
         }
-        self.confirm_destructive(ctx, delete_question(&path, &vault_name, &backlinks, mode))
-            .await?;
+        let mut question = delete_question(&path, &vault_name, &backlinks, mode);
+        if incomplete {
+            question.push_str(" The backlink check was incomplete. Links may break.");
+        }
+        self.confirm_destructive(ctx, question).await?;
+        if mode != "force" && manager.verify_links().await.map_err(to_mcp_error)? != generation {
+            return Err(McpError::invalid_params(
+                "Vault changed during delete. Review backlinks again.",
+            ));
+        }
         let message = self
             .resolve_commit_message(commit_message, || format!("delete_note {path}"))
             .await?;
@@ -535,6 +547,11 @@ impl FileProvider {
             },
         )
         .with_next_step("vault_health");
+        if incomplete {
+            response = response.with_warning(
+                "Forced deletion proceeded with an incomplete backlink check. Links may be broken.",
+            );
+        }
         if !canvases.is_empty() {
             response = response.with_warning(format!(
                 "These canvases still point at {path} and now show it as missing: {}. Edit them with read_canvas and write_canvas.",
@@ -726,8 +743,11 @@ fn delete_question(path: &str, vault_name: &str, backlinks: &[String], mode: &st
 ///
 /// Canvases that point at the note count too: deleting it would leave a
 /// missing-file card on each.
-async fn inbound_backlinks(manager: &Arc<VaultManager>, path: &str) -> McpResult<Vec<String>> {
-    manager.ensure_fresh_now().await;
+async fn inbound_backlinks(
+    manager: &Arc<VaultManager>,
+    path: &str,
+) -> McpResult<(Vec<String>, u64)> {
+    let generation = manager.verify_links().await.map_err(to_mcp_error)?;
     let full = manager
         .get_backlinks(std::path::Path::new(path))
         .await
@@ -742,5 +762,5 @@ async fn inbound_backlinks(manager: &Arc<VaultManager>, path: &str) -> McpResult
             .await
             .map_err(to_mcp_error)?,
     );
-    Ok(sources)
+    Ok((sources, generation))
 }

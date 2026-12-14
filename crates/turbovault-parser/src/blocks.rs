@@ -94,7 +94,10 @@ fn link_destination(destination: &str) -> String {
 
 /// The CommonMark extensions blocks are parsed with.
 fn block_options() -> Options {
-    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
 }
 
 /// Replace each match of `re` in `markdown` with `replace(captures)`, except
@@ -116,7 +119,7 @@ fn replace_outside_code(
         let Some(whole) = caps.get(0) else {
             continue;
         };
-        if in_code(&code, whole.start()) {
+        if in_code(&code, whole.start()) || crate::visibility::escaped(markdown, whole.start()) {
             continue;
         }
         out.push_str(&markdown[copied..whole.start()]);
@@ -371,11 +374,19 @@ fn details_spans(markdown: &str) -> Vec<DetailsSpan> {
     spans
 }
 
-/// Extract HTML `<details>` blocks and replace them with placeholders.
+struct DetailSlot {
+    offset: usize,
+    end: usize,
+    extra_lines: usize,
+    block: Option<ContentBlock>,
+}
+
+/// Each generated token has an exact source position. User text never
+/// selects a slot by its spelling.
 ///
 /// What a block holds is parsed as Markdown, in the same `context` one
 /// level of `<details>` deeper.
-fn extract_details_blocks(markdown: &str, context: Context) -> (Cow<'_, str>, Vec<ContentBlock>) {
+fn extract_details_blocks(markdown: &str, context: Context) -> (Cow<'_, str>, Vec<DetailSlot>) {
     if context.details_depth >= MAX_DETAILS_DEPTH || !markdown.contains("<details") {
         return (Cow::Borrowed(markdown), Vec::new());
     }
@@ -384,11 +395,14 @@ fn extract_details_blocks(markdown: &str, context: Context) -> (Cow<'_, str>, Ve
         return (Cow::Borrowed(markdown), Vec::new());
     }
 
+    let starts = line_start_offsets(markdown);
+    let mut extra_lines = 0;
     let mut details_blocks = Vec::with_capacity(spans.len());
     let mut result = String::with_capacity(markdown.len());
     let mut copied = 0;
     for span in spans {
         result.push_str(&markdown[copied..span.start]);
+        let inner_start = span.inner.start;
         let details_content = &markdown[span.inner];
 
         let summary = extract_summary(details_content);
@@ -403,38 +417,44 @@ fn extract_details_blocks(markdown: &str, context: Context) -> (Cow<'_, str>, Ve
             parse_fragment(
                 content,
                 Context {
-                    start_line: 1,
+                    start_line: context.start_line
+                        + line_index_of(
+                            &starts,
+                            inner_start + details_content.trim_end().len() - content.len(),
+                        ),
                     outer_item_line: None,
                     details_depth: context.details_depth + 1,
                     ..context
                 },
             )
         };
-        details_blocks.push(ContentBlock::Details {
+        let block = ContentBlock::Details {
             summary,
-            content: content.to_string(),
+            content: content.to_owned(),
             blocks: nested_blocks,
-        });
-
-        let placeholder = format!("\n[DETAILS_BLOCK_{}]\n", details_blocks.len() - 1);
-        // Pad back to the height the block occupied. The placeholder is
-        // shorter than what it replaces, so without this every line after a
-        // `<details>` block reports a number from higher up the document.
+        };
         let consumed_lines = markdown[span.start..span.end].matches('\n').count();
-        let placeholder_lines = placeholder.matches('\n').count();
-        // The placeholder has to be a paragraph of its own to be swapped
-        // for its block. A block written in the middle of a line would
-        // otherwise leave it in the text around it.
+        let mut added = 0;
         if !result.is_empty() && !result.ends_with('\n') {
             result.push('\n');
+            added += 1;
         }
-        result.push_str(&placeholder);
-        for _ in 0..consumed_lines.saturating_sub(placeholder_lines) {
-            result.push('\n');
-        }
+        let offset = result.len();
+        result.push_str("<!--tv-->");
         if !markdown[span.end..].starts_with(['\n', '\r']) {
             result.push('\n');
+            added += 1;
         }
+        for _ in added..consumed_lines {
+            result.push('\n');
+        }
+        extra_lines += added.saturating_sub(consumed_lines);
+        details_blocks.push(DetailSlot {
+            offset,
+            end: result.len(),
+            extra_lines,
+            block: Some(block),
+        });
         copied = span.end;
     }
     result.push_str(&markdown[copied..]);
@@ -712,6 +732,7 @@ struct BlockParserState {
     table_rows: Vec<Vec<String>>,
     current_row: Vec<String>,
     heading_level: Option<usize>,
+    explicit_id: Option<String>,
     heading_buffer: String,
     heading_inline: Vec<InlineElement>,
     in_paragraph: bool,
@@ -764,6 +785,7 @@ impl BlockParserState {
             table_rows: Vec::new(),
             current_row: Vec::new(),
             heading_level: None,
+            explicit_id: None,
             heading_buffer: String::new(),
             heading_inline: Vec::new(),
             in_paragraph: false,
@@ -1588,7 +1610,9 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             state.in_strikethrough = false;
         }
         Event::Code(text) => {
-            if state.in_heading {
+            if state.in_image || state.in_link {
+                state.link_text.push_str(&text);
+            } else if state.in_heading {
                 state.heading_buffer.push_str(&text);
                 state.heading_inline.push(InlineElement::Code {
                     value: text.to_string(),
@@ -1657,7 +1681,11 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                 state.link_url.clone()
             };
             let element = InlineElement::Link {
-                text: state.link_text.clone(),
+                text: if state.image_in_link && matches!(state.context.cells, Cells::Text) {
+                    String::new()
+                } else {
+                    state.link_text.clone()
+                },
                 url: url.clone(),
                 title: None,
                 line_offset,
@@ -1887,7 +1915,10 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                     inline: state.heading_inline.clone(),
                     // A heading with no text has no slug to offer, and one cut
                     // from its markup is worse than none.
-                    anchor: (!slug.is_empty()).then_some(slug),
+                    anchor: state
+                        .explicit_id
+                        .take()
+                        .or_else(|| (!slug.is_empty()).then_some(slug)),
                 });
             }
             state.in_heading = false;
@@ -2032,6 +2063,14 @@ pub fn parse_blocks_from_line(markdown: &str, start_line: usize) -> Vec<ContentB
 /// one (what a quote or a `<details>` block holds) that takes its line
 /// numbers and its settings from the parse around it.
 fn parse_fragment(markdown: &str, context: Context) -> Vec<ContentBlock> {
+    visit_fragment(markdown, context, None)
+}
+
+fn visit_fragment(
+    markdown: &str,
+    context: Context,
+    mut emit: Option<&mut dyn FnMut(ContentBlock)>,
+) -> Vec<ContentBlock> {
     let start_line = context.start_line;
     // A byte order mark is not text, and a lone `\r` is a line ending:
     // left alone, the first hides a heading on the first line and the
@@ -2041,6 +2080,7 @@ fn parse_fragment(markdown: &str, context: Context) -> Vec<ContentBlock> {
         .strip_prefix(crate::frontmatter::BYTE_ORDER_MARK)
         .unwrap_or(markdown);
     let markdown = &*crate::frontmatter::lone_cr_to_lf(markdown);
+    let markdown = &*crate::visible_body(markdown);
 
     // Pre-process wikilinks
     let preprocessed = preprocess_wikilinks(markdown);
@@ -2049,7 +2089,7 @@ fn parse_fragment(markdown: &str, context: Context) -> Vec<ContentBlock> {
     let preprocessed = preprocess_links_with_spaces(&preprocessed);
 
     // Extract details blocks
-    let (processed_markdown, details_blocks) = extract_details_blocks(&preprocessed, context);
+    let (processed_markdown, mut details_blocks) = extract_details_blocks(&preprocessed, context);
 
     // `into_offset_iter` carries each event's source span, which is the only
     // way a block learns where it sits. `current_line` was previously set once
@@ -2061,35 +2101,83 @@ fn parse_fragment(markdown: &str, context: Context) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
     let mut state = BlockParserState::new(context);
 
-    for (event, span) in parser {
-        state.current_line = start_line + line_index_of(&line_starts, span.start);
-        // The span runs to just past the node's last byte, so step back one to
-        // land inside the closing line rather than on the one after it.
-        state.current_end_line =
-            start_line + line_index_of(&line_starts, span.end.saturating_sub(1));
+    let mut heading_end = None;
+    let mut nested_alt = 0;
+    for (mut event, span) in parser {
+        // The state owns open containers. Completed top-level blocks can
+        // leave the parser before we consume the next event.
+        if !blocks.is_empty()
+            && let Some(emit) = emit.as_deref_mut()
+        {
+            blocks.drain(..).for_each(emit);
+        }
+        let line = |offset| {
+            let after = details_blocks.partition_point(|d| d.end <= offset);
+            let shift = if after == 0 {
+                0
+            } else {
+                details_blocks[after - 1].extra_lines
+            };
+            start_line + line_index_of(&line_starts, offset).saturating_sub(shift)
+        };
+        state.current_line = line(span.start);
+        state.current_end_line = line(span.end.saturating_sub(1));
+        if matches!(event, Event::Html(_) | Event::InlineHtml(_))
+            && let Ok(i) = details_blocks.binary_search_by_key(&span.start, |slot| slot.offset)
+            && let Some(detail) = details_blocks[i].block.take()
+        {
+            state.push_to_container(&mut blocks, detail);
+            continue;
+        }
+        if state.in_image {
+            match event {
+                Event::Start(Tag::Image { .. } | Tag::Link { .. }) => {
+                    nested_alt += 1;
+                    continue;
+                }
+                Event::End(TagEnd::Image | TagEnd::Link) if nested_alt > 0 => {
+                    nested_alt -= 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match &event {
+            Event::Start(Tag::Heading { .. }) => {
+                let attrs = crate::engine::HeadingAttributes::of(&processed_markdown[span.clone()]);
+                heading_end = attrs.as_ref().map(|a| span.start + a.text_end);
+                state.explicit_id = attrs.and_then(|a| a.id);
+            }
+            Event::End(TagEnd::Heading(_)) => heading_end = None,
+            Event::Text(text) if !state.in_code => {
+                let mut text = text.as_ref();
+                let mut cut = false;
+                if let Some(end) = heading_end {
+                    if span.start >= end {
+                        continue;
+                    }
+                    if span.end > end && span.len() == text.len() {
+                        text = &processed_markdown[span.start..end];
+                        cut = true;
+                    }
+                }
+                if text.contains("==") {
+                    static MARK: LazyLock<Regex> =
+                        LazyLock::new(|| Regex::new(r"==([^=\n]+)==").unwrap());
+                    event = Event::Text(MARK.replace_all(text, "$1").into_owned().into());
+                } else if cut {
+                    event = Event::Text(text.to_owned().into());
+                }
+            }
+            _ => {}
+        }
         process_event(event, &mut state, &mut blocks);
     }
-
     state.finalize(&mut blocks);
-
-    // Replace placeholders with actual Details blocks
-    let mut final_blocks = Vec::new();
-    for block in blocks {
-        let replaced = if let ContentBlock::Paragraph { content, .. } = &block {
-            let trimmed = content.trim();
-            trimmed
-                .strip_prefix("[DETAILS_BLOCK_")
-                .and_then(|s| s.strip_suffix(']'))
-                .and_then(|s| s.parse::<usize>().ok())
-                .and_then(|idx| details_blocks.get(idx).cloned())
-        } else {
-            None
-        };
-
-        final_blocks.push(replaced.unwrap_or(block));
+    if let Some(emit) = emit {
+        blocks.drain(..).for_each(emit);
     }
-
-    final_blocks
+    blocks
 }
 
 /// Extract plain text from markdown content.
@@ -2135,18 +2223,30 @@ fn parse_fragment(markdown: &str, context: Context) -> Vec<ContentBlock> {
 /// assert_eq!(plain, "See Note and display");
 /// ```
 pub fn to_plain_text(markdown: &str) -> String {
-    let blocks = parse_fragment(
+    let mut text = String::new();
+    visit_plain_text(markdown, |part| text.push_str(part));
+    text
+}
+
+/// Feed rendered text to a consumer one completed block at a time.
+/// Concatenating all chunks gives exactly [`to_plain_text`]. Preprocessing
+/// still needs the source document and nested containers retain their children.
+pub fn visit_plain_text(markdown: &str, mut emit: impl FnMut(&str)) {
+    let mut first = true;
+    visit_fragment(
         markdown,
         Context {
             cells: Cells::Text,
             ..Context::document(1)
         },
+        Some(&mut |block: ContentBlock| {
+            if !first {
+                emit("\n");
+            }
+            first = false;
+            emit(&block.to_plain_text());
+        }),
     );
-    blocks
-        .iter()
-        .map(ContentBlock::to_plain_text)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 // ============================================================================

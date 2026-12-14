@@ -135,7 +135,7 @@ impl VaultManager {
             return;
         }
         let mut state = self.reconcile.lock().await;
-        self.reconcile_holding(&mut state).await;
+        self.reconcile_read(&mut state).await;
     }
 
     /// Reconcile right now, ignoring both the schedule and the configured
@@ -150,7 +150,7 @@ impl VaultManager {
     pub async fn reconcile_now(&self) {
         self.flush_reindex().await;
         let mut state = self.reconcile.lock().await;
-        self.reconcile_holding(&mut state).await;
+        self.reconcile_read(&mut state).await;
     }
 
     /// The sweep half of [`Self::ensure_fresh`], with its schedule.
@@ -168,7 +168,7 @@ impl VaultManager {
         if !state.is_due() {
             return;
         }
-        self.reconcile_holding(&mut state).await;
+        self.reconcile_read(&mut state).await;
     }
 
     /// One reconcile pass. The caller holds the reconcile lock and has already
@@ -178,35 +178,138 @@ impl VaultManager {
     /// its flush guard: it orders one pass's fan-out against the next, so the
     /// search index can never be left holding an older revision of a path than
     /// the link graph.
-    pub(super) async fn reconcile_holding(&self, state: &mut ReconcileState) {
-        let started = Instant::now();
-        let changed = self.sweep_for_external_changes().await;
-        state.record(started.elapsed());
-        self.fire_change_listener(with_origin(changed, CommitOrigin::External))
-            .await;
+    async fn reconcile_read(&self, state: &mut ReconcileState) {
+        let verify = state
+            .last_verified
+            .is_some_and(|last| last.elapsed() >= Duration::from_secs(300));
+        if let Err(e) = self.reconcile_holding(state, verify, false).await {
+            tracing::warn!("Freshness scan incomplete: {e}");
+        }
     }
 
-    /// Compare a fresh scan against what the note cache believes and bring the
-    /// cache and link graph into line. Returns the vault-relative
-    /// `(path, present)` set that moved, in the shape the change listener and
-    /// the search index already consume.
-    pub(super) async fn sweep_for_external_changes(&self) -> Vec<(String, bool)> {
-        let spec = Arc::clone(&self.scan_spec);
-        let scanned = match tokio::task::spawn_blocking(move || spec.walk()).await {
-            Ok(Ok(scanned)) => scanned,
-            // A scan that fails leaves derived state exactly as it was. Acting
-            // on a partial walk would report every note it did not reach as
-            // deleted and tear the link graph down.
-            Ok(Err(e)) => {
-                tracing::warn!("freshness sweep: vault scan failed, derived state unchanged: {e}");
-                return Vec::new();
-            }
+    /// Current derived-state revision. Used to check long-running plans.
+    pub fn index_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Why the last freshness pass could not complete, or `None` when the
+    /// last one did. A search or backlink answer read while this is set may
+    /// come from a view that is missing what the pass could not see, so a
+    /// reader that answers from the index should say so.
+    pub fn observation_problem(&self) -> Option<String> {
+        self.observation_problem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_observation_problem(&self, problem: Option<String>) {
+        *self
+            .observation_problem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = problem;
+    }
+
+    /// Name a new derived-state revision. Call it after the state it
+    /// describes is published, never before: a cache keyed on the number
+    /// trusts that whatever it reads under it is final.
+    pub(crate) fn advance_generation(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Link-sensitive writes need a complete observation, independent of
+    /// read debounce and the optional background reconciliation setting.
+    pub async fn verify_links(&self) -> Result<u64> {
+        self.flush_reindex().await;
+        let mut state = self.reconcile.lock().await;
+        self.reconcile_holding(&mut state, true, true).await?;
+        if !self
+            .write_claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return Err(Error::concurrency_error(
+                "Write in progress during link verification".to_owned(),
+            ));
+        }
+        if let Some(path) = self
+            .file_cache
+            .read()
+            .await
+            .iter()
+            .find(|(_, entry)| entry.file.parse_error.is_some())
+            .map(|(path, _)| self.relative_path(path))
+        {
+            return Err(Error::validation_error(format!(
+                "Cannot verify backlinks in {path}. Repair invalid or over-limit properties before moving or deleting."
+            )));
+        }
+        if !self.skipped().is_empty()
+            || self
+                .canvases
+                .read()
+                .await
+                .values()
+                .any(|c| c.references.is_none())
+        {
+            return Err(Error::validation_error("Cannot verify all backlinks. Repair unreadable notes or canvases before moving or deleting.".to_string()));
+        }
+        Ok(self.index_generation())
+    }
+
+    async fn reconcile_holding(
+        &self,
+        state: &mut ReconcileState,
+        verify: bool,
+        strict: bool,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let (changed, complete) = match self.sweep_for_external_changes(verify, strict).await {
+            Ok(swept) => swept,
             Err(e) => {
-                tracing::warn!("freshness sweep: scan task failed, derived state unchanged: {e}");
-                return Vec::new();
+                self.set_observation_problem(Some(e.to_string()));
+                return Err(e);
             }
         };
+        state.record(started.elapsed());
+        if verify || state.last_verified.is_none() {
+            state.last_verified = Some(Instant::now());
+        }
+        self.fire_change_listener(with_origin(changed, CommitOrigin::External))
+            .await;
+        if !complete {
+            let problem =
+                Error::other("Incomplete vault observation. Retry when the vault settles.");
+            self.set_observation_problem(Some(problem.to_string()));
+            return Err(problem);
+        }
+        self.set_observation_problem(None);
+        Ok(())
+    }
 
+    async fn sweep_for_external_changes(
+        &self,
+        verify: bool,
+        strict: bool,
+    ) -> Result<(Vec<(String, bool)>, bool)> {
+        let spec = Arc::clone(&self.scan_spec);
+        let scanned = tokio::task::spawn_blocking(move || spec.walk())
+            .await
+            .map_err(|e| Error::other(format!("vault scan failed: {e}")))??;
+        if strict
+            && let Some(path) = scanned
+                .others
+                .iter()
+                .find(|p| is_note(p) || is_canvas_path(p))
+        {
+            return Err(Error::validation_error(format!(
+                "Cannot verify backlinks in {}. Review the file size and configured extensions.",
+                self.relative_path(path)
+            )));
+        }
+        self.refresh_canvases(&scanned.notes, verify).await;
         // The files that are not notes have no cache entry to compare, only
         // a listing the link graph resolves attachment links against. An
         // image added or removed outside this process changes no note, so
@@ -236,7 +339,7 @@ impl VaultManager {
                     // Same revision we parsed, read too close to its mtime
                     // for the fingerprint alone to say so.
                     (Some(found), Some(observed)) if observed.fingerprint == found => {
-                        if observed.racy {
+                        if verify || found.identity.is_none() || observed.racy {
                             racy.push((path.clone(), found, entry.file.metadata.checksum.clone()));
                         }
                     }
@@ -247,8 +350,15 @@ impl VaultManager {
                 }
             }
         }
-        for (path, found, checksum) in racy {
-            if let Some(edited) = self.recheck_racy(&path, found, &checksum).await {
+        let checks = futures::stream::iter(racy)
+            .map(|(path, found, checksum)| async move {
+                let result = self.recheck_racy(&path, found, &checksum).await;
+                (path, result)
+            })
+            .buffered(self.read_concurrency());
+        futures::pin_mut!(checks);
+        while let Some((path, result)) = checks.next().await {
+            if let Some(edited) = result? {
                 changed.push((path, edited));
             }
         }
@@ -260,9 +370,10 @@ impl VaultManager {
             let mut skipped = self.skipped();
             skipped.retain(|path, _| on_disk.contains_key(path));
             on_disk.retain(|path, found| {
-                !skipped
-                    .get(path)
-                    .is_some_and(|skipped| skipped.settled_at(*found))
+                verify
+                    || !skipped
+                        .get(path)
+                        .is_some_and(|skipped| skipped.settled_at(*found))
             });
         }
         // Whatever else the scan found that the cache had never heard of was
@@ -278,14 +389,33 @@ impl VaultManager {
                 .collect(),
         );
         if changed.is_empty() {
-            return Vec::new();
+            return Ok((Vec::new(), true));
         }
         tracing::debug!(
             "freshness sweep: {} path(s) changed outside this process",
             changed.len()
         );
-        self.sync_index(&changed).await;
-        changed
+        let mut complete = self.sync_index(&changed).await;
+        if verify {
+            let cache = self.file_cache.read().await;
+            // A note the index can't read is not a vault still settling:
+            // `verify_links` reports it as one to repair.
+            let skipped = self.skipped();
+            for (relative, present) in &changed {
+                let path = self.vault_path.join(relative);
+                if *present && !cache.contains_key(&path) && skipped.contains_key(&path) {
+                    continue;
+                }
+                if *present != cache.contains_key(&path)
+                    || cache
+                        .get(&path)
+                        .is_some_and(|entry| entry.observed.is_none())
+                {
+                    complete = false;
+                }
+            }
+        }
+        Ok((changed, complete))
     }
 
     /// Check a racy note (see [`Observed::racy`]) by content. `Some(present)`
@@ -297,8 +427,13 @@ impl VaultManager {
         path: &Path,
         found: FileFingerprint,
         checksum: &str,
-    ) -> Option<bool> {
-        match read_note_with_fingerprint(path, Some(found)).await {
+    ) -> Result<Option<bool>> {
+        match read_note_with_fingerprint(&self.files, path, Some(found), self.config.max_file_size)
+            .await
+        {
+            Ok(read) if read.observed.is_none() => Err(Error::concurrency_error(
+                "Note changed during verification".to_string(),
+            )),
             Ok(read) if turbovault_core::compute_hash(&read.content) == checksum => {
                 let mut cache = self.file_cache.write().await;
                 // Unless a write recorded a newer revision meanwhile.
@@ -307,21 +442,12 @@ impl VaultManager {
                 {
                     entry.observed = read.observed;
                 }
-                None
+                Ok(None)
             }
-            Ok(_) => Some(true),
-            Err(e) if e.error.kind() == std::io::ErrorKind::NotFound => Some(false),
-            // No longer text, so no longer the bytes we parsed.
-            Err(e) if e.error.kind() == std::io::ErrorKind::InvalidData => Some(true),
-            // Left racy, so the next pass looks again.
-            Err(e) => {
-                tracing::debug!(
-                    "freshness sweep: re-reading {}: {}",
-                    path.display(),
-                    e.error
-                );
-                None
-            }
+            Ok(_) => Ok(Some(true)),
+            Err(e) if e.error.kind() == std::io::ErrorKind::NotFound => Ok(Some(false)),
+            Err(e) if e.error.kind() == std::io::ErrorKind::InvalidData => Ok(Some(true)),
+            Err(e) => Err(Error::io_at(self.relative_path(path), e.error)),
         }
     }
 

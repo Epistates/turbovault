@@ -28,17 +28,9 @@ use crate::store::{ChunkRecord, NoteRecord};
 /// Characters of chunk text kept in a [`SearchHit::preview`].
 const PREVIEW_CHARS: usize = 200;
 
-/// The note at `path` as plain text, or its Markdown as written when
-/// rendering that panics.
-///
-/// A caller feeds the engine every note in turn, so a note that trips a bug
-/// in the Markdown parser would otherwise fail every pass that reaches it,
-/// and every search that starts with one. Its raw text still holds every
-/// word in it, so the note is chunked and embedded as it stands, and a
-/// warning names it.
-///
-/// The closure borrows only the note's text and returns a new `String`, so a
-/// panic leaves nothing half-updated behind it.
+/// Render visible text for embedding. A failed render falls back to
+/// Markdown with paired comments removed. Skip the text if even the
+/// visibility pass fails.
 fn plain_text(path: &str, content: &str) -> String {
     std::panic::catch_unwind(|| {
         #[cfg(test)]
@@ -46,10 +38,9 @@ fn plain_text(path: &str, content: &str) -> String {
         turbovault_parser::to_plain_text(content)
     })
     .unwrap_or_else(|_| {
-        tracing::warn!(
-            "Rendering {path} as plain text failed, so its Markdown is indexed as written"
-        );
-        content.to_string()
+        tracing::warn!("Plain text rendering failed for {path}, using filtered Markdown");
+        std::panic::catch_unwind(|| turbovault_parser::visible_body(content).into_owned())
+            .unwrap_or_default()
     })
 }
 
@@ -539,6 +530,7 @@ mod tests {
         let engine = IndexEngine::new(Arc::new(DeterministicEmbedder::new(16)), config());
 
         let odd = format!("{RENDER_PANIC_MARKER} lighthouse");
+        assert_eq!(plain_text("odd.md", &format!("{odd}%% hidden %%")), odd);
         assert!(engine.update_note("odd.md", &odd).await.unwrap());
         assert!(engine.update_note("plain.md", S1).await.unwrap());
 

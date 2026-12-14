@@ -21,4 +21,4 @@ pub use rollback::{
     RollbackEngine, RollbackPlan, RollbackPreview, RollbackResult, UndoPlan, UndoStep,
     is_replaced_by_move,
 };
-pub use snapshot::SnapshotStore;
+pub use snapshot::{DEFAULT_READ_LIMIT, SnapshotStore};

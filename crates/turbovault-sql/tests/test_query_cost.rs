@@ -97,7 +97,9 @@ fn an_expression_past_the_depth_limit_is_refused() {
         for terms in [200, 1_000, 100_000] {
             let outcome = query_in_child(shape, terms);
             assert!(
-                outcome.starts_with("Err(") && outcome.contains("levels deep"),
+                outcome.starts_with("Err(")
+                    && (outcome.contains("levels deep")
+                        || (terms == 100_000 && outcome.contains("64 KiB"))),
                 "{shape} x {terms}: {outcome}"
             );
         }

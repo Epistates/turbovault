@@ -190,6 +190,16 @@ impl ParsedContent {
     /// assert!(parsed.headings.is_empty());
     /// ```
     pub fn parse_with_options(content: &str, opts: ParseOptions) -> Self {
+        if !opts.parse_wikilinks
+            && !opts.parse_markdown_links
+            && !opts.parse_tags
+            && !opts.parse_headings
+            && !opts.parse_callouts
+            && !opts.parse_tasks
+            && !opts.parse_frontmatter
+        {
+            return Self::default();
+        }
         let engine = ParseEngine::new(content);
         let result = engine.parse(&opts);
 

@@ -712,6 +712,21 @@ impl<T: serde::Serialize> StandardResponse<T> {
         self
     }
 
+    /// Warn when the vault scan behind this answer did not finish. A reader
+    /// that answers from the index passes the freshness gate first, and a
+    /// scan that fails there is otherwise only logged, so the answer could
+    /// be missing notes it could not see without saying so.
+    pub(crate) fn with_observation_warning(self, manager: &VaultManager) -> Self {
+        match manager.observation_problem() {
+            Some(problem) => self.with_warning(format!(
+                "This answer may be incomplete: the last scan of the vault did not finish ({}). \
+                 Notes changed outside TurboVault may be missing until a scan completes",
+                problem.trim_end_matches('.')
+            )),
+            None => self,
+        }
+    }
+
     /// Add suggested next step
     pub fn with_next_step(mut self, step: impl Into<String>) -> Self {
         self.next_steps.push(step.into());
@@ -1453,6 +1468,7 @@ impl CoreToolHandler {
         manager: &mut VaultManager,
     ) -> Option<(Arc<AuditLog>, Arc<SnapshotStore>)> {
         let vault_path = manager.vault_path().clone();
+        manager.require_direct_audit();
         match AuditLog::new(&vault_path).await {
             Ok(audit_log) => {
                 // Kept under the cache root, out of the vault's reach, so a
@@ -1469,7 +1485,8 @@ impl CoreToolHandler {
                     .clone();
                 let snapshot_store = Arc::new(
                     SnapshotStore::new(audit_log.snapshot_dir().to_path_buf())
-                        .with_retention(retention),
+                        .with_retention(retention)
+                        .with_read_limit(manager.read_budget()),
                 );
                 manager.set_audit_log(audit_log.clone(), snapshot_store.clone());
                 // Apply the retention limits when the vault opens, so a
@@ -1491,7 +1508,7 @@ impl CoreToolHandler {
             }
             Err(error) => {
                 tracing::warn!(
-                    "Failed to initialize audit log for {}: {} (audit trail disabled)",
+                    "Failed to initialize audit log for {}: {} (direct writes disabled)",
                     vault_name,
                     error
                 );
@@ -1865,7 +1882,7 @@ impl CoreToolHandler {
     async fn get_audit_tools(&self) -> McpResult<AuditTools> {
         let vault_name = self.get_active_vault_name().await?;
         // Ensure vault manager exists (triggers audit log creation)
-        let _ = self.get_active_vault_manager().await?;
+        let manager = self.get_active_vault_manager().await?;
 
         let runtimes = self.runtimes.read().await;
         let runtime = runtimes.get(&vault_name);
@@ -1878,7 +1895,7 @@ impl CoreToolHandler {
             .and_then(|runtime| runtime.snapshot_store.clone())
             .ok_or_else(|| McpError::internal("Snapshot store not available".to_string()))?;
 
-        Ok(AuditTools::new(audit_log, snapshot_store))
+        Ok(AuditTools::new(audit_log, snapshot_store).with_read_limit(manager.read_budget()))
     }
 
     /// Get or build search engine for a given vault (cached, lazy-initialized)

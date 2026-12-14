@@ -7,8 +7,8 @@ toolchain; the main build never compiles it.
 | Target | What it drives |
 |---|---|
 | `parse_blocks` | `parse_blocks` and `to_plain_text`, the block parser behind outlines and grounding |
-| `parse_note` | The full per-file parse a vault runs, asserting every link span is a span of the note |
-| `frontmatter` | `parse_frontmatter_yaml` on arbitrary YAML |
+| `parse_note` | The full per-file parse a vault runs, checking link, field and property spans, selective views and incremental editor positions |
+| `frontmatter` | YAML and TOML reads plus YAML scalar spans and unchanged round trips |
 | `edit_blocks` | `EditEngine` parsing and applying SEARCH/REPLACE blocks, the closest-passage search included (input: note, NUL, edits) |
 | `rewrite_links` | The link rewriter a note move and delete run, with arbitrary note paths |
 

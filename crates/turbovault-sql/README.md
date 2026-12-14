@@ -65,7 +65,9 @@ let tags = session.query("SELECT tag, COUNT(*) as cnt FROM tags GROUP BY tag").a
 
 ## Supported SQL
 
-Only `SELECT` (and `SHOW COLUMNS`) statements run: the tables are a read-only view of the vault, so anything else is refused before it runs. Each query runs on a blocking thread for at most `QUERY_TIMEOUT` (10 seconds), and each result keeps its first `MAX_RESULT_ROWS` (1000) rows, reporting `truncated` and `total_rows` when cut. GlueSQL can't cancel a query, so one that times out finishes in the background.
+Each call accepts one `SELECT` or `SHOW COLUMNS` statement up to 64 KiB. Results keep the first 1,000 rows and report truncation. The CLI admits two disposable workers, with a 10 second deadline covering projection, loading and execution. It limits worker input to 64 MiB and output to 8 MiB. Apply deployment memory limits for intermediate results.
+
+Embedded sessions run in process. A timeout releases the caller while the GlueSQL thread keeps its execution slot until it finishes. Dispose of the timed-out session. Initialize the vault manager before building tables.
 
 Within `SELECT`, GlueSQL supports a practical subset of SQL:
 

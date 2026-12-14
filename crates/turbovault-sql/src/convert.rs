@@ -41,6 +41,16 @@ pub(crate) fn payload_to_json(payload: Payload) -> Value {
                 "count": results.len()
             })
         }
+        Payload::ShowColumns(columns) => {
+            let results: Vec<Value> = columns
+                .into_iter()
+                .map(|(field, data_type)| json!({"field": field, "type": format!("{data_type:?}")}))
+                .collect();
+            json!({
+                "rows": results,
+                "count": results.len()
+            })
+        }
         Payload::Insert(n) => json!({"type": "insert", "affected": n}),
         Payload::Update(n) => json!({"type": "update", "affected": n}),
         Payload::Delete(n) => json!({"type": "delete", "affected": n}),

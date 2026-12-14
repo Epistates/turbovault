@@ -137,14 +137,27 @@ mod engine;
 mod frontmatter;
 pub mod models;
 pub mod parsers;
+mod properties;
+pub use saphyr_parser::ScalarStyle as YamlScalarStyle;
+mod dataview;
+mod report;
+pub use dataview::FieldValue;
+pub use properties::{YamlScalar, rewrite_yaml_properties, rewrite_yaml_scalars, yaml_scalars};
 mod standalone;
+mod visibility;
+pub use report::{
+    Destination, DestinationMap, Diagnostic, EditorDocument, EmbedView, InlineField, ParseReport,
+    Section,
+};
+pub use visibility::{comment_ranges, visible_body};
 
 // Main exports
 pub use canvas::{Canvas, CanvasEdge, CanvasNode, CanvasReference, parse_canvas};
-pub use engine::ReferenceDefinition;
+pub use engine::{ReferenceDefinition, callout_body, reference_destinations};
 pub use frontmatter::{
     FrontmatterBlock, FrontmatterFormat, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_DEPTH,
     MAX_FRONTMATTER_VALUES, frontmatter_block, parse_frontmatter_toml, parse_frontmatter_yaml,
+    toml_string_ranges,
 };
 pub use models::TaskStatus;
 pub use parsers::Parser;
@@ -153,7 +166,7 @@ pub use standalone::{ParseOptions, ParsedContent};
 // Block-level parsing (for treemd integration)
 pub use blocks::{
     MAX_DETAILS_DEPTH, MAX_LIST_DEPTH, MAX_QUOTE_DEPTH, parse_blocks, parse_blocks_from_line,
-    slugify, to_plain_text,
+    slugify, to_plain_text, visit_plain_text,
 };
 
 // OKF citation parsing (`# Citations` convention)
@@ -170,6 +183,20 @@ pub use turbovault_core::{
 //
 // These functions provide granular parsing when you only need specific elements.
 // They all use the unified engine internally with LineIndex for efficient position tracking.
+
+/// Collect wiki links, embeds and internal Markdown links with a single parse.
+/// The ordering matches the legacy helpers. Same-note wiki anchors are kept.
+pub fn internal_links(content: &str) -> Vec<turbovault_core::Link> {
+    let mut parsed = ParsedContent::parse_with_options(content, ParseOptions::links_only());
+    parsed.wikilinks.append(&mut parsed.embeds);
+    parsed.wikilinks.extend(
+        parsed
+            .markdown_links
+            .into_iter()
+            .filter(|link| !matches!(link.type_, LinkType::ExternalLink | LinkType::Anchor)),
+    );
+    parsed.wikilinks
+}
 
 /// Parse wikilinks from content.
 ///
@@ -345,7 +372,9 @@ pub fn parse_callouts(content: &str) -> Vec<turbovault_core::Callout> {
 }
 
 /// Parse callouts with full multi-line content extraction. A callout's
-/// content is the quote's lines after the first, without their `>` markers.
+/// body is omitted when cumulative expansion would exceed eight times the
+/// input size or 256 KiB, whichever is larger. Check `body_omitted` and use
+/// [`callout_body`] to render an individual callout. Its content is the quote's lines after the first, without their `>` markers.
 ///
 /// # Example
 /// ```

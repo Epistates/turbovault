@@ -12,6 +12,11 @@ use turbovault_tools::{FileTools, WriteMode};
 
 use super::CoreToolHandler;
 
+/// The most bytes of a plugin's configuration file the host reads: 1 MiB. A
+/// configuration file is a few lines of settings, so one longer than this is
+/// a mistake or an attempt to make the host read a huge file into memory.
+const MAX_PLUGIN_CONFIG_BYTES: u64 = 1024 * 1024;
+
 /// Bridges the plugin contract onto the host's tool internals.
 ///
 /// Built PER PLUGIN. Carrying the plugin's validated namespace here is what
@@ -108,19 +113,18 @@ impl VaultHost for PluginVaultHost {
             .get_active_vault_manager()
             .await
             .map_err(map_host_error)?;
-        // The scan already stats every candidate to apply the size limit, so
-        // this metadata is free — which is the point: reconciling a large
-        // vault must not cost a full read per note.
         let mut listings = manager
-            .scan_vault_with_metadata()
-            .map_err(map_core_error)?
+            .notes_validated()
+            .await
             .into_iter()
             .map(|note| {
-                NoteListing::new(
+                let mut listing = NoteListing::new(
                     manager.relative_path(&note.path),
-                    note.size_bytes,
-                    note.modified_ms(),
-                )
+                    note.metadata.size,
+                    Some((note.metadata.modified_at * 1000.0) as u64),
+                );
+                listing.revision = Some(note.metadata.checksum.clone());
+                listing
             })
             .collect::<Vec<_>>();
         listings.sort_by(|left, right| left.path.cmp(&right.path));
@@ -280,7 +284,7 @@ impl VaultHost for PluginVaultHost {
         // Resolve symlinks too: a link inside `.obsidian/` pointing at
         // `~/.ssh/id_rsa` is inside the vault by path and outside it by
         // content, and the path check alone cannot tell the difference.
-        match tokio::fs::canonicalize(&resolved).await {
+        let real = match tokio::fs::canonicalize(&resolved).await {
             Ok(real) => {
                 let vault_root = tokio::fs::canonicalize(manager.vault_path())
                     .await
@@ -290,14 +294,28 @@ impl VaultHost for PluginVaultHost {
                         "config path {relative_path:?} resolves outside the vault"
                     )));
                 }
+                real
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(PluginError::internal(error.to_string())),
-        }
+        };
 
-        match tokio::fs::read(&resolved).await {
+        // The file read is the one just checked, with every link already
+        // followed, so a link swapped in after the check is refused rather
+        // than followed out of the vault. A link inside the vault still works.
+        let read = tokio::task::spawn_blocking(move || {
+            turbovault_core::safe_fs::read_regular_file(&real, MAX_PLUGIN_CONFIG_BYTES)
+        })
+        .await
+        .map_err(|error| PluginError::internal(error.to_string()))?;
+        match read {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                Err(PluginError::invalid_input(format!(
+                    "config file {relative_path:?} is larger than the {MAX_PLUGIN_CONFIG_BYTES}-byte limit"
+                )))
+            }
             Err(error) => Err(PluginError::internal(error.to_string())),
         }
     }

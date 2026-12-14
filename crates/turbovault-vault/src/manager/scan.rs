@@ -143,7 +143,8 @@ impl ScanSpec {
                 Err(e) => return Err(Error::io(e)),
             };
 
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry.map_err(Error::io)?;
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
@@ -155,8 +156,10 @@ impl ScanSpec {
                 // `file_type` reads `d_type` straight off the dirent where the
                 // platform supplies it, so the test costs no extra syscall, and
                 // it describes the link itself rather than its target.
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
+                let file_type = match entry.file_type() {
+                    Ok(value) => value,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io(e)),
                 };
                 if file_type.is_dir() {
                     stack.push(path);
@@ -179,8 +182,10 @@ impl ScanSpec {
                     continue;
                 }
 
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
+                let metadata = match entry.metadata() {
+                    Ok(value) => value,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io(e)),
                 };
                 if metadata.len() > self.max_file_size {
                     others.push(path);
@@ -189,6 +194,7 @@ impl ScanSpec {
                 notes.push(ScannedNote {
                     path,
                     size_bytes: metadata.len(),
+                    identity: FileFingerprint::identity(&metadata),
                     modified: metadata.modified().ok(),
                 });
             }
@@ -233,6 +239,22 @@ impl Walked {
     }
 }
 
+/// The bytes of the file at `path`, no more than `limit` of them.
+///
+/// A symlink there is followed only where `files` allows it
+/// ([`VaultFiles`]). That is the one rule every read of a vault's notes
+/// goes by, the indexing reads and a caller's alike.
+pub(super) async fn read_bounded(
+    files: &VaultFiles,
+    path: &Path,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let (files, path) = (files.clone(), path.to_owned());
+    tokio::task::spawn_blocking(move || files.read(&path, limit))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Read a note and fingerprint the exact revision that was read.
 ///
 /// The fingerprint is taken before and after the read and kept only if it did
@@ -250,14 +272,16 @@ impl Walked {
 /// the observation of the bytes that weren't text, so the caller can tell
 /// that revision apart from the next one.
 pub(super) async fn read_note_with_fingerprint(
+    files: &VaultFiles,
     path: &Path,
     expected: Option<FileFingerprint>,
+    limit: u64,
 ) -> NoteReadResult {
     let before = match expected {
         Some(fingerprint) => Some(fingerprint),
         None => FileFingerprint::observe(path).await,
     };
-    let bytes = tokio::fs::read(path).await?;
+    let bytes = read_bounded(files, path, limit).await?;
     let (after, times) = match FileFingerprint::observe_with_times(path).await {
         Some((fingerprint, times)) => (Some(fingerprint), times),
         None => (None, FileTimes::default()),
@@ -508,22 +532,43 @@ impl VaultManager {
         // of reads is parsed in parallel on the blocking pool, and only its
         // parsed notes are kept: the whole vault's raw text is never held at
         // once.
-        let notes = scanned.into_iter().filter(|note| is_note(&note.path));
-        let mut reads = futures::stream::iter(notes)
-            .map(|note| async move {
-                let fingerprint = note.fingerprint();
-                let read = read_note_with_fingerprint(&note.path, Some(fingerprint)).await;
-                (note.path, read)
-            })
-            .buffered(INITIAL_READ_CONCURRENCY);
+        self.refresh_canvases(&scanned, true).await;
+        let mut notes = scanned
+            .into_iter()
+            .filter(|note| is_note(&note.path))
+            .peekable();
         let parser = Arc::new(Parser::new(self.vault_path.clone()));
         let mut parsed = Vec::new();
         let mut skipped = HashMap::new();
-        loop {
-            let chunk: Vec<_> = reads.by_ref().take(INITIAL_PARSE_CHUNK).collect().await;
-            if chunk.is_empty() {
-                break;
+        while notes.peek().is_some() {
+            // Bound raw input by bytes as well as file count. A single
+            // configured large file always makes progress.
+            let mut group = Vec::new();
+            let mut bytes = 0u64;
+            while let Some(next) = notes.peek() {
+                if !group.is_empty()
+                    && (group.len() == INITIAL_PARSE_CHUNK
+                        || bytes.saturating_add(next.size_bytes) > 32 * 1024 * 1024)
+                {
+                    break;
+                }
+                bytes = bytes.saturating_add(next.size_bytes);
+                group.push(notes.next().expect("peeked"));
             }
+            let chunk = futures::stream::iter(group)
+                .map(|note| async move {
+                    let read = read_note_with_fingerprint(
+                        &self.files,
+                        &note.path,
+                        Some(note.fingerprint()),
+                        self.config.max_file_size.min(note.size_bytes),
+                    )
+                    .await;
+                    (note.path, read)
+                })
+                .buffered(INITIAL_READ_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
             let parser = Arc::clone(&parser);
             let (notes, left_out) =
                 tokio::task::spawn_blocking(move || parse_reads(&parser, chunk))
@@ -590,6 +635,7 @@ impl VaultManager {
     }
 
     /// Scan for markdown files in vault
+    #[cfg(test)]
     pub(super) fn scan_files(&self) -> Result<Vec<PathBuf>> {
         Ok(self
             .scan_files_with_metadata()?
@@ -651,7 +697,7 @@ impl VaultManager {
     ///
     /// A changed file that is not a note has no node, but a note may link
     /// or embed it, so the graph's listing of such files follows it too.
-    pub(super) async fn sync_index(&self, changed: &[(String, bool)]) {
+    pub(super) async fn sync_index(&self, changed: &[(String, bool)]) -> bool {
         let mut notes: Vec<(PathBuf, bool)> = Vec::new();
         let mut others: Vec<PathBuf> = Vec::new();
         for (rel_path, present) in changed {
@@ -662,9 +708,20 @@ impl VaultManager {
                 others.push(full_path);
             }
         }
+        if !changed.is_empty() {
+            self.advance_generation();
+        }
+        for path in others.iter().filter(|p| is_canvas_path(p)) {
+            self.sync_canvas(path).await;
+        }
         self.sync_attachments_at(others).await;
         if notes.is_empty() {
-            return;
+            // Canvases and attachments are published; say so, as the end of
+            // a note sync does.
+            if !changed.is_empty() {
+                self.advance_generation();
+            }
+            return true;
         }
 
         // Where each note stands on disk, read with overlapping I/O: a pull
@@ -672,7 +729,7 @@ impl VaultManager {
         // each read in turn. `buffered` keeps them in the order reported.
         let spec = Arc::clone(&self.scan_spec);
         let folds_names = self.folds_names();
-        let observed: Vec<(PathBuf, bool, Option<NoteReadResult>)> = futures::stream::iter(notes)
+        let reads = futures::stream::iter(notes)
             .map(|(full_path, present)| {
                 let spec = Arc::clone(&spec);
                 async move {
@@ -690,17 +747,50 @@ impl VaultManager {
                     .await
                     .unwrap_or(false);
                     let read = if present && in_scope {
-                        Some(read_note_with_fingerprint(&full_path, None).await)
+                        Some(
+                            read_note_with_fingerprint(
+                                &self.files,
+                                &full_path,
+                                None,
+                                self.config.max_file_size,
+                            )
+                            .await,
+                        )
                     } else {
                         None
                     };
                     (full_path, in_scope, read)
                 }
             })
-            .buffered(INITIAL_READ_CONCURRENCY)
-            .collect()
-            .await;
+            .buffered(self.read_concurrency());
+        futures::pin_mut!(reads);
+        let mut complete = true;
+        let mut observed = Vec::new();
+        let mut bytes = 0;
+        while let Some(item) = reads.next().await {
+            if let Some(Ok(read)) = &item.2 {
+                bytes += read.content.len();
+            }
+            observed.push(item);
+            if bytes >= 32 * 1024 * 1024 || observed.len() >= SYNC_CHUNK {
+                complete &= self.publish_notes(std::mem::take(&mut observed)).await;
+                bytes = 0;
+            }
+        }
+        if !observed.is_empty() {
+            complete &= self.publish_notes(observed).await;
+        }
+        self.advance_generation();
+        complete
+    }
 
+    pub(super) fn read_concurrency(&self) -> usize {
+        (64 * 1024 * 1024 / self.config.max_file_size.max(1))
+            .clamp(1, INITIAL_READ_CONCURRENCY as u64) as usize
+    }
+
+    async fn publish_notes(&self, observed: Vec<(PathBuf, bool, Option<NoteReadResult>)>) -> bool {
+        let mut complete = true;
         // Parsing is CPU work; it runs on the blocking pool, notes in
         // parallel, and comes back in the same order.
         let parser = Parser::new(self.vault_path.clone());
@@ -748,6 +838,7 @@ impl VaultManager {
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("index sync task failed, derived state unchanged: {e}");
+            complete = false;
             Vec::new()
         });
 
@@ -765,6 +856,7 @@ impl VaultManager {
                     match update {
                         IndexUpdate::Upsert(vault_file, _) => {
                             if let Err(e) = graph.add_file(vault_file) {
+                                complete = false;
                                 tracing::warn!(
                                     "Graph add_file failed for {}: {}",
                                     full_path.display(),
@@ -772,6 +864,7 @@ impl VaultManager {
                                 );
                             }
                             if let Err(e) = graph.update_links(vault_file) {
+                                complete = false;
                                 tracing::warn!(
                                     "Graph update_links failed for {}: {}",
                                     full_path.display(),
@@ -782,7 +875,7 @@ impl VaultManager {
                         IndexUpdate::Remove | IndexUpdate::Exclude(_) => {
                             let _ = graph.remove_file(full_path);
                         }
-                        IndexUpdate::Skip => {}
+                        IndexUpdate::Skip => complete = false,
                     }
                 }
             }
@@ -816,6 +909,7 @@ impl VaultManager {
             }
             skipped.extend(excluded);
         }
+        complete
     }
 
     /// Bring the link graph's listing of files that are not notes into line
@@ -882,12 +976,13 @@ impl VaultManager {
     }
 
     /// Parse a single file and return VaultFile
-    #[instrument(skip(self), fields(file = ?path), name = "vault_parse_file")]
+    #[instrument(skip_all, name = "vault_parse_file")]
     pub async fn parse_file(&self, path: &Path) -> Result<VaultFile> {
         let full_path = self.resolve_path(path)?;
-        let read = read_note_with_fingerprint(&full_path, None)
-            .await
-            .map_err(|e| Error::io_at(self.relative_path(&full_path), e.error))?;
+        let read =
+            read_note_with_fingerprint(&self.files, &full_path, None, self.config.max_file_size)
+                .await
+                .map_err(|e| Error::io_at(self.relative_path(&full_path), e.error))?;
         self.parse_read(&full_path, &read)
     }
 
@@ -898,12 +993,29 @@ impl VaultManager {
     /// `write_file`/`delete_file` paths.
     pub async fn refresh_file_state(&self, path: &Path) -> Result<()> {
         let full_path = self.resolve_path(path)?;
+        // Bumped on both sides of the work. The first tells a plan in flight
+        // that the vault is changing. The second is the one derived caches
+        // trust: the generation names state that is already published, so a
+        // reader that builds from the old graph under the first number is
+        // discarded when the second arrives.
+        self.advance_generation();
+        let result = self.publish_file_state(full_path).await;
+        self.advance_generation();
+        result
+    }
+
+    async fn publish_file_state(&self, full_path: PathBuf) -> Result<()> {
+        if is_canvas_path(&full_path) {
+            self.sync_canvas(&full_path).await;
+        }
         if !is_note(&full_path) {
             // No node or cache entry, but notes may link to it.
             self.sync_attachments_at(vec![full_path]).await;
             return Ok(());
         }
-        match read_note_with_fingerprint(&full_path, None).await {
+        match read_note_with_fingerprint(&self.files, &full_path, None, self.config.max_file_size)
+            .await
+        {
             Ok(read) => {
                 let vault_file = self.parse_read(&full_path, &read)?;
                 {
@@ -930,7 +1042,12 @@ impl VaultManager {
     /// Scan vault and return list of all markdown files
     #[instrument(skip(self), name = "vault_scan")]
     pub async fn scan_vault(&self) -> Result<Vec<PathBuf>> {
-        self.scan_files()
+        let spec = Arc::clone(&self.scan_spec);
+        tokio::task::spawn_blocking(move || {
+            Ok(spec.walk()?.notes.into_iter().map(|n| n.path).collect())
+        })
+        .await
+        .map_err(|e| Error::other(format!("vault scan failed: {e}")))?
     }
 
     /// Return clones of all `VaultFile` objects currently in the in-memory cache.

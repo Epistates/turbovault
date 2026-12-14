@@ -275,7 +275,7 @@ pub struct SearchEngine {
 /// Bumped whenever what goes into a document changes (fields, title rules,
 /// plain-text conversion, how words are split), so a persisted index from an
 /// older layout is rebuilt rather than trusted.
-const SEARCH_INDEX_VERSION: u32 = 3;
+const SEARCH_INDEX_VERSION: u32 = 4;
 
 /// The file in a persisted index directory saying what it indexes.
 const INDEX_MARKER: &str = "turbovault-index.json";
@@ -654,10 +654,13 @@ impl SearchEngine {
         })
     }
 
-    /// Every note in the cache, as indexing needs it, built in parallel.
-    async fn note_documents(&self) -> Result<Vec<NoteDocument>> {
+    /// Select shared cache entries before allocating searchable text.
+    async fn notes_to_index(
+        &self,
+        mut indexed: Option<&mut HashMap<String, String>>,
+    ) -> Vec<(String, Arc<VaultFile>)> {
         let notes = self.manager.notes_validated().await;
-        let notes: Vec<(String, Arc<VaultFile>)> = notes
+        notes
             .into_iter()
             .filter(|file| turbovault_core::is_note(&file.path))
             // turbovault-2ag: index docs by VAULT-RELATIVE path so the
@@ -665,10 +668,36 @@ impl SearchEngine {
             // git-diff relative path). Keying the initial build by the
             // absolute path made `apply_changes`'s relative `delete_term`
             // miss, leaving a stale duplicate doc on every edit.
-            .map(|file| (self.manager.relative_path(&file.path), file))
-            .collect();
+            .filter_map(|file| {
+                let path = self.manager.relative_path(&file.path);
+                if let Some(previous) = indexed.as_deref_mut()
+                    && previous.get(&path) == Some(&file.metadata.checksum)
+                {
+                    previous.remove(&path);
+                    return None;
+                }
+                Some((path, file))
+            })
+            .collect()
+    }
+
+    /// Materialize one bounded chunk while the remainder stays shared.
+    async fn next_documents(
+        notes: &mut std::iter::Peekable<std::vec::IntoIter<(String, Arc<VaultFile>)>>,
+    ) -> Result<Vec<NoteDocument>> {
+        let mut chunk = Vec::new();
+        let mut bytes = 0;
+        while let Some((_, file)) = notes.peek() {
+            if !chunk.is_empty()
+                && (chunk.len() >= 1024 || bytes + file.content.len() > 32 * 1024 * 1024)
+            {
+                break;
+            }
+            bytes += file.content.len();
+            chunk.push(notes.next().expect("peeked"));
+        }
         tokio::task::spawn_blocking(move || {
-            notes
+            chunk
                 .into_par_iter()
                 .map(|(rel_path, file)| NoteDocument::new(rel_path, &file))
                 .collect()
@@ -729,15 +758,17 @@ impl SearchEngine {
 
     /// Index every note, replacing whatever the index held.
     async fn reindex_all(&self) -> Result<()> {
-        let notes = self.note_documents().await?;
+        let mut notes = self.notes_to_index(None).await.into_iter().peekable();
         let mut writer = self.writer.lock().await;
         writer
             .delete_all_documents()
             .map_err(|e| Error::other(format!("Failed to clear index: {e}")))?;
-        for note in notes {
-            writer
-                .add_document(self.document(note))
-                .map_err(|e| Error::other(format!("Failed to index: {e}")))?;
+        while notes.peek().is_some() {
+            for note in Self::next_documents(&mut notes).await? {
+                writer
+                    .add_document(self.document(note))
+                    .map_err(|e| Error::other(format!("Failed to index: {e}")))?;
+            }
         }
         self.commit(&mut writer)
     }
@@ -746,21 +777,24 @@ impl SearchEngine {
     /// the notes whose content hash differs from what was indexed. Returns
     /// how many notes it re-indexed or removed.
     async fn reconcile(&self) -> Result<usize> {
-        let indexed = self.indexed_checksums()?;
-        let notes = self.note_documents().await?;
+        let mut remaining = self.indexed_checksums()?;
+        // Compare cheap cache keys before tokenizing any content. Remaining
+        // keys are exactly the old documents to remove or replace.
+        let notes = self.notes_to_index(Some(&mut remaining)).await;
+        if notes.is_empty() && remaining.is_empty() {
+            return Ok(0);
+        }
         let mut writer = self.writer.lock().await;
-        let mut remaining = indexed;
-        let mut changed = 0usize;
-        for note in notes {
-            match remaining.remove(&note.rel_path) {
-                Some(checksum) if checksum == note.checksum => {}
-                _ => {
+        let mut changed = notes.len();
+        let mut notes = notes.into_iter().peekable();
+        while notes.peek().is_some() {
+            for note in Self::next_documents(&mut notes).await? {
+                if remaining.remove(&note.rel_path).is_some() {
                     writer.delete_term(Term::from_field_text(self.fields.path, &note.rel_path));
-                    writer
-                        .add_document(self.document(note))
-                        .map_err(|e| Error::other(format!("Failed to index: {e}")))?;
-                    changed += 1;
                 }
+                writer
+                    .add_document(self.document(note))
+                    .map_err(|e| Error::other(format!("Failed to index: {e}")))?;
             }
         }
         for gone in remaining.keys() {
@@ -848,7 +882,7 @@ impl SearchEngine {
     }
 
     /// Simple keyword search
-    #[instrument(skip(self), fields(query = query), name = "search_query")]
+    #[instrument(skip_all, name = "search_query")]
     pub async fn search(&self, query: &str) -> Result<Vec<SearchResultInfo>> {
         self.advanced_search(SearchQuery::new(query).limit(10))
             .await
@@ -878,7 +912,7 @@ impl SearchEngine {
 
     /// Find the notes that share the most distinctive words with the note at
     /// `path`, most alike first.
-    #[instrument(skip(self), fields(path = path, limit = limit), name = "search_find_related")]
+    #[instrument(skip_all, fields(limit = limit), name = "search_find_related")]
     pub async fn find_related(&self, path: &str, limit: usize) -> Result<Vec<SearchResultInfo>> {
         self.advanced_search(SearchQuery::related_to(path).limit(limit))
             .await
@@ -2517,6 +2551,27 @@ mod tests {
             serde_json::to_string(&marker).unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_text_projection_reindexes_unchanged_notes() {
+        let (vault, manager) = vault_with(&[("a.md", "visible %% ghostword %%")]).await;
+        let index_dir = tempfile::TempDir::new().unwrap();
+        let dir = index_dir.path().join("index");
+        let (engine, _) = SearchEngine::open_counting(manager.clone(), &dir)
+            .await
+            .unwrap();
+        drop(engine);
+        let marker = IndexMarker {
+            version: SEARCH_INDEX_VERSION - 1,
+            turbovault: env!("CARGO_PKG_VERSION").to_string(),
+            vault: vault.path().to_path_buf(),
+        };
+        std::fs::write(dir.join(INDEX_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        let (engine, count) = SearchEngine::open_counting(manager, &dir).await.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(paths(&engine.search("visible").await.unwrap()), ["a.md"]);
+        assert!(engine.search("ghostword").await.unwrap().is_empty());
     }
 
     /// An index the previous layout wrote has none of the fields this one

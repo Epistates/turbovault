@@ -198,6 +198,9 @@ pub struct NoteListing {
     /// content it replaced. Pair it with `size_bytes`, and fall back to a
     /// version comparison when correctness matters more than the extra read.
     pub modified_ms: Option<u64>,
+    /// Content revision when already available from the host index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 impl NoteListing {
@@ -207,6 +210,7 @@ impl NoteListing {
             path: path.into(),
             size_bytes,
             modified_ms,
+            revision: None,
         }
     }
 
@@ -218,7 +222,8 @@ impl NoteListing {
     /// should combine this with the event feed, which reports the write
     /// regardless.
     pub fn looks_unchanged_from(&self, previous: &Self) -> bool {
-        self.size_bytes == previous.size_bytes
+        self.revision == previous.revision
+            && self.size_bytes == previous.size_bytes
             && self.modified_ms.is_some()
             && self.modified_ms == previous.modified_ms
     }

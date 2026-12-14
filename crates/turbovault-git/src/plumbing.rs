@@ -151,8 +151,8 @@ impl VaultRepo {
     /// ref** (this is `commit-tree`, not `commit`). The ref advance is a separate
     /// CAS step (GWS.3). Returns the new commit oid.
     #[instrument(
-        skip(self),
-        fields(tree = %tree, n_parents = parents.len(), message = %message),
+        skip_all,
+        fields(tree = %tree, n_parents = parents.len()),
         name = "git_commit_tree"
     )]
     pub fn commit_tree(&self, tree: Oid, parents: &[Oid], message: &str) -> Result<Oid> {

@@ -17,6 +17,15 @@ struct Move<'a> {
 
 fuzz_target!(|m: Move<'_>| {
     let links = links_in(m.content);
-    let _ = rewrite_links_from(m.source, m.content, &links, m.old, m.new);
+    let rewritten = rewrite_links_from(m.source, m.content, &links, m.old, m.new);
+    let after = links_in(&rewritten);
+    assert_eq!(links.len(), after.len());
+    for (before, after) in links.iter().zip(&after) {
+        assert_eq!(before.type_, after.type_);
+        assert_eq!(
+            before.target.split_once('#').map(|(_, f)| f),
+            after.target.split_once('#').map(|(_, f)| f),
+        );
+    }
     let _ = wrap_links_as_stale(m.content, &links);
 });

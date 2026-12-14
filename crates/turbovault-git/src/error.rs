@@ -20,6 +20,17 @@ pub enum Error {
     #[error("not a git repository: {0}")]
     NotARepo(PathBuf),
 
+    /// HEAD already advanced. The resync marker keeps recovery idempotent.
+    #[error(
+        "commit {commit} landed, but writing it to the working tree failed: {reason}. Recovery pending. Do not replay this write."
+    )]
+    Committed {
+        /// Durable commit identifier.
+        commit: git2::Oid,
+        /// Materialization or marker cleanup failure.
+        reason: String,
+    },
+
     /// Underlying libgit2 error.
     #[error("git error: {0}")]
     Git(#[from] git2::Error),

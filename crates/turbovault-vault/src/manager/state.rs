@@ -18,10 +18,23 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FileFingerprint {
     pub(super) size_bytes: u64,
+    pub(super) identity: Option<(u64, u64, i64, i64)>,
     pub(super) modified: Option<SystemTime>,
 }
 
 impl FileFingerprint {
+    // ctime changes on a metadata-preserving save. A replacement can also
+    // change inode. Platforms without these signals verify bytes instead.
+    #[cfg(unix)]
+    pub(super) fn identity(m: &std::fs::Metadata) -> Option<(u64, u64, i64, i64)> {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    pub(super) fn identity(_: &std::fs::Metadata) -> Option<(u64, u64, i64, i64)> {
+        None
+    }
+
     pub(super) async fn observe(path: &Path) -> Option<Self> {
         Self::observe_with_times(path)
             .await
@@ -33,6 +46,7 @@ impl FileFingerprint {
         let metadata = tokio::fs::metadata(path).await.ok()?;
         let fingerprint = Self {
             size_bytes: metadata.len(),
+            identity: Self::identity(&metadata),
             modified: metadata.modified().ok(),
         };
         Some((fingerprint, FileTimes::of(&metadata)))
@@ -202,6 +216,7 @@ pub(super) struct ReconcileState {
     pub(super) last_finished: Option<Instant>,
     /// What that sweep cost, which sets how long until the next one is due.
     pub(super) last_cost: Duration,
+    pub(super) last_verified: Option<Instant>,
 }
 
 impl ReconcileState {
@@ -209,6 +224,7 @@ impl ReconcileState {
         Self {
             last_finished: None,
             last_cost: Duration::ZERO,
+            last_verified: None,
         }
     }
 

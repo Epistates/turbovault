@@ -409,7 +409,10 @@ impl Snapshot {
                 };
                 let target_note = &self.notes[target];
                 let found = match fragment.strip_prefix('^') {
-                    Some(block) => has_block(&target_note.content, block),
+                    Some(block) => target_note
+                        .blocks
+                        .iter()
+                        .any(|b| b.block_id.as_deref() == Some(block.trim())),
                     None => has_heading(target_note, fragment),
                 };
                 if found {
@@ -1156,24 +1159,30 @@ fn collect_files(root: &Path, folder: &Path, files: &mut Vec<String>, folders: &
 /// both sides compare as slugs. `A#B` names the heading `B` under `A`; the
 /// last part is the one that must exist.
 fn has_heading(note: &VaultFile, fragment: &str) -> bool {
-    let wanted = fragment.rsplit('#').next().unwrap_or(fragment);
-    let wanted = slugify(&markdown_link_target(wanted));
-    if wanted.is_empty() {
+    let path: Vec<_> = fragment
+        .split('#')
+        .map(|s| slugify(&markdown_link_target(s)))
+        .collect();
+    if path.last().is_none_or(String::is_empty) {
         return true;
     }
-    note.headings.iter().any(|heading| {
-        slugify(&heading.text) == wanted || heading.anchor.as_deref() == Some(wanted.as_str())
-    })
-}
-
-/// Whether `content` has the block id `block`: `^block` ending a line.
-fn has_block(content: &str, block: &str) -> bool {
-    let marker = format!("^{}", block.trim());
-    content.lines().any(|line| {
-        let line = line.trim_end();
-        line.strip_suffix(marker.as_str())
-            .is_some_and(|before| before.is_empty() || before.ends_with(char::is_whitespace))
-    })
+    let mut parents: Vec<(u8, String, Option<&str>)> = Vec::new();
+    for h in &note.headings {
+        while parents.last().is_some_and(|(level, ..)| *level >= h.level) {
+            parents.pop();
+        }
+        parents.push((h.level, slugify(&h.text), h.anchor.as_deref()));
+        if parents.len() >= path.len()
+            && path
+                .iter()
+                .rev()
+                .zip(parents.iter().rev())
+                .all(|(want, (_, text, id))| want == text || *id == Some(want.as_str()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a note's name is worth looking for in other notes' text. A short
@@ -1333,6 +1342,12 @@ mod tests {
 
     #[test]
     fn a_block_id_ends_a_line() {
+        let has_block = |text: &str, id: &str| {
+            let file = turbovault_parser::Parser::new("/vault".into())
+                .parse_file(Path::new("a.md"), text)
+                .unwrap();
+            file.blocks_with_ids().contains_key(id)
+        };
         assert!(has_block("A claim. ^abc123\nNext.", "abc123"));
         assert!(has_block("^solo", "solo"));
         assert!(!has_block("A claim. ^abc1234", "abc123"));

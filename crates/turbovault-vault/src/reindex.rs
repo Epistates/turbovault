@@ -400,6 +400,9 @@ pub async fn apply_commit_diff(
             let _ = graph.remove_file(&full_path);
         }
     }
+    // After the graph holds the commit, so a cache keyed on the generation
+    // cannot pair the new number with the old graph.
+    manager.advance_generation();
     Ok(changes)
 }
 

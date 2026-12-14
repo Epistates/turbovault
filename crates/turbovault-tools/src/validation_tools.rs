@@ -299,13 +299,11 @@ async fn unreadable_frontmatter_at(
             Err(reason) => Some(reason),
         },
     }?;
-    // Where the YAML parser stopped, as a line of the note.
-    let line = match block.format {
-        FrontmatterFormat::Toml => None,
-        _ => yaml_serde::from_str::<serde_json::Value>(written)
-            .err()
-            .and_then(|error| error.location())
-            .map(|location| first + location.line().saturating_sub(1)),
-    };
+    // Never deserialize a second time without the frontmatter budgets.
+    let line = reason
+        .rsplit_once(" at line ")
+        .and_then(|(_, suffix)| suffix.split_whitespace().next())
+        .and_then(|line| line.parse::<usize>().ok())
+        .map(|line| first.saturating_add(line.saturating_sub(1)));
     Some((reason, line.unwrap_or(first)))
 }

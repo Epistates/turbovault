@@ -4,8 +4,8 @@
 //! If two operations produce the same content, only one copy is stored on disk.
 
 use sha2::{Digest, Sha256};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,9 +20,16 @@ const PRUNE_EVERY: usize = 32;
 /// The longest a store that keeps writing goes without a retention pass.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// The most bytes a store or a rollback engine reads back by default: 128 MiB,
+/// the least a vault's write plan budget allows. A snapshot is written under
+/// that budget, so a vault with a larger `max_file_size` sets its own limit
+/// ([`SnapshotStore::with_read_limit`], [`crate::RollbackEngine::with_read_limit`]).
+pub const DEFAULT_READ_LIMIT: u64 = 128 * 1024 * 1024;
+
 /// Content-addressed snapshot store
 pub struct SnapshotStore {
     snapshot_dir: PathBuf,
+    read_limit: u64,
     retention: SnapshotRetention,
     written: AtomicUsize,
     /// When this store last applied its retention limits; `None` until its
@@ -38,6 +45,7 @@ impl SnapshotStore {
     pub fn new(snapshot_dir: PathBuf) -> Self {
         Self {
             snapshot_dir,
+            read_limit: DEFAULT_READ_LIMIT,
             retention: SnapshotRetention::default(),
             written: AtomicUsize::new(0),
             last_prune: Mutex::new(None),
@@ -50,6 +58,15 @@ impl SnapshotStore {
     /// opens a vault).
     pub fn with_retention(mut self, retention: SnapshotRetention) -> Self {
         self.retention = retention;
+        self
+    }
+
+    /// Refuse to read back a snapshot longer than `limit` bytes
+    /// ([`DEFAULT_READ_LIMIT`] unless set). A server passes its write plan
+    /// budget, which bounds what any snapshot was written with, so a file
+    /// swapped into the snapshot folder can't be read into memory whole.
+    pub fn with_read_limit(mut self, limit: u64) -> Self {
+        self.read_limit = limit;
         self
     }
 
@@ -71,6 +88,7 @@ impl SnapshotStore {
         let dir = self.snapshot_dir.clone();
         let bytes = content.to_vec();
         let expected = id.clone();
+        let limit = self.read_limit;
         let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
             // Neither the folder nor a snapshot in it is followed if it is a
             // symlink, so a store planted with links writes nowhere but the
@@ -79,7 +97,9 @@ impl SnapshotStore {
             let path = dir.join(&expected);
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_file() => {
-                    if read_regular(&path).is_ok_and(|held| content_address(&held) == expected) {
+                    if safe_fs::read_regular_file(&path, limit)
+                        .is_ok_and(|held| content_address(&held) == expected)
+                    {
                         // Mark it used now, so retention keeps it as long as
                         // it keeps being recorded.
                         if let Ok(file) =
@@ -154,6 +174,15 @@ impl SnapshotStore {
         let dir = self.snapshot_dir.clone();
         let retention = self.retention.clone();
         tokio::task::spawn_blocking(move || {
+            require_real_dir(&dir).map_err(Error::io)?;
+            if let Some(parent) = dir.parent()
+                && parent
+                    .join("pending-audit.json")
+                    .try_exists()
+                    .map_err(Error::io)?
+            {
+                return Ok(0);
+            }
             let mut snapshots = Vec::new();
             for entry in std::fs::read_dir(&dir).map_err(Error::io)? {
                 let entry = entry.map_err(Error::io)?;
@@ -200,13 +229,18 @@ impl SnapshotStore {
     /// `id` must be a snapshot id as [`Self::store`] returns it, 64 lowercase
     /// hex digits; anything else is refused before the store is touched. Only
     /// a regular file in the snapshot folder is read, never one a symlink
-    /// points to.
+    /// points to. One longer than the store's read limit is refused with
+    /// [`Error::FileTooLarge`], naming the snapshot's file.
     pub async fn retrieve_bytes(&self, id: &str) -> Result<Vec<u8>> {
         let path = self.snapshot_path(id)?;
         let dir = self.snapshot_dir.clone();
-        let read = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-            require_real_dir(&dir)?;
-            read_regular(&path)
+        let limit = self.read_limit;
+        let read = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || -> io::Result<Vec<u8>> {
+                require_real_dir(&dir)?;
+                safe_fs::read_regular_file(&path, limit)
+            }
         })
         .await
         .map_err(|e| Error::Other(format!("snapshot read task failed: {e}")))?;
@@ -214,6 +248,13 @@ impl SnapshotStore {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::not_found(format!("Snapshot not found: {id}")));
+            }
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                // The read stops one byte past the limit, so ask for the size.
+                let size = tokio::fs::metadata(&path)
+                    .await
+                    .map_or(limit.saturating_add(1), |meta| meta.len());
+                return Err(Error::file_too_large(id, size, limit));
             }
             Err(error) => return Err(Error::io(error)),
         };
@@ -270,13 +311,6 @@ fn content_address(content: &[u8]) -> String {
 /// anyone, so it is a file name only once it can't be a path.
 fn is_snapshot_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// The bytes of the regular file at `path`, never one a symlink points to.
-fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    safe_fs::open_regular_file(path)?.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -366,6 +400,36 @@ mod tests {
         assert_eq!(store.prune().await.unwrap(), 1);
         assert!(!store.exists(&a));
         assert!(store.exists(&b) && store.exists(&c));
+    }
+
+    /// A snapshot is read back under the store's limit: one over it is
+    /// refused as too large, not read into memory, while one at the limit
+    /// still comes back.
+    #[tokio::test]
+    async fn retrieve_refuses_a_snapshot_over_the_read_limit() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let writer = SnapshotStore::new(temp_dir.path().to_path_buf());
+        let big = writer.store("0123456789 and more").await.unwrap();
+        let exact = writer.store("0123456789").await.unwrap();
+
+        let store = SnapshotStore::new(temp_dir.path().to_path_buf()).with_read_limit(10);
+        let error = store.retrieve_bytes(&big).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::FileTooLarge {
+                    size: 19,
+                    max: 10,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(matches!(
+            store.retrieve(&big).await,
+            Err(Error::FileTooLarge { .. })
+        ));
+        assert_eq!(store.retrieve(&exact).await.unwrap(), "0123456789");
     }
 
     /// A snapshot stored again counts as used again, so a note's current

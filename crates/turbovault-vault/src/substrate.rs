@@ -21,7 +21,10 @@ use tokio::sync::Mutex;
 
 use turbovault_audit::{AuditEntry, AuditLog, OperationType, SnapshotStore};
 use turbovault_core::{
-    Change, ChangePlan, Error, Precondition, Result, create_dir_all_under, write_atomic_under,
+    Change, ChangePlan, Error, Precondition, Result,
+    atomic_write::write_guarded_under,
+    create_dir_all_under,
+    safe_fs::{self, VaultFiles},
 };
 use turbovault_git::{CommitHook, CommitLocks, VaultRepo};
 
@@ -39,6 +42,14 @@ pub struct ApplyOutcome {
     pub changed: Vec<(String, bool)>,
     /// git: the commit oid as hex. direct: `None`.
     pub commit: Option<String>,
+    /// ID of the Git commit or the direct transaction.
+    pub transaction_id: String,
+    /// Whether the direct audit chain accepted all applied entries (None for Git).
+    pub audit_durable: Option<bool>,
+    /// Whether undo data was retained at the end of this apply.
+    pub undo_available: bool,
+    /// The write landed but checkout or audit finalization needs attention. Never replay.
+    pub recovery_pending: bool,
     /// `true` when the plan was applied all-or-nothing: git always (one
     /// commit), direct only for a single-change plan. A multi-change direct
     /// plan is best-effort — sequential, no rollback — so it reports `false`
@@ -55,7 +66,38 @@ pub struct ApplyOutcome {
     pub error: Option<Error>,
 }
 
+tokio::task_local! {
+    static RECEIPTS: std::cell::RefCell<Vec<serde_json::Value>>;
+}
+
+/// Capture the effects of all manager writes in one request, including
+/// helpers that ordinarily return only a path or a content hash.
+pub async fn with_write_receipts<F: std::future::Future>(
+    call: F,
+) -> (F::Output, Vec<serde_json::Value>) {
+    RECEIPTS
+        .scope(Default::default(), async move {
+            let response = call.await;
+            (response, RECEIPTS.with(|r| r.take()))
+        })
+        .await
+}
+
 impl ApplyOutcome {
+    pub(crate) fn capture(&self) {
+        let _ = RECEIPTS.try_with(|receipts| {
+            receipts.borrow_mut().push(serde_json::json!({
+                "transaction_id": self.transaction_id,
+                "commit": self.commit,
+                "audit_durable": self.audit_durable,
+                "undo_available": self.undo_available,
+                "recovery_pending": self.recovery_pending,
+                "partial": self.error.is_some() && !self.changed.is_empty(),
+                "changed_paths": self.changed.len()
+            }));
+        });
+    }
+
     /// Re-raise a best-effort apply's error, for callers that want
     /// all-or-nothing `Result` semantics (every single-op mutator, and the
     /// link-aware tool-layer writes). Callers run their post-apply index
@@ -82,7 +124,7 @@ impl WriteSubstrate {
     /// Apply `plan` with the configured backend.
     pub async fn apply(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
         match self {
-            WriteSubstrate::Direct(direct) => direct.apply(plan).await,
+            WriteSubstrate::Direct(direct) => Box::pin(direct.apply(plan)).await,
             WriteSubstrate::Git(git) => git.apply(plan).await,
         }
     }
@@ -149,10 +191,26 @@ fn ensure_one_change_per_path(plan: &ChangePlan) -> Result<()> {
 /// Any other failure is an error, not an absence. Reading "could not read" as
 /// "was not there" recorded an overwrite as a create and dropped the
 /// pre-image a rollback needs.
-async fn read_if_present(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
-    match tokio::fs::read(path).await {
+///
+/// A symlink there is read through where `files` allows it, so undo data
+/// holds the note's text as a read of it shows it. The write that follows
+/// replaces the link rather than its target (see `write_atomic`).
+async fn read_if_present(
+    files: &VaultFiles,
+    rel: &str,
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<Option<Vec<u8>>> {
+    let (files, path) = (files.clone(), path.to_owned());
+    match tokio::task::spawn_blocking(move || files.read(&path, limit))
+        .await
+        .map_err(|_| Error::other("preimage read interrupted"))?
+    {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // A refused link or file is said with the note's name, as a read of
+        // it is. Any other failure keeps the plain I/O error it always was.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Error::io_at(rel, e)),
         Err(e) => Err(Error::io(e)),
     }
 }
@@ -177,7 +235,12 @@ fn hash_bytes(bytes: &[u8]) -> String {
 /// M3a DoD): it returns the changed paths and the manager updates the link
 /// graph + file cache after `apply` returns (R7).
 pub struct DirectSubstrate {
+    pub(crate) require_audit: bool,
+    limit: u64,
     vault_path: PathBuf,
+    /// How a file is read for its undo data and its recheck: a note that is
+    /// a symlink reads through only where [`VaultFiles`] allows.
+    files: VaultFiles,
     /// R6: serializes the check-preconditions -> apply window in-process,
     /// closing the TOCTOU window the pre-M3a per-op mutators left open
     /// between their hash check and their write. Other processes writing the
@@ -196,11 +259,25 @@ impl DirectSubstrate {
     /// A direct substrate writing into `vault_path`.
     pub fn new(vault_path: PathBuf) -> Self {
         Self {
+            files: VaultFiles::new(vault_path.clone(), [] as [&str; 0]),
             vault_path,
+            limit: 10 * 1024 * 1024,
+            require_audit: false,
             write_lock: Mutex::new(()),
             audit_log: None,
             snapshot_store: None,
         }
+    }
+
+    /// Read files as `files` does, which knows the vault's protected names.
+    pub(crate) fn with_files(mut self, files: VaultFiles) -> Self {
+        self.files = files;
+        self
+    }
+
+    pub(crate) fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = limit;
+        self
     }
 
     /// Wired by `VaultManager::set_audit_log` — the Direct arm owns the
@@ -230,8 +307,8 @@ impl DirectSubstrate {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
+            safe_fs::require_real_dir(&state_dir)?;
+            let file = safe_fs::no_follow(std::fs::OpenOptions::new().create(true))
                 .truncate(false)
                 .write(true)
                 .open(state_dir.join("write.lock"))?;
@@ -261,12 +338,27 @@ impl DirectSubstrate {
     /// changes one path twice is refused before anything is checked.
     pub async fn apply(&self, plan: &ChangePlan) -> Result<ApplyOutcome> {
         ensure_one_change_per_path(plan)?;
+        if self.require_audit && self.audit_log.is_none() {
+            return Err(Error::other(
+                "Direct writes are disabled until audit storage is available. Repair the vault audit directory and reopen the vault.",
+            ));
+        }
         let _guard = self.write_lock.lock().await;
         // The in-process lock orders this process's writes; the file lock
         // orders them against other processes writing the same vault (one
         // per Claude Desktop conversation), as the git backend's does.
         // Released when the handle drops at the end of the apply.
         let _vault_lock = self.lock_vault().await?;
+        let intent = self.vault_path.join(".turbovault/audit/pending-audit.json");
+        match tokio::fs::symlink_metadata(&intent).await {
+            Ok(_) => {
+                return Err(Error::other(
+                    "Previous write requires audit reconciliation. Inspect .turbovault/audit/pending-audit.json before writing again.",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io(e)),
+        }
 
         // Every precondition is checked against current on-disk bytes before
         // any change is applied — a stale read aborts the whole plan with
@@ -275,7 +367,8 @@ impl DirectSubstrate {
         for (path, precondition) in &plan.preconditions {
             // Anything other than "absent" (e.g. EACCES) is a real I/O
             // failure, not a precondition mismatch.
-            let before = read_if_present(&self.full_path(path)).await?;
+            let before =
+                read_if_present(&self.files, path, &self.full_path(path), self.limit).await?;
             Self::check_precondition(path, precondition, before.as_deref())?;
         }
 
@@ -299,36 +392,60 @@ impl DirectSubstrate {
                 .map_or_else(ChangePlan::new_transaction_id, str::to_string),
         };
 
+        let mut outcome = ApplyOutcome {
+            atomic,
+            transaction_id: recorded.transaction_id.clone(),
+            audit_durable: Some(self.audit_log.is_some()),
+            ..Default::default()
+        };
+        let mut snapshots = Vec::new();
         for (idx, change) in plan.changes.iter().enumerate() {
-            let applied = match change {
-                Change::Upsert { path, content } => self.upsert(path, content, &recorded).await,
-                Change::Remove { path } => self.remove(path, &recorded).await,
-                Change::Rename { from, to } => self.rename(from, to, &recorded).await,
+            let applied = if outcome.recovery_pending {
+                Err(Error::other(
+                    "Stopped after a landed write with unfinished audit. Reconcile before continuing.",
+                ))
+            } else {
+                Box::pin(self.apply_change(change, plan, &recorded, &intent)).await
             };
-            if let Err(e) = applied {
-                // Report what landed instead of discarding it with `?` —
-                // the changes before `idx` are genuinely on disk and the
-                // manager still has to index them. The typed error rides
-                // along so an all-or-nothing caller can re-raise it
-                // (`ApplyOutcome::into_result`) and the batch can report it
-                // per-operation.
-                return Ok(ApplyOutcome {
-                    changed: changes_to_outcome(&plan.changes[..idx]),
-                    commit: None,
-                    atomic,
-                    failed_at: Some(idx),
-                    error: Some(e),
-                });
+            match applied {
+                Ok(entries) => {
+                    if let Some(log) = &self.audit_log {
+                        for entry in &entries {
+                            if let Some(id) = &entry.before_snapshot_id {
+                                snapshots.push(id.clone());
+                            }
+                            if log.record(entry).await.is_err() {
+                                outcome.audit_durable = Some(false);
+                                outcome.recovery_pending = true;
+                                break;
+                            }
+                        }
+                        if !outcome.recovery_pending
+                            && tokio::fs::remove_file(&intent).await.is_err()
+                        {
+                            outcome.recovery_pending = true;
+                        }
+                        if outcome.recovery_pending {
+                            tracing::error!("Write applied. Pending audit requires reconciliation");
+                        }
+                    }
+                }
+                Err(e) => {
+                    outcome.failed_at = Some(idx);
+                    outcome.error = Some(e);
+                    break;
+                }
             }
         }
-
-        Ok(ApplyOutcome {
-            changed: changes_to_outcome(&plan.changes),
-            commit: None,
-            atomic,
-            failed_at: None,
-            error: None,
-        })
+        let count = outcome.failed_at.unwrap_or(plan.changes.len());
+        outcome.changed = changes_to_outcome(&plan.changes[..count]);
+        outcome.undo_available = count > 0
+            && outcome.audit_durable == Some(true)
+            && self
+                .snapshot_store
+                .as_ref()
+                .is_some_and(|store| snapshots.iter().all(|id| store.exists(id)));
+        Ok(outcome)
     }
 
     /// Enforced working-tree CAS: `apply` reads the current on-disk bytes and
@@ -376,143 +493,150 @@ impl DirectSubstrate {
         }
     }
 
-    /// Write `content` to `path` via temp+rename — the pre-M3a
-    /// `VaultManager::write_file` body.
-    async fn upsert(&self, path: &str, content: &[u8], recorded: &Recorded<'_>) -> Result<()> {
-        let full = self.full_path(path);
-        let before = read_if_present(&full).await?;
-
-        let bytes = content.to_vec();
-        let target = full.clone();
-        let root = self.vault_path.clone();
-        tokio::task::spawn_blocking(move || write_atomic_under(&root, &target, &bytes))
-            .await
-            .map_err(|e| Error::other(format!("write task failed: {e}")))?
-            .map_err(Error::io)?;
-
-        let operation = if before.is_some() {
-            OperationType::Update
-        } else {
-            OperationType::Create
-        };
-        self.record_audit(
-            path,
-            operation,
-            before.as_deref(),
-            Some(content),
-            None,
-            recorded,
-        )
-        .await;
-        Ok(())
-    }
-
-    /// The pre-M3a `VaultManager::delete_file` body.
-    async fn remove(&self, path: &str, recorded: &Recorded<'_>) -> Result<()> {
-        let full = self.full_path(path);
-        let before = read_if_present(&full).await?;
-        // A caller that registered an `ExpectExists`/`ExpectBlob` precondition
-        // for `path` (VaultManager's delete_file does) already had the gate
-        // above confirm it exists, so a NotFound here is a race with
-        // something else removing it between that check and this call. A
-        // caller applying a raw plan with no precondition can land here with
-        // a path that was never confirmed to exist at all. Either way,
-        // translate it the same way a direct missing-file read would
-        // (Error::file_not_found), not the OS's raw NotFound text.
-        tokio::fs::remove_file(&full)
-            .await
-            .map_err(|e| Error::io_at(path, e))?;
-        self.record_audit(
-            path,
-            OperationType::Delete,
-            before.as_deref(),
-            None,
-            None,
-            recorded,
-        )
-        .await;
-        Ok(())
-    }
-
-    /// The pre-M3a `VaultManager::move_file` body (rename with cross-device
-    /// fallback; raw bytes preserved for non-UTF-8 attachments).
-    async fn rename(&self, from: &str, to: &str, recorded: &Recorded<'_>) -> Result<()> {
-        let from_full = self.full_path(from);
-        let to_full = self.full_path(to);
-        // Same NotFound translation as `remove`, and the same caveat: only a
-        // plan that registered a precondition for `from` (ChangePlan::rename
-        // does) had the gate above confirm it exists first, so this can be
-        // either that race or a `from` that was never confirmed at all.
-        let bytes = tokio::fs::read(&from_full)
-            .await
-            .map_err(|e| Error::io_at(from, e))?;
-        // A note the move replaces is kept as a before-image, so the audit
-        // trail can bring it back. A rename that only changes the case of a
-        // name, on a filesystem that ignores case, replaces nothing.
-        let replaced = if same_file(&from_full, &to_full) {
-            None
-        } else {
-            read_if_present(&to_full).await?
-        };
-
-        if let Some(parent) = to_full.parent() {
-            let (root, parent) = (self.vault_path.clone(), parent.to_path_buf());
-            tokio::task::spawn_blocking(move || create_dir_all_under(&root, &parent))
-                .await
-                .map_err(|e| Error::other(format!("rename task failed: {e}")))?
-                .map_err(Error::io)?;
-        }
-        match tokio::fs::rename(&from_full, &to_full).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                tokio::fs::copy(&from_full, &to_full)
-                    .await
-                    .map_err(Error::io)?;
-                if let Err(del_err) = tokio::fs::remove_file(&from_full).await {
-                    let _ = tokio::fs::remove_file(&to_full).await;
-                    return Err(Error::io(del_err));
-                }
+    async fn current(&self, path: &str, plan: &ChangePlan) -> Result<Option<Vec<u8>>> {
+        let bytes = read_if_present(&self.files, path, &self.full_path(path), self.limit).await?;
+        for (rel, expected) in &plan.preconditions {
+            if rel == path {
+                Self::check_precondition(path, expected, bytes.as_deref())?;
             }
-            Err(e) => return Err(Error::io(e)),
         }
-
-        // The note at `to` was replaced by the one moved there: recorded
-        // first, as an update of `to`, in the same transaction, so undoing
-        // the move (or the transaction) puts it back.
-        if let Some(replaced) = &replaced {
-            let marked = mark_replaced_by_move(recorded.metadata);
-            let companion = Recorded {
-                metadata: marked.as_ref(),
-                transaction_id: recorded.transaction_id.clone(),
-            };
-            self.record_audit(
-                to,
-                OperationType::Update,
-                Some(replaced),
-                Some(&bytes),
-                None,
-                &companion,
-            )
-            .await;
-        }
-
-        // A move changes location, not content: before == after.
-        self.record_audit(
-            from,
-            OperationType::Move,
-            Some(&bytes),
-            Some(&bytes),
-            Some(to),
-            recorded,
-        )
-        .await;
-        Ok(())
+        Ok(bytes)
     }
 
-    /// Fire-and-forget audit + snapshot recording (never blocks/fails the
-    /// write). Snapshots hold the exact bytes, text or not, so a note saved
-    /// in another encoding can be rolled back too.
-    async fn record_audit(
+    /// Prepare undo data and a durable description before publishing each
+    /// change. Leave the intent in place on interruption or append failure.
+    async fn apply_change(
+        &self,
+        change: &Change,
+        plan: &ChangePlan,
+        recorded: &Recorded<'_>,
+        intent: &std::path::Path,
+    ) -> Result<Vec<AuditEntry>> {
+        let (path, to) = match change {
+            Change::Upsert { path, .. } | Change::Remove { path } => (path, None),
+            Change::Rename { from, to } => (from, Some(to)),
+        };
+        let source = self.full_path(path);
+        let before = self.current(path, plan).await?;
+        let (operation, after) = match change {
+            Change::Upsert { content, .. } => (
+                if before.is_some() {
+                    OperationType::Update
+                } else {
+                    OperationType::Create
+                },
+                Some(content.as_slice()),
+            ),
+            Change::Remove { .. } => (OperationType::Delete, None),
+            Change::Rename { .. } => (OperationType::Move, before.as_deref()),
+        };
+        if before.is_none() && !matches!(change, Change::Upsert { .. }) {
+            return Err(Error::file_not_found(path));
+        }
+        let mut entries = Vec::new();
+        let destination = if let Some(to) = to {
+            let target = self.full_path(to);
+            let case_only = same_file(&source, &target);
+            let replaced = self.current(to, plan).await?;
+            if !case_only
+                && let Some(bytes) = &replaced
+                && self.audit_log.is_some()
+            {
+                let marked = mark_replaced_by_move(recorded.metadata);
+                let companion = Recorded {
+                    metadata: marked.as_ref(),
+                    transaction_id: recorded.transaction_id.clone(),
+                };
+                entries.push(
+                    self.prepare_entry(
+                        to,
+                        OperationType::Update,
+                        Some(bytes),
+                        after,
+                        None,
+                        &companion,
+                    )
+                    .await?,
+                );
+            }
+            Some((target, replaced))
+        } else {
+            None
+        };
+        let root = self.vault_path.clone();
+        if self.audit_log.is_some() {
+            entries.push(
+                self.prepare_entry(
+                    path,
+                    operation,
+                    before.as_deref(),
+                    after,
+                    to.map(String::as_str),
+                    recorded,
+                )
+                .await?,
+            );
+            let data = serde_json::to_vec(&entries).map_err(|e| Error::other(e.to_string()))?;
+            let (base, pending) = (root.join(".turbovault/audit"), intent.to_owned());
+            tokio::task::spawn_blocking(move || {
+                safe_fs::require_real_dir(&base)?;
+                write_guarded_under(&base, &pending, &data, true, || Ok(()))
+            })
+            .await
+            .map_err(|_| Error::other("Audit preparation interrupted"))?
+            .map_err(Error::io)?;
+        }
+        let limit = self.limit;
+        let files = self.files.clone();
+        let content = if let Change::Upsert { content, .. } = change {
+            Some(content.clone())
+        } else {
+            None
+        };
+        let publish = tokio::task::spawn_blocking(move || {
+            let recheck = || unchanged(&files, &source, before.as_deref(), limit);
+            if let Some(bytes) = content {
+                // Nothing is there to replace, but a symlink to nothing may be:
+                // a create refuses any name that is taken, and that link is
+                // one the write is entitled to replace, as it replaces a link
+                // to a note.
+                let create = before.is_none() && std::fs::symlink_metadata(&source).is_err();
+                return write_guarded_under(&root, &source, &bytes, create, recheck);
+            }
+            if let Some((target, replaced)) = destination {
+                create_dir_all_under(&root, target.parent().expect("vault path"))?;
+                recheck()?;
+                if replaced.is_none() && std::fs::symlink_metadata(&target).is_err() {
+                    rename_new(&source, &target)
+                } else {
+                    unchanged(&files, &target, replaced.as_deref(), limit)?;
+                    std::fs::rename(source, target)
+                }
+            } else {
+                recheck()?;
+                std::fs::remove_file(source)
+            }
+        })
+        .await
+        .map_err(|_| {
+            Error::other("Write interrupted. Check the file and pending audit before retrying")
+        })?;
+        if let Err(e) = publish {
+            if !entries.is_empty() {
+                let _ = tokio::fs::remove_file(intent).await;
+            }
+            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::concurrency_error(format!(
+                    "File changed during write at '{path}'. Read again."
+                ))
+            } else {
+                Error::io_at(path, e)
+            });
+        }
+        Ok(entries)
+    }
+
+    async fn prepare_entry(
         &self,
         rel_path: &str,
         operation: OperationType,
@@ -520,11 +644,11 @@ impl DirectSubstrate {
         after: Option<&[u8]>,
         new_path: Option<&str>,
         recorded: &Recorded<'_>,
-    ) {
-        let (Some(audit_log), Some(snapshot_store)) = (&self.audit_log, &self.snapshot_store)
-        else {
-            return;
-        };
+    ) -> Result<AuditEntry> {
+        let snapshot_store = self
+            .snapshot_store
+            .as_ref()
+            .ok_or_else(|| Error::other("Missing snapshot store"))?;
         let metadata = recorded.metadata;
 
         // A rollback applied through the write path is recorded as the
@@ -555,27 +679,82 @@ impl DirectSubstrate {
             entry = entry.with_metadata(metadata);
         }
 
+        entry.context = turbovault_audit::AuditContext::current();
         if let Some(before) = before {
-            match snapshot_store.store_bytes(before).await {
-                Ok(snap_id) => {
-                    entry = entry.with_before(hash_bytes(before), snap_id);
-                }
-                Err(e) => tracing::warn!("Failed to store before-snapshot: {}", e),
-            }
+            entry = entry.with_before(
+                hash_bytes(before),
+                snapshot_store.store_bytes(before).await?,
+            );
         }
         if let Some(after) = after {
-            match snapshot_store.store_bytes(after).await {
-                Ok(snap_id) => {
-                    entry = entry.with_after(hash_bytes(after), snap_id);
-                }
-                Err(e) => tracing::warn!("Failed to store after-snapshot: {}", e),
-            }
+            entry = entry.with_after(hash_bytes(after), snapshot_store.store_bytes(after).await?);
         }
-
-        if let Err(e) = audit_log.record(&entry).await {
-            tracing::warn!("Failed to record audit entry: {}", e);
+        if let Some(id) = &entry.before_snapshot_id
+            && !snapshot_store.exists(id)
+        {
+            return Err(Error::other(
+                "Snapshot retention removed the preimage. Adjust retention before writing.",
+            ));
         }
+        Ok(entry)
     }
+}
+
+fn unchanged(
+    files: &VaultFiles,
+    path: &std::path::Path,
+    before: Option<&[u8]>,
+    limit: u64,
+) -> std::io::Result<()> {
+    match (files.read(path, limit), before) {
+        (Ok(now), Some(old)) if now == old => Ok(()),
+        (Err(e), None) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        (Err(e), _) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Err(std::io::ErrorKind::AlreadyExists.into()),
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |path: &std::path::Path| -> std::io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both buffers are NUL-terminated UTF-16 strings alive for the
+    // synchronous call. Zero flags prohibit replacement and cross-device copy.
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    windows,
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+)))]
+fn rename_new(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Exclusive rename unavailable on this platform",
+    ))
 }
 
 /// `metadata` marked as the record of a note a move replaced
@@ -734,7 +913,7 @@ impl GitSubstrate {
             );
         }
 
-        let changeset = result?;
+        let (changeset, recovery_pending) = result?;
         // turbovault-4nc: an identity-tree write commits nothing — nothing
         // changed for the manager's graph/cache to sync either.
         let changed = if changeset.no_op {
@@ -744,7 +923,14 @@ impl GitSubstrate {
         };
         Ok(ApplyOutcome {
             changed,
+            transaction_id: plan
+                .transaction_id()
+                .map(str::to_owned)
+                .unwrap_or_else(|| changeset.commit.to_string()),
+            audit_durable: None,
+            undo_available: !changeset.no_op,
             commit: Some(changeset.commit.to_string()),
+            recovery_pending,
             // One commit, all-or-nothing: git never leaves a partial, so it
             // never reports one either.
             atomic: true,
@@ -761,7 +947,7 @@ fn run_plan(
     repo: &VaultRepo,
     plan: &ChangePlan,
     include_ignored: bool,
-) -> Result<turbovault_git::ChangesetResult> {
+) -> Result<(turbovault_git::ChangesetResult, bool)> {
     if !include_ignored {
         for changed in plan.touched_paths() {
             if repo.is_path_ignored(&changed).map_err(git_err_to_core)? {
@@ -773,7 +959,21 @@ fn run_plan(
             }
         }
     }
-    repo.commit_changeset(plan).map_err(git_err_to_core)
+    match repo.commit_changeset(plan) {
+        Ok(done) => Ok((done, false)),
+        Err(turbovault_git::Error::Committed { commit, .. }) => {
+            tracing::warn!(%commit, "Git commit durable, working tree recovery pending");
+            Ok((
+                turbovault_git::ChangesetResult {
+                    commit,
+                    paths: plan.touched_paths(),
+                    no_op: false,
+                },
+                true,
+            ))
+        }
+        Err(e) => Err(git_err_to_core(e)),
+    }
 }
 
 /// Translate a substrate error into the core error space. An error the
@@ -820,6 +1020,72 @@ mod tests {
     }
 
     // -------- DirectSubstrate::apply — Upsert/Remove/Rename --------
+
+    #[tokio::test]
+    async fn failed_snapshot_keeps_original_and_failed_append_stops_next_change() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("saved.md");
+        std::fs::write(&path, "original").unwrap();
+        let log = Arc::new(AuditLog::new(tmp.path()).await.unwrap());
+        let mut sub = direct(&tmp);
+        let store = SnapshotStore::new(tmp.path().join("missing"));
+        sub.set_audit_log(log.clone(), Arc::new(store));
+        let plan = ChangePlan::new("save")
+            .upsert("saved.md", "replacement")
+            .create("next.md", "next");
+        let refused = sub.apply(&plan).await.unwrap();
+        assert_eq!(refused.failed_at, Some(0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        let store = SnapshotStore::new(log.snapshot_dir().to_owned());
+        sub.set_audit_log(log, Arc::new(store));
+        let dir = tmp.path().join(".turbovault/audit");
+        let file = dir.join("operations.jsonl");
+        if file.exists() {
+            std::fs::rename(&file, dir.join("original-log")).unwrap();
+        }
+        std::fs::create_dir(file).unwrap();
+        let partial = sub.apply(&plan).await.unwrap();
+        assert_eq!(partial.failed_at, Some(1));
+        assert_eq!(partial.audit_durable, Some(false));
+        assert!(!partial.undo_available);
+        assert!(partial.recovery_pending);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        assert!(!tmp.path().join("next.md").exists());
+        let intent: Vec<AuditEntry> =
+            serde_json::from_slice(&std::fs::read(dir.join("pending-audit.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            intent[0].transaction_id.as_deref(),
+            Some(partial.transaction_id.as_str())
+        );
+        assert!(sub.apply(&plan).await.is_err());
+    }
+
+    #[test]
+    fn editor_save_at_publication_is_preserved() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("saved.md");
+        for create in [true, false] {
+            let result = write_guarded_under(tmp.path(), &path, b"ours", create, || {
+                std::fs::write(&path, b"external")?;
+                if create {
+                    Ok(())
+                } else {
+                    unchanged(
+                        &VaultFiles::new(tmp.path(), [] as [&str; 0]),
+                        &path,
+                        Some(b"previous"),
+                        100,
+                    )
+                }
+            });
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"external");
+        }
+    }
 
     #[tokio::test]
     async fn upsert_creates_file_and_reports_present() {
@@ -963,6 +1229,63 @@ mod tests {
             entry.after_hash.as_deref(),
             Some(compute_hash("body").as_str())
         );
+    }
+
+    /// A note that is a symlink is replaced as the link it is, and undo keeps
+    /// the text the note showed, which is the text of the file it led to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_a_symlinked_note_records_its_text_and_spares_its_target() {
+        let tmp = TempDir::new().unwrap();
+        let (sub, audit) = direct_with_audit(&tmp).await;
+        std::fs::write(tmp.path().join("real.md"), "the text").unwrap();
+        std::os::unix::fs::symlink("real.md", tmp.path().join("alias.md")).unwrap();
+
+        sub.apply(&ChangePlan::new("write").upsert("alias.md", "replacement"))
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("real.md")).unwrap(),
+            "the text"
+        );
+        let alias = tmp.path().join("alias.md");
+        assert!(!std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), "replacement");
+        let recorded = entries(&audit).await;
+        let entry = recorded.iter().find(|e| e.path == "alias.md").unwrap();
+        assert_eq!(entry.operation, OperationType::Update);
+        assert_eq!(
+            entry.before_hash.as_deref(),
+            Some(compute_hash("the text").as_str())
+        );
+    }
+
+    /// The vault's own folder is the limit of what a link may be read for:
+    /// the recorded preimage is never a file from elsewhere on the machine.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_out_of_the_vault_is_not_read_for_undo_data() {
+        let tmp = TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let outside = tmp.path().join("outside.md");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, vault.join("leak.md")).unwrap();
+        let sub = DirectSubstrate::new(vault.clone());
+
+        let outcome = sub
+            .apply(&ChangePlan::new("write").upsert("leak.md", "x"))
+            .await
+            .unwrap();
+        let error = outcome.error.expect("the write is refused").to_string();
+        assert!(
+            error.contains("leak.md") && error.contains("outside the vault"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ use serde::de::{self, DeserializeOwned, DeserializeSeed, Visitor};
 /// The largest frontmatter block that is parsed, in bytes.
 pub const MAX_FRONTMATTER_BYTES: usize = 256 * 1024;
 
-/// The deepest `[` / `{` nesting that is parsed.
+/// Limit on flow syntax nesting and decoded collection depth.
 pub const MAX_FRONTMATTER_DEPTH: usize = 64;
 
 /// The most values (scalars, keys, lists and maps) YAML frontmatter may
@@ -36,9 +36,8 @@ pub const MAX_FRONTMATTER_DEPTH: usize = 64;
 pub const MAX_FRONTMATTER_VALUES: usize = 100_000;
 
 /// Parse a frontmatter block (the YAML between the `---` fences) into `T`,
-/// refusing one that exceeds [`MAX_FRONTMATTER_BYTES`] or
-/// [`MAX_FRONTMATTER_DEPTH`] before it reaches the YAML parser, and one whose
-/// aliases expand it past [`MAX_FRONTMATTER_VALUES`].
+/// checking byte size and flow depth before parsing. Enforce decoded depth,
+/// expanded string bytes and value count before materializing `T`.
 ///
 /// Every place that parses frontmatter should come through here.
 pub fn parse_frontmatter_yaml<T: DeserializeOwned>(yaml: &str) -> Result<T, String> {
@@ -54,16 +53,17 @@ pub fn parse_frontmatter_yaml<T: DeserializeOwned>(yaml: &str) -> Result<T, Stri
             "frontmatter nests {depth} levels deep, over the limit of {MAX_FRONTMATTER_DEPTH}"
         ));
     }
-    // An alias is written `*name`; without a `*` there is nothing to expand,
-    // and the count would only repeat the parse.
-    if yaml.contains('*') {
-        let mut counted = 0;
-        ValueCount {
-            counted: &mut counted,
-        }
-        .deserialize(yaml_serde::Deserializer::from_str(yaml))
-        .map_err(|e| e.to_string())?;
+    // Count decoded containers too. Block mappings and aliases need no
+    // square brackets and therefore have no useful lexical depth bound.
+    let mut counted = 0;
+    let mut bytes = 0;
+    ValueCount {
+        counted: &mut counted,
+        bytes: &mut bytes,
+        depth: 0,
     }
+    .deserialize(yaml_serde::Deserializer::from_str(yaml))
+    .map_err(|e| e.to_string())?;
     yaml_serde::from_str(yaml).map_err(|e| e.to_string())
 }
 
@@ -72,6 +72,8 @@ pub fn parse_frontmatter_yaml<T: DeserializeOwned>(yaml: &str) -> Result<T, Stri
 /// so the count costs time in proportion to the limit and no memory.
 struct ValueCount<'a> {
     counted: &'a mut usize,
+    bytes: &'a mut usize,
+    depth: usize,
 }
 
 impl ValueCount<'_> {
@@ -88,6 +90,8 @@ impl ValueCount<'_> {
     fn reborrow(&mut self) -> ValueCount<'_> {
         ValueCount {
             counted: self.counted,
+            bytes: self.bytes,
+            depth: self.depth + 1,
         }
     }
 }
@@ -131,7 +135,11 @@ impl<'de> Visitor<'de> for ValueCount<'_> {
         self.add()
     }
 
-    fn visit_str<E: de::Error>(mut self, _: &str) -> Result<(), E> {
+    fn visit_str<E: de::Error>(mut self, value: &str) -> Result<(), E> {
+        *self.bytes = self.bytes.saturating_add(value.len());
+        if *self.bytes > 16 * MAX_FRONTMATTER_BYTES {
+            return Err(E::custom("expanded property text exceeds the byte limit"));
+        }
         self.add()
     }
 
@@ -159,12 +167,18 @@ impl<'de> Visitor<'de> for ValueCount<'_> {
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(mut self, mut items: A) -> Result<(), A::Error> {
+        if self.depth > MAX_FRONTMATTER_DEPTH {
+            return Err(de::Error::custom("frontmatter exceeds the nesting limit"));
+        }
         self.add()?;
         while items.next_element_seed(self.reborrow())?.is_some() {}
         Ok(())
     }
 
     fn visit_map<A: de::MapAccess<'de>>(mut self, mut entries: A) -> Result<(), A::Error> {
+        if self.depth > MAX_FRONTMATTER_DEPTH {
+            return Err(de::Error::custom("frontmatter exceeds the nesting limit"));
+        }
         self.add()?;
         while entries.next_key_seed(self.reborrow())?.is_some() {
             entries.next_value_seed(self.reborrow())?;
@@ -200,6 +214,24 @@ pub fn parse_frontmatter_toml(
         ));
     }
     let table: toml::Table = toml::from_str(toml).map_err(|e| e.to_string())?;
+    let mut pending: Vec<_> = table.values().map(|v| (v, 1)).collect();
+    let mut count = 0usize;
+    while let Some((value, depth)) = pending.pop() {
+        count += 1;
+        if count > MAX_FRONTMATTER_VALUES {
+            return Err("TOML value limit exceeded".into());
+        }
+        if depth > MAX_FRONTMATTER_DEPTH
+            && matches!(value, toml::Value::Table(_) | toml::Value::Array(_))
+        {
+            return Err("TOML nesting limit exceeded".into());
+        }
+        match value {
+            toml::Value::Array(a) => pending.extend(a.iter().map(|v| (v, depth + 1))),
+            toml::Value::Table(t) => pending.extend(t.values().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
     Ok(table
         .into_iter()
         .map(|(key, value)| (key, toml_to_json(value)))
@@ -383,12 +415,125 @@ pub(crate) fn lone_cr_to_lf(content: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(normalized).unwrap_or_else(|_| content.to_string()))
 }
 
-/// The comments in front matter, as byte ranges of `text`, in order.
-///
+/// Byte spans of TOML string values, including their delimiters, in the
+/// original note. Table headers, keys and comments never appear here.
+pub fn toml_string_ranges(source: &str) -> Vec<Range<usize>> {
+    use toml_edit::{Item, Value};
+    fn collect(value: &Value, base: usize, out: &mut Vec<Range<usize>>) {
+        match value {
+            Value::String(_) => {
+                if let Some(span) = value.span() {
+                    out.push(base + span.start..base + span.end);
+                }
+            }
+            Value::Array(a) => {
+                for item in a {
+                    collect(item, base, out);
+                }
+            }
+            Value::InlineTable(t) => {
+                for (_, v) in t {
+                    collect(v, base, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(block) = frontmatter_block(source) else {
+        return Vec::new();
+    };
+    if block.format != FrontmatterFormat::Toml || block.content.len() > MAX_FRONTMATTER_BYTES {
+        return Vec::new();
+    }
+    let text = &source[block.content.clone()];
+    if parse_frontmatter_toml(text).is_err() {
+        return Vec::new();
+    }
+    let Ok(doc) = toml_edit::Document::parse(text) else {
+        return Vec::new();
+    };
+    let mut tables = vec![doc.as_table()];
+    let mut ranges = Vec::new();
+    while let Some(table) = tables.pop() {
+        for (_, item) in table {
+            match item {
+                Item::Value(v) => collect(v, block.content.start, &mut ranges),
+                Item::Table(t) => tables.push(t),
+                Item::ArrayOfTables(t) => tables.extend(t),
+                Item::None => {}
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    ranges
+}
+
+/// Frontmatter bytes where a link cannot start. The YAML fallback also
+/// accepts unquoted wiki syntax used in existing vaults.
+pub(crate) fn property_exclusions(text: &str, format: FrontmatterFormat) -> Vec<Range<usize>> {
+    if format == FrontmatterFormat::Toml {
+        let mut start = 0;
+        let mut excluded = Vec::new();
+        for span in toml_string_ranges(text) {
+            excluded.push(start..span.start);
+            start = span.end;
+        }
+        excluded.push(start..text.len());
+        return excluded;
+    }
+    let mut excluded = front_matter_comments(text);
+    let mut start = 0;
+    let mut scalar = None;
+    for raw in text.split_inclusive('\n') {
+        let base = start;
+        start += raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let indent = line.len() - line.trim_start().len();
+        if let Some(parent) = scalar {
+            if indent == line.len() || indent > parent {
+                continue;
+            }
+            scalar = None;
+        }
+        let line = &line[..comment_start(line).unwrap_or(line.len())];
+        if opens_block_scalar(line) {
+            scalar = Some(indent);
+        }
+        if !line.contains('[') {
+            continue;
+        }
+        let mut quote = None;
+        let mut key = 0;
+        let mut iter = line.char_indices().peekable();
+        while let Some((i, ch)) = iter.next() {
+            match quote {
+                Some('"') if ch == '\\' => {
+                    iter.next();
+                }
+                Some(q) if q == ch => quote = None,
+                Some(_) => {}
+                None => match ch {
+                    '\'' | '"' => quote = Some(ch),
+                    '{' | ',' => key = i + 1,
+                    ':' if iter.peek().is_none_or(|(_, c)| {
+                        c.is_whitespace() || matches!(c, '[' | '{' | '"' | '\'')
+                    }) =>
+                    {
+                        excluded.push(base + key..base + i + 1);
+                        key = i + 1;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+    excluded
+}
+
 /// A `#` starts a comment at the start of a line or after a space, and the
 /// comment runs to the end of the line. A `#` inside a quoted value is
 /// text (`"[[Note #1]]"`), and so is every line of a block scalar
-/// (`summary: |`). TOML front matter is read by the same rule.
+/// (`summary: |`). TOML uses parsed string ranges instead.
 ///
 /// This is a scan of lines, not a YAML parse: it has to answer for front
 /// matter that does not parse, and a parser would not say where its

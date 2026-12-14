@@ -134,6 +134,13 @@ pub enum CanvasReference {
         /// The heading or block within the file, if any.
         subpath: Option<String>,
     },
+    /// A group background image, relative to the vault root.
+    Background {
+        /// The group node.
+        node_id: String,
+        /// The background image.
+        path: String,
+    },
     /// A wikilink, embed or Markdown link inside a text node.
     Text {
         /// The text node's id.
@@ -221,6 +228,8 @@ impl Canvas {
                 problems.push(format!("node {:?} has color {color:?}", node.id));
             }
         }
+        let node_ids: std::collections::HashSet<_> =
+            self.nodes.iter().map(|node| node.id.as_str()).collect();
         for edge in &self.edges {
             if edge.id.is_empty() {
                 problems.push("an edge has an empty id".to_string());
@@ -228,7 +237,7 @@ impl Canvas {
                 problems.push(format!("id {:?} is used more than once", edge.id));
             }
             for (end, node) in [("fromNode", &edge.from_node), ("toNode", &edge.to_node)] {
-                if !self.nodes.iter().any(|n| &n.id == node) {
+                if !node_ids.contains(node.as_str()) {
                     problems.push(format!(
                         "edge {:?} has {end} {node:?}, which is no node on the canvas",
                         edge.id
@@ -279,21 +288,17 @@ impl Canvas {
                         });
                     }
                 }
+                "group" => {
+                    if let Some(path) = &node.background {
+                        references.push(CanvasReference::Background {
+                            node_id: node.id.clone(),
+                            path: path.clone(),
+                        });
+                    }
+                }
                 "text" => {
                     let Some(text) = &node.text else { continue };
-                    let mut links = crate::parse_wikilinks(text);
-                    links.extend(crate::parse_embeds(text));
-                    links.extend(
-                        crate::parse_markdown_links(text)
-                            .into_iter()
-                            .filter(|link| {
-                                !matches!(
-                                    link.type_,
-                                    turbovault_core::LinkType::ExternalLink
-                                        | turbovault_core::LinkType::Anchor
-                                )
-                            }),
-                    );
+                    let links = crate::internal_links(text);
                     references.extend(links.into_iter().map(|link| CanvasReference::Text {
                         node_id: node.id.clone(),
                         link,

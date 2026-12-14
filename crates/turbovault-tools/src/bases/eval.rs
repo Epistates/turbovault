@@ -193,7 +193,7 @@ impl Env<'_> {
 pub(crate) struct Row<'e, 'a> {
     env: &'e Env<'a>,
     row: usize,
-    vars: Vec<(String, Value)>,
+    vars: Vec<(&'static str, Value)>,
     formulas: HashMap<String, Value>,
     in_progress: Vec<String>,
     /// How deep the evaluation in progress is. See [`MAX_EVALUATION_DEPTH`].
@@ -303,11 +303,11 @@ impl<'e, 'a> Row<'e, 'a> {
     }
 
     fn has_var(&self, name: &str) -> bool {
-        self.vars.iter().any(|(var, _)| var == name)
+        self.vars.iter().any(|(var, _)| *var == name)
     }
 
     fn ident(&mut self, name: &str) -> EvalResult {
-        if let Some((_, value)) = self.vars.iter().rev().find(|(var, _)| var == name) {
+        if let Some((_, value)) = self.vars.iter().rev().find(|(var, _)| *var == name) {
             return Ok(value.clone());
         }
         Ok(match name {
@@ -688,16 +688,30 @@ impl<'e, 'a> Row<'e, 'a> {
     /// `acc` for reduce.
     fn lambda(&mut self, items: &[Value], name: &str, args: &[Expr]) -> EvalResult {
         let body = arg(args, 0, name)?;
+        // A literal cannot read bindings or vary by item. Evaluate once to
+        // preserve the depth check, then charge the remaining evaluations
+        // before allocating their results. Empty lists evaluate no body.
+        if name == "map"
+            && !items.is_empty()
+            && matches!(
+                body,
+                Expr::Number(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null
+            )
+        {
+            let literal = self.eval(body)?;
+            self.env
+                .spend(((items.len() - 1) as u64).saturating_mul(1 + size(&literal)))?;
+            return Ok(Value::List(vec![literal; items.len()]));
+        }
         let mut acc = match name {
             "reduce" => self.eval(arg(args, 1, "reduce")?)?,
             _ => Value::Null,
         };
         let mut out = Vec::new();
         for (index, item) in items.iter().enumerate() {
-            self.vars.push(("value".to_string(), item.clone()));
-            self.vars
-                .push(("index".to_string(), Value::Number(index as f64)));
-            self.vars.push(("acc".to_string(), acc.clone()));
+            self.vars.push(("value", item.clone()));
+            self.vars.push(("index", Value::Number(index as f64)));
+            self.vars.push(("acc", acc.clone()));
             let result = self.eval(body);
             self.vars.truncate(self.vars.len() - 3);
             let result = result?;
@@ -1248,6 +1262,30 @@ fn title_case(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_map_charges_each_item_and_preserves_empty_lists() {
+        let env = Env {
+            files: Vec::new(),
+            graph: &LinkGraph::new(),
+            now: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+            formulas: HashMap::new(),
+            types: HashMap::new(),
+            budget: Cell::new(9),
+        };
+        let mut row = Row::new(&env, 0);
+        let body = [Expr::Str("ab".into())];
+        assert_eq!(row.lambda(&[], "map", &body).unwrap(), Value::List(vec![]));
+        assert_eq!(env.budget.get(), 9);
+        let items = vec![Value::Null; 3];
+        assert_eq!(
+            row.lambda(&items, "map", &body).unwrap(),
+            Value::List(vec![Value::Str("ab".into()); 3])
+        );
+        assert_eq!(env.budget.get(), 0);
+        env.budget.set(8);
+        assert!(row.lambda(&items, "map", &body).is_err());
+    }
 
     #[test]
     fn durations() {
