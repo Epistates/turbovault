@@ -12,7 +12,7 @@
 //! - **Advanced Search**: Full-text search with Tantivy
 //! - **Graph Analysis**: Link relationships, backlinks, and health analysis
 //! - **Batch Operations**: Validated, sequential fail-fast file operations
-//! - **Multiple Transports**: Stdio (default), HTTP, WebSocket, TCP, Unix sockets
+//! - **Multiple Transports**: Stdio (default), HTTP, WebSocket
 //! - **Export & Reporting**: JSON/CSV export for analysis results
 //!
 //! ## Architecture
@@ -48,9 +48,7 @@
 //!
 //! - `stdio` - Standard input/output (always included)
 //! - `http` - HTTP server support
-//! - `websocket` - WebSocket support
-//! - `tcp` - TCP socket support
-//! - `unix` - Unix domain socket support
+//! - `websocket` - WebSocket support, a route on the HTTP endpoint
 //! - `full` - All transports combined
 //!
 //! ## Documentation

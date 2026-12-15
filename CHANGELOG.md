@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+6.0 moves TurboVault to TurboMCP 4, which speaks the stateless MCP 2026-07-28 revision as well as 2025-11-25 and 2025-06-18. The TCP and Unix socket transports are removed, since almost nobody used them; WebSocket now runs on the HTTP endpoint and gets its authentication. The Rust API of `turbovault` and `turbovault-plugin-api` follows TurboMCP 4's types; Removed and Changed list each break with how to update.
+
+### Added
+
+- **MCP 2026-07-28.** A client can call the server statelessly, one request per call, with no session to set up. When a call asks the user to confirm on this revision, it runs again from the top with the answer, and it stays on the vault it started on even if the active vault changed while the user was deciding.
+- **WebSocket authentication.** `--transport websocket` adds a `/ws` route to the HTTP endpoint, which still serves `/mcp`. Both take `--auth-mode`, rate limiting and the origin rules, so WebSocket can now listen beyond loopback with authentication.
+- **JWT audiences and algorithms.** With `--auth-mode jwt`, a token issued for `--auth-audience` is accepted as well as one issued for `--auth-resource`, and signatures are checked as ES256, RS256 or PS256.
+
+### Changed
+
+- **Browser origins on HTTP.** Any HTTP or WebSocket request that carries an `Origin` header is refused with 403 unless that origin is in `--allowed-origins`, a page served from localhost included. On 2026-07-28 a single POST is a whole call, so a page's `fetch` could otherwise reach a tool. Clients that send no `Origin` (every non-browser client) are unaffected.
+- **Rate limiting** is a token bucket: a client may use its whole limit at once, and its allowance then refills evenly across the window.
+- **Subscribing to a resource the server doesn't serve,** or that the client may not read, is accepted and never hears anything, where it used to be refused. The answer no longer says what exists.
+- **`hidden_tags` works.** Tools with a hidden tag are left out of `tools/list` and stay callable, as documented. It used to have no effect.
+- **Tool metadata.** A tool's tags are in `_meta["io.turbomcp/tags"]` (was `_meta.tags`). The duplicate `annotations.title` is gone; read the tool's `title`. Input schemas put enum types under `$defs` and refer to them, and drop the empty `allOf: [true]`.
+- **Plugin failures are tool results.** A plugin tool that fails, panics or is called with a bad `vault` returns a tool error result with `errorKind` in `_meta`, where some of those were protocol errors, so the model sees what went wrong.
+- **Metrics** come from TurboVault itself, served on `--metrics-port` as before, under the same names: `mcp_tool_calls_total` (labels `tool` and `status`) and `mcp_tool_duration_seconds` (label `tool`).
+- **Rust API (breaking).** `turbovault` builds on TurboMCP 4: `ObsidianMcpServer::runtime` and `into_runtime` return a `turbomcp::Server` to serve, `ToolVisibilitySettings::apply_to_server` takes `&ObsidianMcpServer` and returns its `ServerBuilder`, and `resolve` and `ResolvedToolVisibility::install` replace `apply_to_layer` and `into_visibility_config`. `security::http_config` replaces `http_server_config` and `websocket_server_config`, and returns a `turbomcp::http::HttpConfig`. `turbovault-plugin-api` re-exports TurboMCP 4's neutral types (`Tool`, `CallToolResult`, `ReadResourceResult`, `GetPromptResult` and the rest) in place of `turbomcp_types`: build a tool with `Tool::new(name, input_schema)` and a JSON result with the new `json_result`.
+
+### Removed
+
+- **The TCP and Unix socket transports**, with the `tcp`, `unix` and `all-transports-unix` features, `--socket-path` and `TURBOVAULT_SOCKET_PATH`. `--transport tcp` or `unix` now stops with a message saying so. Use stdio for a local client, or HTTP for a network one. `full` and `all-transports` are now `http` and `websocket`, and the prebuilt binaries and the Docker image are built with `release` alone.
+- **`security::default_socket_path` and `warn_if_socket_dir_is_shared`.**
+
 ## [5.0.0] - 2026-12-14
 
 5.0 makes every write say what it did and refuse what it can't do safely: each tool result lists the writes it landed, plain-folder writes keep their undo data before they change a file, a Git commit that landed is reported as landed, and moves and batches check links before they write. Some refusals are new, and each is under Changed with what to do instead. The fields 4.2 deprecated are removed, and the Rust types these changes extend are marked `#[non_exhaustive]` so later additions don't break callers again; Removed and Changed list each break with how to update. Every crate moves to 5.0.0 with the workspace, turbovault-vector and turbovault-plugin-vector move to 0.2.1, and turbovault-plugin-api moves to 0.1.1.

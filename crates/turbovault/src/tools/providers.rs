@@ -1340,7 +1340,7 @@ impl WithResources for ObsidianMcpServer {
     }
 
     /// The vault's fixed resources, then every note of every vault in use,
-    /// in pages of [`LIST_PAGE_SIZE`]. The cursor is the offset of the next
+    /// in pages of `LIST_PAGE_SIZE`. The cursor is the offset of the next
     /// page.
     async fn list_resources(
         &self,

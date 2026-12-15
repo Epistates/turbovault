@@ -80,13 +80,11 @@ security:
 
 **Vault registration.** `add_vault` checks every path, whether it registers a folder or creates one. A filesystem root, the home directory and anything containing it, hidden directories under home (`~/.ssh`, `~/.config`), application data (`~/Library` apart from the iCloud and cloud storage folders, `AppData`) and system directories are never accepted. With `allowed_vault_roots` set, only directories inside those roots are. Without it, any other directory is accepted on stdio, and runtime registration is off on network transports. Vaults from `--vault` and the config file are the operator's choice and aren't restricted; vaults restored from the cache are checked like a new registration. Tool-supplied paths expand `~` only, never environment variables.
 
-**Network exposure.** The HTTP transport listens beyond loopback only with authentication. WebSocket and TCP have no authentication, so they listen on loopback only. `--allow-unauthenticated-network` lifts both refusals for a deployment that authenticates in front of TurboVault. A web page can reach a loopback port too, so WebSocket admits a browser only from an origin in `--allowed-origins`, and TCP refuses a connection that doesn't open with a JSON-RPC message.
+**Network exposure.** The HTTP and WebSocket transports listen beyond loopback only with authentication. `--allow-unauthenticated-network` lifts the refusal for a deployment that authenticates in front of TurboVault. A web page can reach a loopback port too, so a request that carries an `Origin` header (every browser request does) is admitted only from an origin in `--allowed-origins`, even one served from localhost. A client that sends no `Origin` isn't a browser and isn't checked.
 
-**Authentication (HTTP).** With `--auth-mode bearer` or `jwt`, every request needs `Authorization: Bearer <token>`, and the server publishes OAuth protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource`. `bearer` accepts one of a fixed set of shared secrets of at least 32 characters, from `--auth-token-file` or one token in `TURBOVAULT_AUTH_TOKEN`. On Unix the token file must be private to its owner (`chmod 600`); one other users can open is refused. `jwt` checks the issuer, audience (`--auth-resource` unless `--auth-audience` says otherwise), expiry and signature against the issuer's JWKS, and requires `--auth-required-scopes`.
+**Authentication (HTTP and WebSocket).** With `--auth-mode bearer` or `jwt`, every request, and every WebSocket upgrade, needs `Authorization: Bearer <token>`, and the server publishes OAuth protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp`, which the `401` challenge points at. `bearer` accepts one of a fixed set of shared secrets of at least 32 characters, from `--auth-token-file` or one token in `TURBOVAULT_AUTH_TOKEN`. On Unix the token file must be private to its owner (`chmod 600`); one other users can open is refused. `jwt` checks the issuer, audience (`--auth-resource`, and `--auth-audience` too when it's set), expiry and signature (ES256, RS256 or PS256) against the issuer's JWKS, and requires `--auth-required-scopes`.
 
 **Rate limiting.** Per client: off on loopback, 600 requests a minute beyond it, unless `--rate-limit` says otherwise (`0` turns it off). Behind a reverse proxy, list it in `--trusted-proxies` so clients are told apart by their forwarded address.
-
-**Unix socket.** Without `--socket-path`, the socket is `turbovault.sock` in a private (0700) directory under `$XDG_RUNTIME_DIR`, or `~/.turbovault/run`.
 
 ## Observability
 
@@ -116,10 +114,9 @@ Each vault's search index persists under TurboVault's cache directory (`$XDG_CAC
 | `-p, --profile <P>` | `TURBOVAULT_PROFILE` | `development` | See [Profiles](#profiles) |
 | `--config <PATH>` | `TURBOVAULT_CONFIG` | `~/.turbovault/config.yaml` if present | The config file |
 | `--init` | | off | Scan the vault at startup instead of on the first call |
-| `-t, --transport <T>` | `TURBOVAULT_TRANSPORT` | `stdio` | `stdio`, `http`, `websocket`, `tcp` or `unix` |
+| `-t, --transport <T>` | `TURBOVAULT_TRANSPORT` | `stdio` | `stdio`, `http` or `websocket` |
 | `--host <HOST>` | `TURBOVAULT_HOST` | `127.0.0.1` | Interface for network transports |
 | `--port <PORT>` | `TURBOVAULT_PORT` | `3000` | Port for network transports |
-| `--socket-path <PATH>` | `TURBOVAULT_SOCKET_PATH` | private run directory | Unix socket path |
 | `--allowed-vault-roots <DIRS>` | `TURBOVAULT_ALLOWED_VAULT_ROOTS` | | Where `add_vault` may register vaults |
 | `--auth-mode <M>` | `TURBOVAULT_AUTH_MODE` | `none` | `none`, `bearer` or `jwt` |
 | `--auth-token-file <PATH>` | `TURBOVAULT_AUTH_TOKEN_FILE` | | `bearer` tokens, one per line |
