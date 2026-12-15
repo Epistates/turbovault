@@ -121,6 +121,7 @@ fn error_text_prefix(kind: &str) -> Option<&'static str> {
         "permission_denied" => "permission denied: ",
         "timeout" => "timeout: ",
         "transport" => "transport error: ",
+        "unavailable" => "unavailable: ",
         _ => return None,
     })
 }
@@ -131,11 +132,11 @@ pub(crate) fn not_found(what: impl Into<String>, message: impl Into<String>) -> 
     McpError::resource_not_found(what).with_message(message)
 }
 
-/// An error for a call that can't run now but may later: no vault is active,
-/// or something it needs is busy or still starting. TurboMCP 4 has no
-/// `unavailable` kind; `transport` is the retryable one.
+/// An error for a call that can't run now: no vault is active, or something
+/// it needs is busy or still starting. The caller has to change something
+/// (choose a vault, wait) before trying again.
 pub(crate) fn unavailable(message: impl Into<String>) -> McpError {
-    McpError::transport(message)
+    McpError::unavailable(message)
 }
 
 /// The user declined a confirmation, or it couldn't be had: permission to go
@@ -2506,6 +2507,7 @@ mod tests {
             McpError::permission_denied(message),
             McpError::timeout(message),
             McpError::transport(message),
+            McpError::unavailable(message),
         ] {
             let prefix = error_text_prefix(error.kind().name())
                 .unwrap_or_else(|| panic!("no prefix for {}", error.kind().name()));

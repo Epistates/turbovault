@@ -5197,7 +5197,7 @@ dependencies = [
 [[package]]
 name = "turbomcp"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "async-trait",
  "schemars",
@@ -5221,7 +5221,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-auth"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "futures",
  "ipnet",
@@ -5241,7 +5241,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-client"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "async-trait",
  "futures",
@@ -5265,7 +5265,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-core"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "bytes",
  "serde",
@@ -5276,7 +5276,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-ext-events"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -5294,7 +5294,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-macros"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5306,7 +5306,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-protocol"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "serde",
  "serde_json",
@@ -5316,7 +5316,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-proxy"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "async-trait",
  "futures",
@@ -5345,7 +5345,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-server"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5380,7 +5380,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-service"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -5399,7 +5399,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-telemetry"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "getrandom 0.4.4",
  "hmac",
@@ -5426,7 +5426,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-transport-http"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=0a3d5fc4#0a3d5fc4e202be575a8e0e64a3bf7f492078c8b7"
+source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
 dependencies = [
  "async-trait",
  "axum",

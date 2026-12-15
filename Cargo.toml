@@ -183,13 +183,13 @@ debug = true
 # not yet in a release. Pinned here until the next rc is on crates.io; remove
 # this section then.
 [patch.crates-io]
-turbomcp = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-protocol = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-core = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-server = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-macros = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-service = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-transport-http = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-telemetry = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-auth = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
-turbomcp-client = { git = "https://github.com/Epistates/turbomcp", rev = "0a3d5fc4" }
+turbomcp = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-protocol = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-core = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-server = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-macros = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-service = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-transport-http = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-telemetry = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-auth = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
+turbomcp-client = { git = "https://github.com/Epistates/turbomcp", rev = "22d8f800" }
