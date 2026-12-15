@@ -102,6 +102,29 @@ fn to_mcp_error(e: Error) -> McpError {
     error.with_data(data)
 }
 
+/// `error` as a failed tool result reading just its message, with its kind
+/// and data in `_meta` as turbomcp puts them.
+pub(crate) fn error_result(error: &McpError) -> neutral::CallToolResult {
+    let mut result = neutral::CallToolResult::from_error(error);
+    result.content = vec![neutral::Content::text(error.message())];
+    result
+}
+
+/// What turbomcp writes ahead of a tool error's message for the error kind
+/// named `kind` (`invalid params: ` for `invalid_params`), for the kinds a
+/// TurboVault tool returns.
+fn error_text_prefix(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "internal" => "internal error: ",
+        "invalid_params" => "invalid params: ",
+        "resource_not_found" => "resource not found: ",
+        "permission_denied" => "permission denied: ",
+        "timeout" => "timeout: ",
+        "transport" => "transport error: ",
+        _ => return None,
+    })
+}
+
 /// A not-found error about `what` (a path, a vault, an id), saying so in
 /// `message`. TurboMCP's resource-not-found kind carries `what` as its `uri`.
 pub(crate) fn not_found(what: impl Into<String>, message: impl Into<String>) -> McpError {
@@ -1625,9 +1648,21 @@ impl CoreToolHandler {
             return result;
         }
         let roots = self.vault_roots().await;
-        for content in &mut result.content {
+        let prefix = result
+            .meta
+            .get(turbomcp::meta::keys::ERROR_KIND)
+            .and_then(serde_json::Value::as_str)
+            .and_then(error_text_prefix);
+        for (index, content) in result.content.iter_mut().enumerate() {
             if let neutral::Content::Text { text, .. } = content {
-                *text = plain_type_names(&relativize_paths(text, &roots));
+                // The model reads the message as TurboVault wrote it,
+                // without the kind turbomcp puts ahead of it: the kind is in
+                // `_meta` already.
+                let message = match prefix {
+                    Some(prefix) if index == 0 => text.strip_prefix(prefix).unwrap_or(text),
+                    _ => text.as_str(),
+                };
+                *text = plain_type_names(&relativize_paths(message, &roots));
             }
         }
 
@@ -2447,16 +2482,35 @@ mod tests {
     use super::*;
 
     fn kind_and_text(error: Error) -> (String, String, serde_json::Value) {
-        let result = to_mcp_error(error).to_tool_result();
-        let meta = result.meta.clone().unwrap_or_default();
+        let result = error_result(&to_mcp_error(error));
+        let meta = result.meta.clone();
         (
             meta["io.turbomcp/errorKind"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
-            result.first_text().unwrap_or_default().to_string(),
+            result.text_content().unwrap_or_default(),
             meta["io.turbomcp/errorData"].clone(),
         )
+    }
+
+    /// The prefixes stripped from error text are the ones turbomcp writes,
+    /// so a change there shows up here rather than in what a model reads.
+    #[test]
+    fn error_text_prefixes_match_turbomcp() {
+        let message = "the message";
+        for error in [
+            McpError::internal(message),
+            McpError::invalid_params(message),
+            McpError::resource_not_found("x").with_message(message),
+            McpError::permission_denied(message),
+            McpError::timeout(message),
+            McpError::transport(message),
+        ] {
+            let prefix = error_text_prefix(error.kind().name())
+                .unwrap_or_else(|| panic!("no prefix for {}", error.kind().name()));
+            assert_eq!(error.to_string(), format!("{prefix}{message}"));
+        }
     }
 
     #[test]

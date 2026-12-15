@@ -365,6 +365,14 @@ pub mod http_auth {
         authenticator: Arc<dyn HttpAuthenticator>,
     }
 
+    impl std::fmt::Debug for HttpAuthorization {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HttpAuthorization")
+                .field("resource", &self.resource)
+                .finish_non_exhaustive()
+        }
+    }
+
     impl HttpAuthorization {
         /// The resource tokens are issued for.
         pub fn resource(&self) -> &str {

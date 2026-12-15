@@ -1574,11 +1574,11 @@ impl ObsidianMcpServer {
                 Some(serde_json::Value::String(vault)) => {
                     match self.core.registered_vault(&vault).await {
                         Ok(vault) => Some(vault),
-                        Err(error) => return Ok(CallToolResult::from_error(&error)),
+                        Err(error) => return Ok(super::error_result(&error)),
                     }
                 }
                 Some(other) => {
-                    return Ok(CallToolResult::from_error(&McpError::invalid_params(
+                    return Ok(super::error_result(&McpError::invalid_params(
                         format!(
                             "vault must be the name of a registered vault, not {other}. \
                              Registered vaults: {}",
@@ -1607,7 +1607,7 @@ impl ObsidianMcpServer {
                     .await
                     {
                         Ok(result) => result,
-                        Err(error) => CallToolResult::from_error(&plugin_error(error)),
+                        Err(error) => super::error_result(&plugin_error(error)),
                     });
                 }
                 WithTools::call_tool(&self.composite, ctx, params.clone()).await
@@ -1616,9 +1616,10 @@ impl ObsidianMcpServer {
             let result = call.catch_unwind().await.unwrap_or_else(|panic| {
                 let detail = turbovault_core::panic_message(panic.as_ref());
                 tracing::error!("tool {name:?} panicked: {detail}");
-                Err(McpError::internal(format!(
+                // A tool error the model reads, as any failure of the tool.
+                Ok(super::error_result(&McpError::internal(format!(
                     "tool {name:?} failed with an internal error: {detail}"
-                )))
+                ))))
             })?;
             // In the call's vault, so a missing note's suggestions come from
             // the vault it was looked for in.
@@ -1766,7 +1767,75 @@ mod tests {
     // Only the schema assertions below need the JSON value type by name.
     use serde_json::Value;
 
-    fn structured(result: ToolResult) -> serde_json::Value {
+    /// The context a direct call runs in: a 2025-11-25 client that can't be
+    /// asked anything.
+    fn test_context() -> RequestContext {
+        RequestContext::new(ProtocolVersion::V2025_11_25)
+    }
+
+    /// [`test_context`] for the request `id`.
+    fn test_context_with_id(id: &str) -> RequestContext {
+        let mut ctx = test_context();
+        ctx.request_id = Some(turbomcp::RequestId::from(id));
+        ctx
+    }
+
+    /// Call the tool `name` as the dispatcher would after decoding it.
+    async fn call(
+        server: &ObsidianMcpServer,
+        name: &str,
+        arguments: serde_json::Value,
+        ctx: &RequestContext,
+    ) -> McpResult<CallToolResult> {
+        let arguments = match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        WithTools::call_tool(
+            server,
+            &CallToolContext::new(ctx.clone()),
+            neutral::CallToolParams::new(name, arguments),
+        )
+        .await
+    }
+
+    /// Read the resource at `uri` as the dispatcher would.
+    async fn read(
+        server: &ObsidianMcpServer,
+        uri: &str,
+        ctx: &RequestContext,
+    ) -> McpResult<ReadResourceResult> {
+        WithResources::read_resource(
+            server,
+            &ReadResourceContext::new(ctx.clone()),
+            neutral::ReadResourceParams::new(uri),
+        )
+        .await
+    }
+
+    /// Every resource the server lists.
+    async fn listed_resources(server: &ObsidianMcpServer) -> Vec<Resource> {
+        WithResources::list_resources(
+            server,
+            &ListResourcesContext::new(test_context()),
+            neutral::ListParams::new(),
+        )
+        .await
+        .expect("resources/list")
+        .resources
+    }
+
+    /// A client's view of `server`, connected in memory.
+    async fn client_of(server: &ObsidianMcpServer) -> turbomcp::client::Client {
+        turbomcp::testing::connect(
+            server.clone().into_runtime(),
+            turbomcp::client::ClientBuilder::new("providers-tests", "1.0.0"),
+        )
+        .await
+        .expect("client connects")
+    }
+
+    fn structured(result: CallToolResult) -> serde_json::Value {
         result
             .structured_content
             .expect("tool result should contain structured content")
@@ -1834,10 +1903,10 @@ mod tests {
     #[async_trait::async_trait]
     impl PluginProvider for ContractProvider {
         fn tools(&self) -> Vec<Tool> {
-            vec![Tool::new(
-                "round_trip",
-                "Create and read a note through VaultApi",
-            )]
+            vec![
+                Tool::new("round_trip", serde_json::json!({"type": "object"}))
+                    .with_description("Create and read a note through VaultApi"),
+            ]
         }
 
         async fn call_tool(
@@ -1845,7 +1914,7 @@ mod tests {
             name: &str,
             arguments: serde_json::Value,
             context: PluginRequestContext,
-        ) -> turbovault_plugin_api::PluginResult<ToolResult> {
+        ) -> turbovault_plugin_api::PluginResult<CallToolResult> {
             if name != "round_trip" {
                 return Err(PluginError::not_found(format!("unknown tool {name:?}")));
             }
@@ -1892,7 +1961,7 @@ mod tests {
                     .map(|bytes| bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))?,
                 None => None,
             };
-            ToolResult::json(&serde_json::json!({
+            turbovault_plugin_api::json_result(&serde_json::json!({
                 "vault": vault,
                 "receipt": receipt,
                 "snapshot": snapshot,
@@ -1926,7 +1995,7 @@ mod tests {
             .await
             .expect("select vault");
 
-        let advertised = server.list_tools();
+        let advertised = server.catalog();
         assert_eq!(advertised.len(), 53);
         assert!(
             advertised
@@ -1942,10 +2011,8 @@ mod tests {
         assert!(description.contains("<plugin_id>_<local_tool>"));
 
         let mut events = server.hook_bus().subscribe().expect("hook subscription");
-        let ctx = RequestContext::with_id("plugin-request");
-        let result = server
-            .call_tool(
-                "contract_round_trip",
+        let ctx = test_context_with_id("plugin-request");
+        let result = call(&server, "contract_round_trip",
                 serde_json::json!({"path": "plugin.md", "content": "# Plugin"}),
                 &ctx,
             )
@@ -1978,28 +2045,24 @@ mod tests {
             }) if source == "contract-test" && id == "plugin-request"
         ));
 
-        let error = server
-            .call_tool("round_trip", serde_json::json!({}), &ctx)
+        let error = call(&server, "round_trip", serde_json::json!({}), &ctx)
             .await
             .expect_err("unprefixed plugin tool must not be public");
-        assert_eq!(error.kind, turbomcp_core::ErrorKind::ToolNotFound);
+        assert!(matches!(error.kind(), turbomcp::McpErrorKind::ToolNotFound(_)), "{error}");
 
-        let conflict = server
-            .call_tool(
-                "contract_round_trip",
+        let conflict = call(&server, "contract_round_trip",
                 serde_json::json!({"path": "plugin.md", "content": "# Overwrite"}),
                 &ctx,
             )
             .await
-            .expect_err("create-only write must refuse overwrites");
+            .expect("a plugin's failure is its tool result");
         // A conflict asks the caller to retry with different arguments, the
         // same invalid-params kind a stale expected_hash gets from the vault's
         // own tools.
-        assert_eq!(conflict.jsonrpc_code(), -32602);
+        assert!(conflict.is_error, "create-only write must refuse overwrites");
+        assert_eq!(conflict.meta["io.turbomcp/errorKind"], "invalid_params");
 
-        let updated = server
-            .call_tool(
-                "contract_round_trip",
+        let updated = call(&server, "contract_round_trip",
                 serde_json::json!({
                     "path": "plugin.md",
                     "content": "# Updated",
@@ -2018,9 +2081,7 @@ mod tests {
             HookEvent::FileModified { ref path } if path == "plugin.md"
         ));
 
-        let stale = server
-            .call_tool(
-                "contract_round_trip",
+        let stale = call(&server, "contract_round_trip",
                 serde_json::json!({
                     "path": "plugin.md",
                     "content": "# Stale",
@@ -2029,8 +2090,9 @@ mod tests {
                 &ctx,
             )
             .await
-            .expect_err("stale CAS write must fail");
-        assert_eq!(stale.jsonrpc_code(), -32602);
+            .expect("a plugin's failure is its tool result");
+        assert!(stale.is_error, "stale CAS write must fail");
+        assert_eq!(stale.meta["io.turbomcp/errorKind"], "invalid_params");
     }
 
     #[cfg(feature = "plugin-api")]
@@ -2136,18 +2198,17 @@ mod tests {
             }
         }
 
-        for tool in server.list_tools() {
+        for tool in server.catalog() {
             let name = &tool.name;
             let defined: Vec<String> = tool
                 .input_schema
-                .extra_keywords
                 .get("$defs")
                 .and_then(Value::as_object)
                 .map(|defs| defs.keys().cloned().collect())
                 .unwrap_or_default();
 
             let mut referenced = Vec::new();
-            if let Some(properties) = tool.input_schema.properties.as_ref() {
+            if let Some(properties) = tool.input_schema.get("properties") {
                 pointers(properties, &mut referenced);
             }
             for target in &referenced {
@@ -2159,7 +2220,7 @@ mod tests {
 
             // The properties are subschemas, so neither keyword belongs there.
             let mut stray = Vec::new();
-            if let Some(properties) = tool.input_schema.properties.as_ref() {
+            if let Some(properties) = tool.input_schema.get("properties") {
                 nested_root_keywords(properties, &mut stray);
             }
             assert!(
@@ -2169,16 +2230,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tools_list_is_byte_for_byte_equivalent_to_the_pre_split_catalog() {
+    /// The catalog as a 2025-11-25 client receives it on the wire.
+    #[tokio::test]
+    async fn tools_list_is_byte_for_byte_equivalent_to_the_pre_split_catalog() {
         let server = ObsidianMcpServer::new().expect("provider composition");
         let expected = include_str!("providers/tool_catalog.json").trim_end();
-        let actual = serde_json::to_string_pretty(&canonical_json(
-            &serde_json::to_value(server.list_tools()).expect("tool catalog to json"),
-        ))
-        .expect("serialize tool catalog");
+        let listed = client_of(&server)
+            .await
+            .request("tools/list", serde_json::Map::new())
+            .await
+            .expect("tools/list");
+        let actual = serde_json::to_string_pretty(&canonical_json(&listed["tools"]))
+            .expect("serialize tool catalog");
 
-        assert_eq!(server.list_tools().len(), 52, "public tool count changed");
+        assert_eq!(server.catalog().len(), 52, "public tool count changed");
         // The fixture is a deliberate tripwire on the public tool surface, so a
         // real change to a tool signature has to be re-blessed on purpose:
         // `UPDATE_TOOL_CATALOG=1 cargo test -p turbovault --lib`. Without this
@@ -2209,7 +2274,7 @@ mod tests {
                 String::from_utf8_lossy(&actual_bytes[start..actual_end]),
             );
         }
-        assert_eq!(server.tool_routes.len(), 52);
+        assert_eq!(server.tool_index.len(), 52);
         assert!(
             server.server_info().description.is_none(),
             "default server must not inject plugin guidance"
@@ -2226,7 +2291,7 @@ mod tests {
             "served version must track the crate version"
         );
         #[cfg(feature = "plugin-api")]
-        for tool in server.list_tools() {
+        for tool in server.catalog() {
             validate_mcp_tool_name(&tool.name).expect("core tool name must conform to MCP SEP-986");
         }
     }
@@ -2249,7 +2314,7 @@ mod tests {
         assert!(!instructions.contains('\u{2014}'));
 
         let listed: Vec<&str> = server
-            .tool_routes
+            .tool_index
             .keys()
             .map(String::as_str)
             .filter(|name| !crate::tool_visibility::ADVANCED_TOOLS.contains(name))
@@ -2275,8 +2340,8 @@ mod tests {
     #[tokio::test]
     async fn resources_keep_their_public_uris_and_route_through_content_provider() {
         let server = ObsidianMcpServer::new().expect("provider composition");
-        let resources = server.list_resources();
-        let ctx = RequestContext::new();
+        let resources = listed_resources(&server).await;
+        let ctx = test_context();
 
         assert_eq!(
             resources
@@ -2291,8 +2356,7 @@ mod tests {
         );
 
         for resource in resources {
-            let result = server
-                .read_resource(&resource.uri, &ctx)
+            let result = read(&server, &resource.uri, &ctx)
                 .await
                 .expect("composed resource");
             assert!(
@@ -2307,27 +2371,25 @@ mod tests {
     /// fixed at assembly, so claiming `listChanged` for them would tell a
     /// client to stop re-listing and wait for a message that never arrives.
     /// Notes are resources that change, and subscribers and listers are told.
-    #[test]
-    fn composed_capabilities_promise_only_what_is_implemented() {
+    #[tokio::test]
+    async fn composed_capabilities_promise_only_what_is_implemented() {
         let server = ObsidianMcpServer::new().expect("provider composition");
-        let capabilities = server.server_capabilities();
+        let client = client_of(&server).await;
+        let capabilities = client.server_capabilities();
 
-        assert_eq!(
-            capabilities.tools.expect("tools capability").list_changed,
-            Some(false)
-        );
-        let resources = capabilities.resources.expect("resources capability");
-        assert_eq!(resources.list_changed, Some(true));
-        assert_eq!(resources.subscribe, Some(true));
-        assert_eq!(
-            capabilities
+        assert!(!capabilities.tools.as_ref().expect("tools capability").list_changed);
+        let resources = capabilities.resources.as_ref().expect("resources capability");
+        assert!(resources.list_changed);
+        assert!(resources.subscribe);
+        assert!(
+            !capabilities
                 .prompts
+                .as_ref()
                 .expect("prompts capability")
-                .list_changed,
-            Some(false)
+                .list_changed
         );
         assert!(
-            capabilities.completions.is_some(),
+            capabilities.completions,
             "prompt arguments and the note template complete"
         );
     }
@@ -2335,18 +2397,16 @@ mod tests {
     #[tokio::test]
     async fn every_advertised_tool_routes_past_the_flat_facade() {
         let server = ObsidianMcpServer::new().expect("provider composition");
-        let ctx = RequestContext::new();
+        let ctx = test_context();
 
-        for tool in server.list_tools() {
-            if let Err(error) = server
-                .call_tool(&tool.name, serde_json::json!({}), &ctx)
+        for tool in server.catalog() {
+            if let Err(error) = call(&server, &tool.name, serde_json::json!({}), &ctx)
                 .await
             {
                 // By kind, not code: since TurboMCP 3.5 an unknown tool is
                 // `-32602`, which the empty arguments here can also produce.
-                assert_ne!(
-                    error.kind,
-                    turbomcp_core::ErrorKind::ToolNotFound,
+                assert!(
+                    !matches!(error.kind(), turbomcp::McpErrorKind::ToolNotFound(_)),
                     "advertised tool was not routable: {}",
                     tool.name
                 );
@@ -2357,21 +2417,22 @@ mod tests {
     #[tokio::test]
     async fn internal_composite_names_are_not_part_of_the_public_api() {
         let server = ObsidianMcpServer::new().expect("provider composition");
-        let ctx = RequestContext::new();
+        let ctx = test_context();
 
-        let tool_error = server
-            .call_tool("files_read_note", serde_json::json!({"path": "x.md"}), &ctx)
+        let tool_error = call(&server, "files_read_note", serde_json::json!({"path": "x.md"}), &ctx)
             .await
             .expect_err("internal tool route must stay private");
-        assert_eq!(tool_error.kind, turbomcp_core::ErrorKind::ToolNotFound);
+        assert!(matches!(tool_error.kind(), turbomcp::McpErrorKind::ToolNotFound(_)), "{tool_error}");
 
-        let resource_error = server
-            .read_resource("content://obsidian://syntax/quick-ref", &ctx)
+        let resource_error = read(&server, "content://obsidian://syntax/quick-ref", &ctx)
             .await
             .expect_err("internal resource route must stay private");
-        assert_eq!(
-            resource_error.kind,
-            turbomcp_core::ErrorKind::ResourceNotFound
+        assert!(
+            matches!(
+                resource_error.kind(),
+                turbomcp::McpErrorKind::ResourceNotFound(_)
+            ),
+            "{resource_error}"
         );
     }
 
@@ -2379,11 +2440,9 @@ mod tests {
     async fn providers_share_vault_file_graph_search_and_audit_state() {
         let temp = tempfile::TempDir::new().expect("temp vault");
         let server = ObsidianMcpServer::new().expect("provider composition");
-        let ctx = RequestContext::new();
+        let ctx = test_context();
 
-        server
-            .call_tool(
-                "add_vault",
+        call(&server, "add_vault",
                 serde_json::json!({
                     "name": "shared",
                     "path": temp.path().to_string_lossy(),
@@ -2393,9 +2452,7 @@ mod tests {
             .await
             .expect("vault provider should register the vault");
 
-        server
-            .call_tool(
-                "write_note",
+        call(&server, "write_note",
                 serde_json::json!({
                     "path": "target.md",
                     "content": "# Target",
@@ -2405,9 +2462,7 @@ mod tests {
             .await
             .expect("file provider should create the link target");
 
-        server
-            .call_tool(
-                "write_note",
+        call(&server, "write_note",
                 serde_json::json!({
                     "path": "shared.md",
                     "content": "# SharedProviderMarker\n\n[[target]]",
@@ -2418,9 +2473,7 @@ mod tests {
             .expect("file provider should use the registered vault");
 
         let search = structured(
-            server
-                .call_tool(
-                    "search",
+            call(&server, "search",
                     serde_json::json!({"query": "SharedProviderMarker"}),
                     &ctx,
                 )
@@ -2430,9 +2483,7 @@ mod tests {
         assert_eq!(search["count"], 1);
 
         let links = structured(
-            server
-                .call_tool(
-                    "get_links",
+            call(&server, "get_links",
                     serde_json::json!({"path": "shared.md", "direction": "outgoing"}),
                     &ctx,
                 )
@@ -2449,16 +2500,14 @@ mod tests {
         );
 
         let context = structured(
-            server
-                .call_tool("get_vault_context", serde_json::json!({}), &ctx)
+            call(&server, "get_vault_context", serde_json::json!({}), &ctx)
                 .await
                 .expect("context provider should see the registered vault"),
         );
         assert_eq!(context["vault"], "shared");
 
         let audit = structured(
-            server
-                .call_tool("audit_log", serde_json::json!({"summary": true}), &ctx)
+            call(&server, "audit_log", serde_json::json!({"summary": true}), &ctx)
                 .await
                 .expect("audit provider should share runtime vault state"),
         );

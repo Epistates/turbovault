@@ -6,8 +6,10 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 /// A failed call's text, error kind and error data.
 struct Failure {
@@ -18,13 +20,13 @@ struct Failure {
 
 async fn call_failure(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Failure {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("{name} should fail inside its result, got {error}"));
-    assert!(result.is_error(), "{name} unexpectedly succeeded");
-    let meta = result.meta.clone().unwrap_or_default();
+    assert!(result.is_error, "{name} unexpectedly succeeded");
+    let meta = result.meta.clone();
     Failure {
-        text: result.first_text().unwrap_or_default().to_string(),
+        text: result.text_content().unwrap_or_default(),
         kind: meta
             .get("io.turbomcp/errorKind")
             .cloned()
@@ -38,13 +40,13 @@ async fn call_failure(server: &ObsidianMcpServer, name: &str, arguments: Value) 
 
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .expect("tool call");
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "{name} failed: {:?}",
-        result.first_text()
+        result.text_content()
     );
     result.structured_content.expect("structured content")
 }
