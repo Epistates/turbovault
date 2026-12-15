@@ -148,7 +148,7 @@ impl MetadataProvider {
     #[tool(
         description = "Find notes whose frontmatter matches one simple condition, with each match's frontmatter. For several conditions, joins or sorting use query_frontmatter_sql; to find notes by keyword, tag or a field's text, use search.",
         title = "Query Metadata",
-        tags = ["read", "frontmatter"],
+        tags("read", "frontmatter"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -166,7 +166,7 @@ impl MetadataProvider {
             "How many matches to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = MetadataTools::new(manager);
         let results = tools.query_metadata(&pattern).await.map_err(to_mcp_error)?;
@@ -180,14 +180,14 @@ impl MetadataProvider {
             .with_page(page)
             .with_meta("pattern", serde_json::json!(pattern));
 
-        response.to_json()
+        response.to_output()
     }
 
     /// Update frontmatter of a note without touching content
     #[tool(
         description = "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter, and a key set to null is removed; set merge to false to replace the frontmatter entirely. Only the keys that change are rewritten: every other key keeps its text, comments and formatting. For tags, manage_tags adds or removes single tags.",
         title = "Update Frontmatter",
-        tags = ["write", "frontmatter"],
+        tags("write", "frontmatter"),
         read_only = false,
         destructive = true,
         idempotent = true,
@@ -216,7 +216,7 @@ impl MetadataProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = MetadataTools::new(manager);
         let merge = merge.unwrap_or(true);
@@ -256,14 +256,14 @@ impl MetadataProvider {
         }
         StandardResponse::new(vault_name, "update_frontmatter", result)
             .with_next_steps(&["read_note", "query_metadata"])
-            .to_json()
+            .to_output()
     }
 
     /// Add or remove tags on a note
     #[tool(
         description = "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Only the `tags` entry is rewritten; the rest of the frontmatter and inline #tags in the body are left alone. Adding a tag the note has, or removing one it lacks, writes nothing and answers `unchanged`. To see a note's tags, use get_notes_info with include_tags.",
         title = "Manage Tags",
-        tags = ["write", "frontmatter"],
+        tags("write", "frontmatter"),
         read_only = false,
         destructive = true,
         idempotent = true,
@@ -289,7 +289,7 @@ impl MetadataProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         if operation != "add" && operation != "remove" {
             return Err(McpError::invalid_params(format!(
                 "operation must be `add` or `remove`, not {operation:?}. To list a note's tags, use get_notes_info with include_tags"
@@ -335,14 +335,14 @@ impl MetadataProvider {
         }
         StandardResponse::new(vault_name, "manage_tags", result)
             .with_next_steps(&["update_frontmatter", "get_notes_info"])
-            .to_json()
+            .to_output()
     }
 
     /// Lightweight facts about several notes, without reading their content.
     #[tool(
         description = "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`), the note's tags (`include_tags`) and its `hash` for a write's expected_hash (`include_hash`). Use read_note for a note's full content and frontmatter.",
         title = "Get Notes Info",
-        tags = ["read"],
+        tags("read"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -367,7 +367,7 @@ impl MetadataProvider {
             "Also return each note's `hash`, the value read_note reports and the write tools take as expected_hash. Use it to change several notes safely without reading each one. Default false."
         )]
         include_hash: Option<bool>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let files = FileTools::new(manager.clone());
         let infos = files.get_notes_info(&paths).await.map_err(to_mcp_error)?;
@@ -435,14 +435,14 @@ impl MetadataProvider {
         StandardResponse::new(vault_name, "get_notes_info", results)
             .with_count(count)
             .with_next_step("read_note")
-            .to_json()
+            .to_output()
     }
 
     /// Move any file within vault (binary-safe, confirmation-protected)
     #[tool(
         description = "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. To move a note, use move_note.",
         title = "Move File",
-        tags = ["write"],
+        tags("write"),
         read_only = false,
         destructive = true,
         idempotent = true,
@@ -478,8 +478,8 @@ impl MetadataProvider {
             "Rewrite the links and embeds that point at the file, in notes and canvases, so they follow it. Default true; false leaves them pointing at the old path."
         )]
         update_backlinks: Option<bool>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         // Safety: confirmations must match
         if from != confirm_from {
             return Err(McpError::invalid_params(format!(
@@ -565,9 +565,9 @@ impl MetadataProvider {
                 .with_warning(
                     "Links pointing to the old path were not updated and may now be broken.",
                 )
-                .to_json()
+                .to_output()
         } else {
-            response.to_json()
+            response.to_output()
         }
     }
 }

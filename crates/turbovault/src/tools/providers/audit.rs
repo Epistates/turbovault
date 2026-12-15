@@ -104,7 +104,7 @@ impl AuditProvider {
     #[tool(
         description = "List the changes made to the vault, newest first, to find one to inspect or undo. On a plain-folder vault: TurboVault's operations, each with its id, type, path, time and content hashes. On a Git-backed vault: the commits on its branch, each with its id, message, author, time and the files it changed. Use an id with diff_notes (operation_id), rollback_preview or rollback_note. With `summary: true`, return statistics instead: on a plain-folder vault, operations of each type, snapshot storage used, the time span covered and whether the entries' hash chain is intact; on a Git vault, how many commits and the span they cover.",
         title = "Audit Log",
-        tags = ["read", "audit"],
+        tags("read", "audit"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -134,7 +134,7 @@ impl AuditProvider {
             "How many of the newest matching entries to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let operation = operation.as_deref().map(parse_operation).transpose()?;
@@ -156,7 +156,7 @@ impl AuditProvider {
                 )
                 .with_duration(start.elapsed().as_millis() as u64)
                 .with_next_steps(&["audit_log", "explain_vault"])
-                .to_json();
+                .to_output();
             }
             let commits = history
                 .log(path, operation, transaction_id, fetch)
@@ -171,7 +171,7 @@ impl AuditProvider {
             .with_page(page)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["rollback_preview", "diff_notes"])
-            .to_json();
+            .to_output();
         }
 
         let audit_tools = self.get_audit_tools().await?;
@@ -184,7 +184,7 @@ impl AuditProvider {
             )
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["audit_log", "explain_vault"])
-            .to_json();
+            .to_output();
         }
 
         let mut filter = AuditFilter::new().with_limit(fetch);
@@ -204,13 +204,13 @@ impl AuditProvider {
             .with_page(page)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["rollback_preview", "diff_notes"])
-            .to_json()
+            .to_output()
     }
 
     #[tool(
         description = "Show what rollback_note would do for an operation, without doing it: the diff between each note now and the content it would be restored to, and any warnings. On a Git-backed vault the operation is a commit, and the preview covers every file it changed.",
         title = "Preview Rollback",
-        tags = ["read", "audit"],
+        tags("read", "audit"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -223,7 +223,7 @@ impl AuditProvider {
             "The `id` of the audit_log entry to undo; on a Git vault, a commit id or a batch's `transaction_id`."
         )]
         operation_id: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let (payload, warnings) = if manager.is_git_backed() {
@@ -249,13 +249,13 @@ impl AuditProvider {
         for w in warnings {
             response = response.with_warning(w);
         }
-        response.to_json()
+        response.to_output()
     }
 
     #[tool(
         description = "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway. A forced rollback, and one that deletes a note the operation created, ask the user to confirm when the client supports it. A rollback is itself recorded, so it can be rolled back.",
         title = "Roll Back Note",
-        tags = ["write", "audit"],
+        tags("write", "audit"),
         read_only = false,
         destructive = true,
         idempotent = false,
@@ -276,8 +276,8 @@ impl AuditProvider {
             "Roll back even though a note changed since that operation, discarding the later change. Default false."
         )]
         force: Option<bool>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let target = match (operation_id, transaction_id) {
@@ -383,6 +383,6 @@ impl AuditProvider {
         StandardResponse::new(&vault_name, "rollback_note", &payload)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["read_note", "audit_log"])
-            .to_json()
+            .to_output()
     }
 }

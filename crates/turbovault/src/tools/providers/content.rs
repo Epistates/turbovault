@@ -81,31 +81,19 @@ impl ContentProvider {
 
     /// Complete Obsidian Flavored Markdown syntax guide
     #[resource("obsidian://syntax/complete-guide")]
-    async fn ofm_complete_guide_resource(
-        &self,
-        _uri: String,
-        _ctx: &RequestContext,
-    ) -> McpResult<String> {
+    async fn ofm_complete_guide_resource(&self) -> McpResult<String> {
         Ok(crate::resources::OFM_SYNTAX_GUIDE.to_string())
     }
 
     /// Quick reference for Obsidian Flavored Markdown
     #[resource("obsidian://syntax/quick-ref")]
-    async fn ofm_quick_reference_resource(
-        &self,
-        _uri: String,
-        _ctx: &RequestContext,
-    ) -> McpResult<String> {
+    async fn ofm_quick_reference_resource(&self) -> McpResult<String> {
         Ok(crate::resources::OFM_QUICK_REFERENCE.to_string())
     }
 
     /// Example note demonstrating all OFM features
     #[resource("obsidian://examples/sample-note")]
-    async fn ofm_example_note_resource(
-        &self,
-        _uri: String,
-        _ctx: &RequestContext,
-    ) -> McpResult<String> {
+    async fn ofm_example_note_resource(&self) -> McpResult<String> {
         Ok(crate::resources::OFM_EXAMPLE_NOTE.to_string())
     }
 
@@ -115,7 +103,7 @@ impl ContentProvider {
     #[tool(
         description = "A guide to Obsidian Flavored Markdown as TurboVault reads it. `quick_ref` (default): a one-page cheat sheet of wikilinks, formatting, tasks, callouts, tables, embeds, frontmatter and block references; read it before writing notes. `syntax`: the full guide, long. `example`: a note using every feature, to copy patterns from. The same texts are the resources obsidian://syntax/quick-ref, obsidian://syntax/complete-guide and obsidian://examples/sample-note.",
         title = "OFM Guide",
-        tags = ["read"],
+        tags("read"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -125,7 +113,7 @@ impl ContentProvider {
     async fn get_ofm_guide(
         &self,
         #[description("`quick_ref` (default), `syntax` or `example`.")] guide: Option<OfmGuide>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let document = match guide.unwrap_or_default() {
             OfmGuide::QuickRef => OfmDocument {
                 title: "Obsidian Flavored Markdown - Quick Reference",
@@ -170,6 +158,8 @@ impl ContentProvider {
                 resource: "obsidian://examples/sample-note",
             },
         };
-        serde_json::to_value(document).map_err(|e| McpError::internal(e.to_string()))
+        serde_json::to_value(document)
+            .map(ToolOutput)
+            .map_err(|e| McpError::internal(e.to_string()))
     }
 }

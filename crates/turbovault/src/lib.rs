@@ -67,6 +67,8 @@
 #![warn(missing_docs, unreachable_pub)]
 
 pub mod cli;
+mod metrics;
+mod observability;
 pub mod resources;
 pub mod security;
 pub mod tool_visibility;

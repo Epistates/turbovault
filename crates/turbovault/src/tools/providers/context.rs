@@ -223,7 +223,7 @@ impl ContextProvider {
     #[tool(
         description = "Start here. In one call: the active vault and every registered vault; for the vault the call is about (the one named in `vault`, else the active one), its note and link counts and health score, its conventions note (how its owner wants it organized and written: the note its .turbovault.yaml names, or its AGENTS.md when it has a .turbovault.yaml), and the folders it keeps immutable; the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
         title = "Get Vault Context",
-        tags = ["read"],
+        tags("read"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -236,7 +236,7 @@ impl ContextProvider {
             "`detailed` (default) or `concise`. Concise leaves out `markdown_dialect` and `tools`, which are the same on every call, and the text of the conventions note; ask for them once."
         )]
         response_format: Option<ResponseFormat>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         // The vault the call named, or the active one; none is not an error
         // here, the context then says there's no vault yet.
         let described = self.get_active_vault_name().await.unwrap_or_default();
@@ -329,6 +329,6 @@ impl ContextProvider {
             &["search", "vault_health", "graph_report"]
         });
 
-        response.to_json()
+        response.to_output()
     }
 }

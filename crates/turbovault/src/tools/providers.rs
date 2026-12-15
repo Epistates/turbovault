@@ -1,8 +1,13 @@
 //! Stable, flat MCP facade over focused tool providers.
 //!
-//! TurboMCP's `CompositeHandler` intentionally namespaces mounted handlers.
-//! Turbo Vault predates that convention, so this module keeps the public tool
-//! and resource identifiers flat while using namespaced routes internally.
+//! The vault's tools are split across focused providers, each a
+//! `#[turbomcp::server]`, mounted flat in one TurboMCP [`Composite`] so their
+//! public names stay what they always were. [`ObsidianMcpServer`] wraps that
+//! composite: it publishes the catalog (adding the `vault` argument),
+//! settles each call's vault, wraps every call (audit trail, panic, write
+//! receipts, error polish), serves notes as resources, and routes plugins,
+//! which it calls directly so their names and URIs stay under their own
+//! namespace.
 
 mod analysis;
 mod audit;
@@ -20,15 +25,21 @@ mod relationship;
 mod templates;
 mod vault;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use turbomcp::ServerCapabilities;
+use turbomcp::neutral::{
+    self, CallToolResult, CompleteParams, CompleteResult, Content, GetPromptParams,
+    GetPromptResult, ListParams, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, Prompt, ReadResourceParams, ReadResourceResult,
+    Resource, ResourceTemplate, Tool,
+};
 use turbomcp::prelude::*;
-use turbomcp_core::marker::MaybeSend;
-use turbomcp_server::CompositeHandler;
-use turbomcp_types::ResourceTemplate;
+use turbomcp::{
+    Composite, CompositeServer, MethodRouter, ProtocolVersion, ServerNotifier, Subscriber,
+    WatchContext,
+};
 use turbovault_core::ServerConfig;
 use turbovault_core::prelude::MultiVaultManager;
 
@@ -37,10 +48,9 @@ use turbovault_core::events::{VaultChange, VaultEventSink, WriteAttribution};
 #[cfg(feature = "plugin-api")]
 use turbovault_plugin_api::{
     EventAttribution, HookBus, HookEvent, Plugin, PluginContext, PluginError, PluginErrorCode,
-    PluginIdentity, PluginProvider, PluginRequestContext, PluginStorage, ShutdownTrigger,
-    ToolResult as PluginToolResult, VaultApi, WriteProvenance, namespaced_prompt_name,
-    namespaced_resource_template, namespaced_resource_uri, namespaced_tool_name,
-    validate_mcp_tool_name,
+    PluginIdentity, PluginProvider, PluginRequestContext, PluginStorage, ShutdownTrigger, VaultApi,
+    WriteProvenance, namespaced_prompt_name, namespaced_resource_template,
+    namespaced_resource_uri, namespaced_tool_name, validate_mcp_tool_name,
 };
 
 /// Wall-clock budget for a single plugin tool call.
@@ -115,7 +125,8 @@ use self::vault::VaultProvider;
 use super::CoreToolHandler;
 use super::{core_prompts, note_resources};
 
-/// The most items one page of a `*/list` response carries.
+/// The most items one page of a `resources/list` response carries. Only the
+/// note resources of a large vault get near it.
 const LIST_PAGE_SIZE: usize = 500;
 
 /// Tools whose results are notes, each answered with a `resource_link` to
@@ -145,14 +156,15 @@ const VAULT_PARAMETER_DESCRIPTION: &str =
     "Registered vault to run against (see list_vaults). Default: the active vault.";
 
 /// `tool` with an optional `vault` argument naming the vault the call runs
-/// against. The dispatcher takes it back out before the tool sees its
-/// arguments and resolves the vault through it.
+/// against. The server takes it back out before the tool sees its arguments
+/// and resolves the vault through it.
 fn with_vault_parameter(mut tool: Tool) -> Tool {
-    let properties = tool
-        .input_schema
-        .properties
-        .get_or_insert_with(|| serde_json::json!({}));
-    if let Some(properties) = properties.as_object_mut() {
+    if let Some(schema) = tool.input_schema.as_object_mut()
+        && let Some(properties) = schema
+            .entry("properties")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+    {
         properties.insert(
             "vault".to_string(),
             serde_json::json!({
@@ -164,7 +176,6 @@ fn with_vault_parameter(mut tool: Tool) -> Tool {
     tool
 }
 
-/// `result` with a `resource_link` to each note in its `data`.
 /// Whether any write receipt from a request shows a change that landed, or
 /// one whose recovery is pending.
 fn writes_landed(writes: &[serde_json::Value]) -> bool {
@@ -173,8 +184,9 @@ fn writes_landed(writes: &[serde_json::Value]) -> bool {
     })
 }
 
-fn with_note_links(mut result: ToolResult) -> ToolResult {
-    if result.is_error == Some(true) {
+/// `result` with a `resource_link` to each note in its `data`.
+fn with_note_links(mut result: CallToolResult) -> CallToolResult {
+    if result.is_error {
         return result;
     }
     let Some(structured) = result.structured_content.as_ref() else {
@@ -213,10 +225,8 @@ fn with_note_links(mut result: ToolResult) -> ToolResult {
 /// `default` it copies from serde, neither of which says anything about a
 /// result. The dialect is the MCP default, so `$schema` goes too.
 fn tighten_output_schema(mut tool: Tool) -> Tool {
-    if let Some(schema) = tool.output_schema.take() {
-        let mut value = serde_json::to_value(&schema).unwrap_or(serde_json::Value::Null);
-        strip_schema_annotations(&mut value);
-        tool.output_schema = Some(turbomcp_types::ToolOutputSchema::from_value(value));
+    if let Some(schema) = tool.output_schema.as_mut() {
+        strip_schema_annotations(schema);
     }
     tool
 }
@@ -292,21 +302,19 @@ fn strip_schema_annotations(schema: &mut serde_json::Value) {
     }
 }
 
+/// A plugin's catalog in its own local names, validated when it is built.
 #[cfg(feature = "plugin-api")]
-#[derive(Clone)]
 struct PluginProviderAdapter {
-    descriptor: turbovault_plugin_api::PluginDescriptor,
-    provider: Arc<dyn PluginProvider>,
-    tools: Arc<Vec<Tool>>,
-    resources: Arc<Vec<Resource>>,
-    resource_templates: Arc<Vec<ResourceTemplate>>,
-    prompts: Arc<Vec<Prompt>>,
+    tools: Vec<Tool>,
+    resources: Vec<Resource>,
+    resource_templates: Vec<ResourceTemplate>,
+    prompts: Vec<Prompt>,
 }
 
 #[cfg(feature = "plugin-api")]
 impl PluginProviderAdapter {
     fn new(
-        descriptor: turbovault_plugin_api::PluginDescriptor,
+        descriptor: &turbovault_plugin_api::PluginDescriptor,
         provider: Arc<dyn PluginProvider>,
     ) -> Result<Self> {
         let tools = provider.tools();
@@ -356,37 +364,37 @@ impl PluginProviderAdapter {
         }
 
         Ok(Self {
-            descriptor,
-            provider,
-            tools: Arc::new(tools),
-            resources: Arc::new(resources),
-            resource_templates: Arc::new(resource_templates),
-            prompts: Arc::new(prompts),
+            tools,
+            resources,
+            resource_templates,
+            prompts,
         })
     }
 
-    /// Leave every content URI local, for the composite to publish.
-    ///
-    /// A plugin works in local paths and never spells its own namespace, just
-    /// as it never spells its tool prefix. The composite this provider is
-    /// mounted in prefixes every URI a read returns with the mount's scheme
-    /// (TurboMCP 3.5 and later), which lifts it into the public space the
-    /// client asked against and keeps a plugin from serving content under the
-    /// core vault's URIs or another plugin's. A plugin that spelled its own
-    /// scheme anyway has it stripped here, so the composite adds it once.
-    fn localize_contents(&self, mut result: ResourceResult) -> ResourceResult {
-        let scheme = format!("{}://", self.descriptor.id);
-        for contents in &mut result.contents {
-            let uri = match contents {
-                turbomcp_types::ResourceContents::Text(text) => &mut text.uri,
-                turbomcp_types::ResourceContents::Blob(blob) => &mut blob.uri,
-            };
-            if let Some(local) = uri.strip_prefix(&scheme) {
-                *uri = local.to_string();
-            }
+}
+
+/// `result` with every content URI in the plugin's public namespace. A plugin
+/// works in local paths and never spells its own scheme, just as it never
+/// spells its tool prefix, so the host adds it: what a client reads back then
+/// matches what it asked for, and no plugin can serve content under the
+/// vault's URIs or another plugin's. A plugin that spelled its own scheme
+/// anyway keeps it, once.
+#[cfg(feature = "plugin-api")]
+fn publish_contents(plugin_id: &str, mut result: ReadResourceResult) -> ReadResourceResult {
+    let scheme = format!("{plugin_id}://");
+    for contents in &mut result.contents {
+        let uri = match contents {
+            neutral::ResourceContents::Text { uri, .. }
+            | neutral::ResourceContents::Blob { uri, .. } => uri,
+            // A kind of contents this host doesn't know carries no URI it
+            // could prefix.
+            _ => continue,
+        };
+        if !uri.starts_with(&scheme) {
+            *uri = format!("{scheme}{uri}");
         }
-        result
     }
+    result
 }
 
 /// Run one plugin entry point under the host's failure budget.
@@ -431,12 +439,9 @@ fn plugin_error(error: PluginError) -> McpError {
         PluginErrorCode::InvalidInput | PluginErrorCode::Conflict => {
             McpError::invalid_params(error.message)
         }
-        PluginErrorCode::NotFound => McpError::new(
-            turbomcp_core::error::ErrorKind::ResourceNotFound,
-            error.message,
-        ),
+        PluginErrorCode::NotFound => super::not_found(String::new(), error.message),
         PluginErrorCode::PermissionDenied => McpError::permission_denied(error.message),
-        PluginErrorCode::Unavailable => McpError::unavailable(error.message),
+        PluginErrorCode::Unavailable => super::unavailable(error.message),
         PluginErrorCode::Timeout => McpError::timeout(error.message),
         // `_` covers codes added to the non-exhaustive contract after this
         // build: an unknown category is a server-side problem, which is the
@@ -461,148 +466,96 @@ fn plugin_resource_error(uri: &str, error: PluginError) -> McpError {
 #[cfg(feature = "plugin-api")]
 fn plugin_prompt_error(name: &str, error: PluginError) -> McpError {
     match error.code {
-        PluginErrorCode::NotFound => McpError::prompt_not_found(name),
+        PluginErrorCode::NotFound => super::unknown_prompt(name),
         _ => plugin_error(error),
-    }
-}
-
-#[cfg(feature = "plugin-api")]
-#[allow(clippy::manual_async_fn)]
-impl McpHandler for PluginProviderAdapter {
-    fn server_info(&self) -> ServerInfo {
-        ServerInfo::new(&self.descriptor.name, &self.descriptor.version)
-    }
-
-    fn list_tools(&self) -> Vec<Tool> {
-        self.tools.as_ref().clone()
-    }
-
-    fn list_resources(&self) -> Vec<Resource> {
-        self.resources.as_ref().clone()
-    }
-
-    fn list_resource_templates(&self) -> Vec<ResourceTemplate> {
-        self.resource_templates.as_ref().clone()
-    }
-
-    fn list_prompts(&self) -> Vec<Prompt> {
-        self.prompts.as_ref().clone()
-    }
-
-    fn call_tool<'a>(
-        &'a self,
-        name: &'a str,
-        args: serde_json::Value,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<PluginToolResult>> + MaybeSend + 'a {
-        async move {
-            if !self.tools.iter().any(|tool| tool.name == name) {
-                return Err(McpError::tool_not_found(name));
-            }
-            let context = plugin_request_context(ctx);
-            guarded(
-                &self.descriptor.id,
-                &format!("tool {name:?}"),
-                self.provider.call_tool(name, args, context),
-            )
-            .await
-            .map_err(plugin_error)
-        }
-    }
-
-    fn read_resource<'a>(
-        &'a self,
-        uri: &'a str,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<ResourceResult>> + MaybeSend + 'a {
-        async move {
-            // No enumeration gate: the host routes this plugin's whole scheme,
-            // so a URI expanded from a template has to reach the plugin too.
-            // What exists inside the namespace is the plugin's to decide, and
-            // the default implementation answers not-found.
-            let context = plugin_request_context(ctx);
-            guarded(
-                &self.descriptor.id,
-                &format!("resource {uri:?}"),
-                self.provider.read_resource(uri, context),
-            )
-            .await
-            .map(|result| self.localize_contents(result))
-            .map_err(|error| plugin_resource_error(uri, error))
-        }
-    }
-
-    fn get_prompt<'a>(
-        &'a self,
-        name: &'a str,
-        args: Option<serde_json::Value>,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<PromptResult>> + MaybeSend + 'a {
-        async move {
-            if !self.prompts.iter().any(|prompt| prompt.name == name) {
-                return Err(McpError::prompt_not_found(name));
-            }
-            let context = plugin_request_context(ctx);
-            guarded(
-                &self.descriptor.id,
-                &format!("prompt {name:?}"),
-                self.provider.get_prompt(name, args, context),
-            )
-            .await
-            .map_err(|error| plugin_prompt_error(name, error))
-        }
     }
 }
 
 /// Copy the curated subset of request data that crosses the plugin boundary.
 #[cfg(feature = "plugin-api")]
-fn plugin_request_context(ctx: &RequestContext) -> PluginRequestContext {
-    PluginRequestContext::new(ctx.request_id.clone())
-        .with_user_id(ctx.user_id.clone())
-        .with_session_id(ctx.session_id.clone())
-        .with_client_id(ctx.client_id.clone())
-        .with_metadata(
-            ctx.metadata
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        )
+fn plugin_request_context(base: &RequestContext) -> PluginRequestContext {
+    PluginRequestContext::new(
+        base.request_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+    )
+    .with_user_id(base.identity.subject().map(str::to_string))
+    .with_session_id(
+        base.extensions
+            .get::<turbomcp::SessionId>()
+            .map(|id| id.as_str().to_string()),
+    )
+    .with_client_id(base.client_info.as_ref().map(|info| info.name.clone()))
+    .with_metadata(
+        base.propagated_meta
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 /// A plugin the server has mounted, kept as one record.
-///
-/// The descriptor and the provider are always used together — to route, to
-/// start, to stop — and holding them in separate index-aligned vectors made
-/// their correspondence something the code had to maintain rather than state.
 #[cfg(feature = "plugin-api")]
 struct MountedPlugin {
     descriptor: turbovault_plugin_api::PluginDescriptor,
     provider: Arc<dyn PluginProvider>,
+    /// Its tools' local names.
+    tools: HashSet<String>,
+    /// Its prompts' local names.
+    prompts: HashSet<String>,
+}
+
+/// Every page of a listing, in order, gathered into one list.
+fn all_pages<T>(
+    mut page: impl FnMut(ListParams) -> McpResult<(Vec<T>, Option<String>)>,
+) -> McpResult<Vec<T>> {
+    let mut items = Vec::new();
+    let mut params = ListParams::new();
+    loop {
+        let (mut batch, next) = page(params.clone())?;
+        items.append(&mut batch);
+        match next {
+            Some(cursor) => params.cursor = Some(cursor),
+            None => return Ok(items),
+        }
+    }
+}
+
+/// The request a listing made while the server is assembled stands in for:
+/// nobody's, at the current revision.
+fn assembly_context() -> RequestContext {
+    RequestContext::new(ProtocolVersion::V2025_11_25)
 }
 
 /// Obsidian MCP server with stable public names and focused internal providers.
 #[derive(Clone)]
 pub struct ObsidianMcpServer {
     core: CoreToolHandler,
-    composite: CompositeHandler,
-    tools: Arc<Vec<Tool>>,
+    /// The vault's own providers, mounted flat.
+    composite: CompositeServer,
+    /// Every tool as clients see it, core then plugins, in listing order.
+    tools: Arc<Vec<Arc<Tool>>>,
+    /// The same tools by name.
+    tool_index: Arc<HashMap<String, Arc<Tool>>>,
+    /// The vault's fixed resources, then any plugin's.
     resources: Arc<Vec<Resource>>,
+    /// Resource templates other than the note template: the providers' and
+    /// any plugin's.
     resource_templates: Arc<Vec<ResourceTemplate>>,
-    prompts: Arc<Vec<Prompt>>,
-    tool_routes: Arc<HashMap<String, String>>,
-    resource_routes: Arc<HashMap<String, String>>,
-    prompt_routes: Arc<HashMap<String, String>>,
+    /// Any plugin's prompts, under their public names.
+    plugin_prompts: Arc<Vec<Prompt>>,
     /// Core tools that take the optional `vault` argument.
-    vault_scoped: Arc<std::collections::HashSet<String>>,
+    vault_scoped: Arc<HashSet<String>>,
     /// The tools a client is shown, once the binary has applied its
     /// visibility rules ([`Self::set_listed_tools`]). Results never point a
     /// caller at a tool outside it: a client lets a model call only what it
     /// listed. Unset, nothing is filtered.
-    listed_tools: Arc<std::sync::OnceLock<std::collections::HashSet<String>>>,
+    listed_tools: Arc<std::sync::OnceLock<HashSet<String>>>,
     #[cfg(feature = "plugin-api")]
     hooks: HookBus,
-    /// Mounted plugins, retained so the server can start and stop each
-    /// plugin's background work and route what the composite does not.
+    /// Mounted plugins, retained so the server can start, stop and route to
+    /// each.
     #[cfg(feature = "plugin-api")]
     plugins: Arc<Vec<MountedPlugin>>,
     /// Fires the shutdown signal handed to every plugin's background work.
@@ -658,86 +611,88 @@ impl ObsidianMcpServer {
         core: CoreToolHandler,
         #[cfg(feature = "plugin-api")] plugins: Vec<Arc<dyn Plugin>>,
     ) -> Result<Self> {
-        let mut composite = CompositeHandler::new("obsidian-vault", env!("CARGO_PKG_VERSION"));
-        let mut tools = Vec::new();
-        let mut resources = Vec::new();
-        let mut resource_templates = Vec::new();
-        let mut prompts = Vec::new();
-        let mut tool_routes = HashMap::new();
-        let mut resource_routes = HashMap::new();
-        let mut prompt_routes = HashMap::new();
-        let mut vault_scoped = std::collections::HashSet::new();
-
+        let mut composite = Composite::new(Implementation::new(
+            "obsidian-vault",
+            env!("CARGO_PKG_VERSION"),
+        ));
         macro_rules! mount {
-            ($provider:expr, $prefix:literal) => {{
-                let provider = $provider;
-
-                for tool in provider.list_tools() {
-                    let public_name = tool.name.clone();
-                    let routed = format!("{}_{}", $prefix, public_name);
-                    if tool_routes.insert(public_name.clone(), routed).is_some() {
-                        return Err(anyhow!(
-                            "tool {public_name:?} is owned by multiple providers"
-                        ));
-                    }
-                    let tool = tighten_output_schema(tool);
-                    if UNSCOPED_TOOLS.contains(&public_name.as_str()) {
-                        tools.push(tool);
-                    } else {
-                        vault_scoped.insert(public_name);
-                        tools.push(with_vault_parameter(tool));
-                    }
-                }
-
-                for resource in provider.list_resources() {
-                    let public_uri = resource.uri.clone();
-                    let routed = format!("{}://{}", $prefix, public_uri);
-                    if resource_routes.insert(public_uri.clone(), routed).is_some() {
-                        return Err(anyhow!(
-                            "resource {public_uri:?} is owned by multiple providers"
-                        ));
-                    }
-                    resources.push(resource);
-                }
-
-                for template in provider.list_resource_templates() {
-                    resource_templates.push(template);
-                }
-
-                for prompt in provider.list_prompts() {
-                    let public_name = prompt.name.clone();
-                    let routed = format!("{}_{}", $prefix, public_name);
-                    if prompt_routes.insert(public_name.clone(), routed).is_some() {
-                        return Err(anyhow!(
-                            "prompt {public_name:?} is owned by multiple providers"
-                        ));
-                    }
-                    prompts.push(prompt);
-                }
-
+            ($provider:ty) => {
                 composite = composite
-                    .try_mount(provider, $prefix)
-                    .map_err(|error| anyhow!(error))?;
-            }};
+                    .mount_flat(<$provider>::new(core.clone()).into_server())
+                    .map_err(|error| anyhow!("could not mount {}: {error}", stringify!($provider)))?;
+            };
         }
+        // Mount order is listing order, which matches the historical
+        // monolithic handler: tools/list keeps its order and every descriptor.
+        mount!(ContextProvider);
+        mount!(FileProvider);
+        mount!(GraphProvider);
+        mount!(DiscoveryProvider);
+        mount!(TemplateProvider);
+        mount!(VaultProvider);
+        mount!(BatchProvider);
+        mount!(FanoutProvider);
+        mount!(ExportProvider);
+        mount!(MetadataProvider);
+        mount!(RelationshipProvider);
+        mount!(ContentProvider);
+        mount!(AnalysisProvider);
+        mount!(AuditProvider);
+        mount!(ObsidianProvider);
+        let composite = composite.build();
 
-        // Mount order intentionally matches the historical monolithic handler.
-        // This preserves tools/list ordering as well as every descriptor field.
-        mount!(ContextProvider::new(core.clone()), "context");
-        mount!(FileProvider::new(core.clone()), "files");
-        mount!(GraphProvider::new(core.clone()), "graph");
-        mount!(DiscoveryProvider::new(core.clone()), "discovery");
-        mount!(TemplateProvider::new(core.clone()), "templates");
-        mount!(VaultProvider::new(core.clone()), "vault");
-        mount!(BatchProvider::new(core.clone()), "batch");
-        mount!(FanoutProvider::new(core.clone()), "fanout");
-        mount!(ExportProvider::new(core.clone()), "export");
-        mount!(MetadataProvider::new(core.clone()), "metadata");
-        mount!(RelationshipProvider::new(core.clone()), "relationship");
-        mount!(ContentProvider::new(core.clone()), "content");
-        mount!(AnalysisProvider::new(core.clone()), "analysis");
-        mount!(AuditProvider::new(core.clone()), "audit");
-        mount!(ObsidianProvider::new(core.clone()), "obsidian");
+        // The providers' listings are fixed and answer at once, so they are
+        // read here, while assembling, where a clash (two providers with one
+        // tool name, which the composite refuses to list) stops startup.
+        let base = assembly_context();
+        let listed_tools = all_pages(|params| {
+            futures::executor::block_on(WithTools::list_tools(
+                &composite,
+                &ListToolsContext::new(base.clone()),
+                params,
+            ))
+            .map(|page| (page.tools, page.next_cursor))
+        })
+        .map_err(|error| anyhow!("could not list the vault's tools: {error}"))?;
+        #[cfg_attr(not(feature = "plugin-api"), allow(unused_mut))]
+        let mut resources = all_pages(|params| {
+            futures::executor::block_on(WithResources::list_resources(
+                &composite,
+                &ListResourcesContext::new(base.clone()),
+                params,
+            ))
+            .map(|page| (page.resources, page.next_cursor))
+        })
+        .map_err(|error| anyhow!("could not list the vault's resources: {error}"))?;
+        #[cfg_attr(not(feature = "plugin-api"), allow(unused_mut))]
+        let mut resource_templates = all_pages(|params| {
+            futures::executor::block_on(WithResources::list_resource_templates(
+                &composite,
+                &ListResourceTemplatesContext::new(base.clone()),
+                params,
+            ))
+            .map(|page| (page.resource_templates, page.next_cursor))
+        })
+        .map_err(|error| anyhow!("could not list the vault's resource templates: {error}"))?;
+
+        let mut tools = Vec::new();
+        let mut tool_names = HashSet::new();
+        let mut vault_scoped = HashSet::new();
+        for tool in listed_tools {
+            let tool = tighten_output_schema(tool);
+            tool_names.insert(tool.name.clone());
+            if UNSCOPED_TOOLS.contains(&tool.name.as_str()) {
+                tools.push(tool);
+            } else {
+                vault_scoped.insert(tool.name.clone());
+                tools.push(with_vault_parameter(tool));
+            }
+        }
+        #[cfg(feature = "plugin-api")]
+        let mut resource_uris: HashSet<String> =
+            resources.iter().map(|resource| resource.uri.clone()).collect();
+        #[cfg_attr(not(feature = "plugin-api"), allow(unused_mut))]
+        let mut plugin_prompts: Vec<Prompt> = Vec::new();
 
         #[cfg(feature = "plugin-api")]
         let (hooks, shutdown, mounted_plugins) = {
@@ -749,10 +704,12 @@ impl ObsidianMcpServer {
                 .iter()
                 .filter_map(|resource| resource.uri.split_once("://"))
                 .map(|(scheme, _)| scheme.to_string())
-                .collect::<std::collections::HashSet<_>>();
+                .collect::<HashSet<_>>();
             let hooks = HookBus::new(DEFAULT_HOOK_CAPACITY);
             let shutdown = ShutdownTrigger::new();
             let mut mounted_plugins: Vec<MountedPlugin> = Vec::new();
+            let mut prompt_names = HashSet::new();
+            let prompts = &mut plugin_prompts;
 
             for plugin in plugins {
                 let descriptor = plugin.descriptor();
@@ -793,9 +750,10 @@ impl ObsidianMcpServer {
                     ))
                     .map_err(|error| anyhow!("plugin {prefix:?} failed to build: {error}"))?;
                 let adapter =
-                    PluginProviderAdapter::new(descriptor.clone(), Arc::clone(&provider))?;
+                    PluginProviderAdapter::new(&descriptor, Arc::clone(&provider))?;
 
-                for mut tool in adapter.list_tools() {
+                for tool in adapter.tools.iter() {
+                    let mut tool = tool.clone();
                     let local_name = tool.name.clone();
                     let public_name =
                         namespaced_tool_name(&prefix, &local_name).map_err(|error| {
@@ -804,10 +762,7 @@ impl ObsidianMcpServer {
                             )
                         })?;
                     tool.name = public_name.clone();
-                    if tool_routes
-                        .insert(public_name.clone(), public_name.clone())
-                        .is_some()
-                    {
+                    if !tool_names.insert(public_name.clone()) {
                         return Err(anyhow!(
                             "plugin tool {public_name:?} collides with an existing public tool"
                         ));
@@ -815,10 +770,10 @@ impl ObsidianMcpServer {
                     tools.push(tool);
                 }
 
-                // Public URI and route are the same string: the composite
-                // splits `<prefix>://<local>` back apart when it routes a read,
-                // exactly as it splits `<prefix>_<local>` for a tool call.
-                for mut resource in adapter.list_resources() {
+                // A read of `<prefix>://<local>` goes to the plugin as
+                // `<local>`, by scheme: see `plugin_owning_scheme`.
+                for resource in adapter.resources.iter() {
+                    let mut resource = resource.clone();
                     let local_uri = resource.uri.clone();
                     let public_uri =
                         namespaced_resource_uri(&prefix, &local_uri).map_err(|error| {
@@ -827,10 +782,7 @@ impl ObsidianMcpServer {
                             )
                         })?;
                     resource.uri = public_uri.clone();
-                    if resource_routes
-                        .insert(public_uri.clone(), public_uri.clone())
-                        .is_some()
-                    {
+                    if !resource_uris.insert(public_uri.clone()) {
                         return Err(anyhow!(
                             "plugin resource {public_uri:?} collides with an existing public resource"
                         ));
@@ -840,7 +792,8 @@ impl ObsidianMcpServer {
 
                 // Templates need no route entry: reads fall through to the
                 // owning plugin by scheme, which is the point of a template.
-                for mut template in adapter.list_resource_templates() {
+                for template in adapter.resource_templates.iter() {
+                    let mut template = template.clone();
                     let local_template = template.uri_template.clone();
                     template.uri_template = namespaced_resource_template(&prefix, &local_template)
                         .map_err(|error| {
@@ -851,7 +804,8 @@ impl ObsidianMcpServer {
                     resource_templates.push(template);
                 }
 
-                for mut prompt in adapter.list_prompts() {
+                for prompt in adapter.prompts.iter() {
+                    let mut prompt = prompt.clone();
                     let local_name = prompt.name.clone();
                     let public_name =
                         namespaced_prompt_name(&prefix, &local_name).map_err(|error| {
@@ -860,9 +814,8 @@ impl ObsidianMcpServer {
                             )
                         })?;
                     prompt.name = public_name.clone();
-                    if prompt_routes
-                        .insert(public_name.clone(), public_name.clone())
-                        .is_some()
+                    if core_prompts::is_core_prompt(&public_name)
+                        || !prompt_names.insert(public_name.clone())
                     {
                         return Err(anyhow!(
                             "plugin prompt {public_name:?} collides with an existing public prompt"
@@ -871,12 +824,11 @@ impl ObsidianMcpServer {
                     prompts.push(prompt);
                 }
 
-                composite = composite
-                    .try_mount(adapter, &prefix)
-                    .map_err(|error| anyhow!("could not mount plugin {prefix:?}: {error}"))?;
                 mounted_plugins.push(MountedPlugin {
                     descriptor,
                     provider,
+                    tools: adapter.tools.iter().map(|tool| tool.name.clone()).collect(),
+                    prompts: adapter.prompts.iter().map(|prompt| prompt.name.clone()).collect(),
                 });
             }
 
@@ -890,18 +842,21 @@ impl ObsidianMcpServer {
             (hooks, shutdown, mounted_plugins)
         };
 
+        let tools: Vec<Arc<Tool>> = tools.into_iter().map(Arc::new).collect();
+        let tool_index = tools
+            .iter()
+            .map(|tool| (tool.name.clone(), Arc::clone(tool)))
+            .collect();
         Ok(Self {
             core,
             composite,
             tools: Arc::new(tools),
+            tool_index: Arc::new(tool_index),
             resources: Arc::new(resources),
             resource_templates: Arc::new(resource_templates),
-            prompts: Arc::new(prompts),
-            tool_routes: Arc::new(tool_routes),
-            listed_tools: Arc::new(std::sync::OnceLock::new()),
-            resource_routes: Arc::new(resource_routes),
-            prompt_routes: Arc::new(prompt_routes),
+            plugin_prompts: Arc::new(plugin_prompts),
             vault_scoped: Arc::new(vault_scoped),
+            listed_tools: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "plugin-api")]
             hooks,
             #[cfg(feature = "plugin-api")]
@@ -909,6 +864,19 @@ impl ObsidianMcpServer {
             #[cfg(feature = "plugin-api")]
             plugin_shutdown: shutdown,
         })
+    }
+
+    /// Every tool clients can be shown, in listing order, before visibility
+    /// rules: what the binary decides visibility over.
+    pub fn catalog(&self) -> Vec<Tool> {
+        self.tools.iter().map(|tool| Tool::clone(tool)).collect()
+    }
+
+    /// Send resource notifications through `notifier`, the built server's.
+    /// Until this is called, notes are listed and read but nobody is told
+    /// when they change. [`Self::into_runtime`] does it for you.
+    pub fn attach_notifier(&self, notifier: ServerNotifier) {
+        self.core.resource_hub.attach(notifier);
     }
 
     /// Return the shared bounded hook bus.
@@ -1124,7 +1092,7 @@ impl ObsidianMcpServer {
     /// `result` with every tool name it suggests that isn't listed taken
     /// out: `next_steps`, and the tool groups and OKF tools in
     /// `get_vault_context`.
-    fn without_unlisted_tools(&self, mut result: ToolResult) -> ToolResult {
+    fn without_unlisted_tools(&self, mut result: CallToolResult) -> CallToolResult {
         let Some(listed) = self.listed_tools.get() else {
             return result;
         };
@@ -1157,7 +1125,7 @@ impl Default for ObsidianMcpServer {
     }
 }
 
-/// See [`McpHandler::instructions`] on [`ObsidianMcpServer`].
+/// See [`McpServerCore::instructions`] on [`ObsidianMcpServer`].
 const SERVER_INSTRUCTIONS: &str = "\
 TurboVault gives you an Obsidian vault: Markdown notes that link to each other with [[wikilinks]]. \
 Use it to read, search, write and maintain notes and knowledge bases.
@@ -1184,10 +1152,26 @@ changes, and when asked to tidy or lint a vault.
 
 Every tool takes an optional `vault` naming a registered vault. Without it the active vault is used.";
 
-#[allow(clippy::manual_async_fn)]
-impl McpHandler for ObsidianMcpServer {
-    fn server_info(&self) -> ServerInfo {
-        let info = ServerInfo::new("obsidian-vault", env!("CARGO_PKG_VERSION"))
+impl ObsidianMcpServer {
+    /// `builder`, built, with this server's resource notifications sent
+    /// through it: what to serve. `builder` is this server's `into_server()`
+    /// with whatever the binary adds (visibility, interceptors).
+    pub fn runtime(&self, builder: ServerBuilder<Self>) -> turbomcp::Server<Self> {
+        let server = builder.into_runtime();
+        self.attach_notifier(server.notifier());
+        server
+    }
+
+    /// This server, built as it is and ready to serve.
+    pub fn into_runtime(self) -> turbomcp::Server<Self> {
+        let builder = self.clone().into_server();
+        self.runtime(builder)
+    }
+}
+
+impl McpServerCore for ObsidianMcpServer {
+    fn server_info(&self) -> Implementation {
+        let info = Implementation::new("obsidian-vault", env!("CARGO_PKG_VERSION"))
             .with_title("TurboVault")
             .with_website_url(env!("CARGO_PKG_REPOSITORY"));
         #[cfg(feature = "plugin-api")]
@@ -1216,109 +1200,56 @@ impl McpHandler for ObsidianMcpServer {
         Some(SERVER_INSTRUCTIONS.to_string())
     }
 
-    /// Advertise only what TurboVault actually implements.
-    ///
-    /// TurboMCP derives `listChanged: true` from a non-empty listing. The tool
-    /// and prompt catalogs are fixed when the server is assembled (plugins
-    /// mount once and nothing changes them afterwards), so repeating that
-    /// claim for them would promise notifications that never come, and a
-    /// client that trusts it stops re-listing. Resources are different: every
-    /// note is one, and the vault's change listener tells subscribers when a
-    /// note changes and listers when notes come and go.
-    fn server_capabilities(&self) -> ServerCapabilities {
-        let mut capabilities = self.composite.server_capabilities();
-        if let Some(tools) = capabilities.tools.as_mut() {
-            tools.list_changed = Some(false);
-        }
-        capabilities.resources = Some(turbomcp_types::ResourcesCapabilities {
-            subscribe: Some(true),
-            list_changed: Some(true),
-        });
-        capabilities.prompts = Some(turbomcp_types::PromptsCapabilities {
-            list_changed: Some(false),
-        });
-        // Prompt arguments and the note template's variables complete.
-        capabilities.completions = Some(turbomcp_types::CompletionCapabilities {});
-        capabilities
+    /// Tools, resources (notes among them), prompts, and completion of prompt
+    /// arguments and the note template's variables.
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
+        router
+            .with_tools()
+            .with_resources()
+            .with_prompts()
+            .with_completions()
+    }
+}
+
+impl WithTools for ObsidianMcpServer {
+    /// The tool catalog is fixed when the server is assembled (plugins mount
+    /// once and nothing changes them afterwards), so a `listChanged` claim
+    /// would promise notifications that never come, and a client that trusts
+    /// it stops re-listing.
+    fn tools_list_changed(&self) -> bool {
+        false
     }
 
-    fn list_tools(&self) -> Vec<Tool> {
-        self.tools.as_ref().clone()
+    /// Answered from the catalog, so a call's arguments are checked against
+    /// the schema its caller was shown, `vault` included.
+    async fn lookup_tool(
+        &self,
+        _ctx: &ListToolsContext,
+        name: String,
+    ) -> McpResult<Option<Arc<Tool>>> {
+        Ok(self.tool_index.get(&name).cloned())
     }
 
-    /// The vault's fixed resources, then every note of every vault in use.
-    fn list_resources(&self) -> Vec<Resource> {
-        let mut resources = self.resources.as_ref().clone();
-        resources.extend(self.core.note_resources());
-        resources
-    }
-
-    /// A client that lists resources is told when the list changes.
-    fn list_resources_for(&self, ctx: &RequestContext) -> Vec<Resource> {
-        self.core.remember_resource_listener(ctx);
-        self.list_resources()
-    }
-
-    fn list_resource_templates(&self) -> Vec<ResourceTemplate> {
-        let mut templates = Vec::new();
-        if self.core.serves_note_resources() {
-            templates.push(note_resources::note_template());
-        }
-        templates.extend(self.resource_templates.iter().cloned());
-        templates
-    }
-
-    /// Lists are paged once they are long enough to need it, which in
-    /// practice means the note resources of a large vault: every other list
-    /// fits in one page.
-    fn page_size(&self) -> Option<usize> {
-        Some(LIST_PAGE_SIZE)
-    }
-
-    fn subscribe<'a>(
-        &'a self,
-        uri: &'a str,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<()>> + MaybeSend + 'a {
-        async move {
-            if !uri.starts_with(note_resources::NOTE_URI_PREFIX)
-                && !self.resource_routes.contains_key(uri)
-            {
-                return Err(McpError::resource_not_found(uri));
-            }
-            self.core.subscribe_resource(uri, ctx).await
-        }
-    }
-
-    fn unsubscribe<'a>(
-        &'a self,
-        uri: &'a str,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<()>> + MaybeSend + 'a {
-        async move {
-            self.core.unsubscribe_resource(uri, ctx);
-            Ok(())
-        }
-    }
-
-    /// The vault's workflow prompts, then any plugin's.
-    fn list_prompts(&self) -> Vec<Prompt> {
-        let mut prompts = core_prompts::prompts();
-        prompts.extend(self.prompts.iter().cloned());
-        prompts
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        params: ListParams,
+    ) -> McpResult<ListToolsResult> {
+        params.reject_unknown_cursor("tools")?;
+        Ok(ListToolsResult::new(self.catalog()))
     }
 
     /// Every call is a span, `tool_call`, carrying the tool, the vault it
     /// answered from, its outcome and how long it took, and counts toward the
     /// `mcp_tool_calls_total` and `mcp_tool_duration_seconds` metrics. None of
     /// it carries arguments or note content.
-    fn call_tool<'a>(
-        &'a self,
-        name: &'a str,
-        args: serde_json::Value,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<ToolResult>> + MaybeSend + 'a {
+    async fn call_tool(
+        &self,
+        ctx: &CallToolContext,
+        params: neutral::CallToolParams,
+    ) -> McpResult<CallToolResult> {
         use tracing::Instrument;
+        let name = params.name.clone();
         let span = tracing::info_span!(
             "tool_call",
             tool = %name,
@@ -1328,7 +1259,7 @@ impl McpHandler for ObsidianMcpServer {
         );
         async move {
             let started = std::time::Instant::now();
-            let result = self.dispatch_tool(name, args, ctx).await;
+            let result = self.dispatch_tool(ctx, params).await;
             let elapsed = started.elapsed();
             let span = tracing::Span::current();
             let outcome = match &result {
@@ -1342,7 +1273,7 @@ impl McpHandler for ObsidianMcpServer {
                     "recovery_pending"
                 }
                 Ok(result)
-                    if result.is_error == Some(true)
+                    if result.is_error
                         || result
                             .structured_content
                             .as_ref()
@@ -1366,91 +1297,217 @@ impl McpHandler for ObsidianMcpServer {
             }
             span.record("outcome", outcome);
             span.record("duration_ms", elapsed.as_millis() as u64);
-            turbomcp::telemetry::metrics::McpMetrics::tool_call(
-                name,
-                outcome == "ok",
-                elapsed.as_secs_f64(),
-            );
+            crate::metrics::record_tool_call(&name, outcome == "ok", elapsed.as_secs_f64());
             result
         }
         .instrument(span)
+        .await
+    }
+}
+
+impl WithResources for ObsidianMcpServer {
+    /// Every note is a resource, and the vault's change listener tells
+    /// clients when notes come and go.
+    fn resources_list_changed(&self) -> bool {
+        true
     }
 
-    fn read_resource<'a>(
-        &'a self,
-        uri: &'a str,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<ResourceResult>> + MaybeSend + 'a {
-        async move {
-            if uri.starts_with(note_resources::NOTE_URI_PREFIX) {
-                return self.core.read_note_resource(uri).await;
-            }
-            let routed = match self.resource_routes.get(uri) {
-                Some(routed) => routed.as_str(),
-                // Not enumerated. A plugin owns its whole URI scheme, so a URI
-                // expanded from one of its templates routes to it even though
-                // no listing named it — otherwise a template could be
-                // advertised and never read. Confined to mounted plugin
-                // namespaces so internal provider prefixes stay private.
-                #[cfg(feature = "plugin-api")]
-                None => self
-                    .plugin_owning_scheme(uri)
-                    .map(|_| uri)
-                    .ok_or_else(|| McpError::resource_not_found(uri))?,
-                // Without plugins nothing owns a scheme, so nothing resolves
-                // beyond the enumerated catalog.
-                #[cfg(not(feature = "plugin-api"))]
-                None => return Err(McpError::resource_not_found(uri)),
-            };
-            self.composite.read_resource(routed, ctx).await
+    /// A subscriber to a note hears when it changes, by TurboVault or by any
+    /// other editor.
+    fn resources_subscribe(&self) -> bool {
+        true
+    }
+
+    async fn watch_resource(&self, _ctx: &WatchContext, uri: String) {
+        self.core.watch_resource(&uri).await;
+    }
+
+    async fn unwatch_resource(&self, _subscriber: &Subscriber, uri: String) {
+        self.core.unwatch_resource(&uri);
+    }
+
+    /// The vault's fixed resources, then every note of every vault in use,
+    /// in pages of [`LIST_PAGE_SIZE`]. The cursor is the offset of the next
+    /// page.
+    async fn list_resources(
+        &self,
+        _ctx: &ListResourcesContext,
+        params: ListParams,
+    ) -> McpResult<ListResourcesResult> {
+        let start = match params.cursor.as_deref() {
+            None => 0,
+            Some(cursor) => cursor.parse::<usize>().map_err(|_| {
+                McpError::invalid_params(format!("unknown resources cursor: {cursor}"))
+            })?,
+        };
+        let mut resources = self.resources.as_ref().clone();
+        resources.extend(self.core.note_resources());
+        if start > resources.len() {
+            return Err(McpError::invalid_params(format!(
+                "unknown resources cursor: {start}"
+            )));
         }
+        let end = (start + LIST_PAGE_SIZE).min(resources.len());
+        let next = (end < resources.len()).then(|| end.to_string());
+        let page: Vec<Resource> = resources.drain(start..end).collect();
+        let mut result = ListResourcesResult::new(page);
+        result.next_cursor = next;
+        Ok(result)
     }
 
-    fn get_prompt<'a>(
-        &'a self,
-        name: &'a str,
-        args: Option<serde_json::Value>,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<PromptResult>> + MaybeSend + 'a {
-        async move {
-            if core_prompts::is_core_prompt(name) {
-                return core_prompts::get(name, args.as_ref());
-            }
-            let routed = self
-                .prompt_routes
-                .get(name)
-                .ok_or_else(|| McpError::prompt_not_found(name))?;
-            self.composite.get_prompt(routed, args, ctx).await
+    async fn list_resource_templates(
+        &self,
+        _ctx: &ListResourceTemplatesContext,
+        params: ListParams,
+    ) -> McpResult<ListResourceTemplatesResult> {
+        params.reject_unknown_cursor("resource templates")?;
+        let mut templates = Vec::new();
+        if self.core.serves_note_resources() {
+            templates.push(note_resources::note_template());
         }
+        templates.extend(self.resource_templates.iter().cloned());
+        Ok(ListResourceTemplatesResult::new(templates))
     }
 
-    /// Suggest values for a prompt argument or resource-template expression.
-    ///
-    /// Routed here rather than through the composite, which does not implement
-    /// completion. The reference names a public identifier, so this strips the
-    /// namespace before asking the plugin, exactly as the composite does for
-    /// the primitives it does route.
-    fn complete<'a>(
-        &'a self,
-        params: serde_json::Value,
-        ctx: &'a RequestContext,
-    ) -> impl std::future::Future<Output = McpResult<serde_json::Value>> + MaybeSend + 'a {
-        async move {
-            if let Some(result) = self.core.complete_core(&params).await {
-                return result;
-            }
-            #[cfg(feature = "plugin-api")]
-            {
-                self.complete_through_plugin(params, ctx).await
-            }
-            #[cfg(not(feature = "plugin-api"))]
-            {
-                let _ = ctx;
-                Err(McpError::invalid_params(format!(
-                    "nothing completes for {}",
-                    params.get("ref").cloned().unwrap_or_default()
-                )))
-            }
+    /// The resource at `uri` for a visibility policy to judge a read by: a
+    /// fixed one, any note URI (the note template covers it), and any URI in
+    /// a plugin's scheme, which the plugin serves whether or not it listed it.
+    async fn lookup_resource(
+        &self,
+        _ctx: &ListResourcesContext,
+        uri: String,
+    ) -> McpResult<Option<Resource>> {
+        if let Some(resource) = self.resources.iter().find(|resource| resource.uri == uri) {
+            return Ok(Some(resource.clone()));
+        }
+        if self.core.serves_note_resources()
+            && let Some((_, path)) = note_resources::parse_note_uri(&uri)
+        {
+            return Ok(Some(
+                Resource::new(uri, path).with_mime_type("text/markdown"),
+            ));
+        }
+        #[cfg(feature = "plugin-api")]
+        if self.plugin_owning_scheme(&uri).is_some() {
+            return Ok(Some(Resource::new(uri.clone(), uri)));
+        }
+        Ok(None)
+    }
+
+    async fn read_resource(
+        &self,
+        ctx: &ReadResourceContext,
+        params: ReadResourceParams,
+    ) -> McpResult<ReadResourceResult> {
+        let uri = params.uri.as_str();
+        if uri.starts_with(note_resources::NOTE_URI_PREFIX) {
+            return self.core.read_note_resource(uri).await;
+        }
+        if self.resources.iter().any(|resource| resource.uri == uri) {
+            return WithResources::read_resource(&self.composite, ctx, params).await;
+        }
+        // Not enumerated. A plugin owns its whole URI scheme, so a URI
+        // expanded from one of its templates reaches it even though no
+        // listing named it; otherwise a template could be advertised and
+        // never read.
+        #[cfg(feature = "plugin-api")]
+        if let Some(plugin) = self.plugin_owning_scheme(uri) {
+            let local = uri
+                .split_once("://")
+                .map(|(_, local)| local)
+                .unwrap_or_default();
+            let id = &plugin.descriptor.id;
+            return guarded(
+                id,
+                &format!("resource {local:?}"),
+                plugin
+                    .provider
+                    .read_resource(local, plugin_request_context(&ctx.base)),
+            )
+            .await
+            .map(|result| publish_contents(id, result))
+            .map_err(|error| plugin_resource_error(uri, error));
+        }
+        Err(McpError::resource_not_found(uri))
+    }
+}
+
+impl WithPrompts for ObsidianMcpServer {
+    /// Fixed when the server is assembled, like the tools.
+    fn prompts_list_changed(&self) -> bool {
+        false
+    }
+
+    /// The vault's workflow prompts, then any plugin's.
+    async fn list_prompts(
+        &self,
+        _ctx: &ListPromptsContext,
+        params: ListParams,
+    ) -> McpResult<ListPromptsResult> {
+        params.reject_unknown_cursor("prompts")?;
+        let mut prompts = core_prompts::prompts();
+        prompts.extend(self.plugin_prompts.iter().cloned());
+        Ok(ListPromptsResult::new(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        ctx: &GetPromptContext,
+        params: GetPromptParams,
+    ) -> McpResult<GetPromptResult> {
+        if core_prompts::is_core_prompt(&params.name) {
+            return core_prompts::get(&params.name, &params.arguments);
+        }
+        #[cfg(feature = "plugin-api")]
+        if let Some((plugin, local)) = self.plugin_owning_name(&params.name)
+            && plugin.prompts.contains(local)
+        {
+            let arguments = serde_json::Value::Object(
+                params
+                    .arguments
+                    .iter()
+                    .map(|(key, value)| (key.clone(), serde_json::json!(value)))
+                    .collect(),
+            );
+            return guarded(
+                &plugin.descriptor.id,
+                &format!("prompt {local:?}"),
+                plugin.provider.get_prompt(
+                    local,
+                    Some(arguments),
+                    plugin_request_context(&ctx.base),
+                ),
+            )
+            .await
+            .map_err(|error| plugin_prompt_error(&params.name, error));
+        }
+        let _ = ctx;
+        Err(super::unknown_prompt(&params.name))
+    }
+}
+
+impl WithCompletions for ObsidianMcpServer {
+    /// Suggest values for a prompt argument or resource-template expression:
+    /// the vault's own, then a plugin's, which is asked by its local name.
+    async fn complete(
+        &self,
+        ctx: &CompleteContext,
+        params: CompleteParams,
+    ) -> McpResult<CompleteResult> {
+        if let Some(result) = self.core.complete_core(&params).await {
+            return result;
+        }
+        #[cfg(feature = "plugin-api")]
+        {
+            self.complete_through_plugin(params, ctx).await
+        }
+        #[cfg(not(feature = "plugin-api"))]
+        {
+            let _ = ctx;
+            Err(McpError::invalid_params(format!(
+                "nothing completes for {:?}",
+                params.reference
+            )))
         }
     }
 }
@@ -1460,15 +1517,18 @@ impl ObsidianMcpServer {
     /// panic from ending the request, and finish the result for the client.
     async fn dispatch_tool(
         &self,
-        name: &str,
-        args: serde_json::Value,
-        ctx: &RequestContext,
-    ) -> McpResult<ToolResult> {
+        ctx: &CallToolContext,
+        params: neutral::CallToolParams,
+    ) -> McpResult<CallToolResult> {
         let started = std::time::Instant::now();
-        let routed = self
-            .tool_routes
-            .get(name)
-            .ok_or_else(|| McpError::tool_not_found(name))?;
+        let name = params.name.as_str();
+        if !self.tool_index.contains_key(name) {
+            return Err(McpError::tool_not_found(name));
+        }
+        #[cfg(feature = "plugin-api")]
+        let plugin_call = self
+            .plugin_owning_name(name)
+            .filter(|(plugin, local)| plugin.tools.contains(*local));
         // A plugin tool answers from the plugin's own derived state, which
         // this process cannot see and therefore cannot gate at the point of
         // use the way the vault's own tools gate at the manager accessors
@@ -1477,7 +1537,7 @@ impl ObsidianMcpServer {
         // vault's own, on the same debounce, without the plugin having to
         // arrange it.
         #[cfg(feature = "plugin-api")]
-        if self.plugin_owning_name(name).is_some() {
+        if plugin_call.is_some() {
             self.core.ensure_active_vault_fresh().await;
         }
         // A panic is a bug in the tool, and the caller should hear about
@@ -1488,19 +1548,23 @@ impl ObsidianMcpServer {
         // this call's doing.
         let audit_context = turbovault_audit::AuditContext {
             tool: Some(name.to_string()),
-            request_id: Some(ctx.request_id.clone()),
-            client_id: ctx.client_id.clone(),
-            user_id: ctx.user_id.clone(),
-            session_id: ctx.session_id.clone(),
+            request_id: ctx.base.request_id.as_ref().map(ToString::to_string),
+            client_id: ctx.base.client_info.as_ref().map(|info| info.name.clone()),
+            user_id: ctx.base.identity.subject().map(str::to_string),
+            session_id: ctx
+                .base
+                .extensions
+                .get::<turbomcp::SessionId>()
+                .map(|id| id.as_str().to_string()),
         };
         // The vault the call runs against is settled once, here: the one it
         // names in `vault`, or else the vault active as it begins. Pinned for
         // the whole call, a `set_active_vault` landing midway (while the user
         // is asked to confirm a delete, say) can't move the rest of the call
         // to another vault. The tool itself never sees the argument.
-        let mut args = args;
+        let mut params = params.clone();
         let pinned_vault = if self.vault_scoped.contains(name) {
-            match args.as_object_mut().and_then(|args| args.remove("vault")) {
+            match params.arguments.remove("vault") {
                 None | Some(serde_json::Value::Null) => {
                     Some(self.core.multi_vault().get_active_vault().await)
                         .filter(|active| !active.is_empty())
@@ -1510,23 +1574,44 @@ impl ObsidianMcpServer {
                 Some(serde_json::Value::String(vault)) => {
                     match self.core.registered_vault(&vault).await {
                         Ok(vault) => Some(vault),
-                        Err(error) => return Ok(error.to_tool_result()),
+                        Err(error) => return Ok(CallToolResult::from_error(&error)),
                     }
                 }
                 Some(other) => {
-                    return Ok(McpError::invalid_params(format!(
-                        "vault must be the name of a registered vault, not {other}. Registered \
-                         vaults: {}",
-                        self.core.registered_vault_names().await
-                    ))
-                    .to_tool_result());
+                    return Ok(CallToolResult::from_error(&McpError::invalid_params(
+                        format!(
+                            "vault must be the name of a registered vault, not {other}. \
+                             Registered vaults: {}",
+                            self.core.registered_vault_names().await
+                        ),
+                    )));
                 }
             }
         } else {
             None
         };
         let call = async {
-            let call = self.composite.call_tool(routed, args, ctx);
+            let call = async {
+                #[cfg(feature = "plugin-api")]
+                if let Some((plugin, local)) = plugin_call {
+                    let arguments = serde_json::Value::Object(params.arguments.clone());
+                    return Ok(match guarded(
+                        &plugin.descriptor.id,
+                        &format!("tool {local:?}"),
+                        plugin.provider.call_tool(
+                            local,
+                            arguments,
+                            plugin_request_context(&ctx.base),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => CallToolResult::from_error(&plugin_error(error)),
+                    });
+                }
+                WithTools::call_tool(&self.composite, ctx, params.clone()).await
+            };
             let call = std::panic::AssertUnwindSafe(audit_context.scope(call));
             let result = call.catch_unwind().await.unwrap_or_else(|panic| {
                 let detail = turbovault_core::panic_message(panic.as_ref());
@@ -1552,10 +1637,10 @@ impl ObsidianMcpServer {
         // a copy of its structured result.
         // Its receipts still go in `_meta`, where they change nothing it wrote.
         #[cfg(feature = "plugin-api")]
-        if self.plugin_owning_name(name).is_some() {
+        if plugin_call.is_some() {
             let mut result = result;
             if !writes.is_empty() {
-                result.meta.get_or_insert_with(Default::default).insert(
+                result.meta.insert(
                     "io.turbovault/writes".into(),
                     serde_json::Value::Array(writes),
                 );
@@ -1563,17 +1648,17 @@ impl ObsidianMcpServer {
             return Ok(result);
         }
         let mut result = self.without_unlisted_tools(result);
-        if result.is_error == Some(true) && writes_landed(&writes) {
+        if result.is_error && writes_landed(&writes) {
             // An error result has no structured payload to carry `meta`, but
             // a multi-change direct write (a rollback, say) can land a prefix
             // before it fails. Say so, and keep the receipts.
             let note = " Some changes in this request landed before the error. Inspect the \
                         receipts in _meta[\"io.turbovault/writes\"] and the affected files \
                         before retrying. Do not replay the write.";
-            if let Some(Content::Text(text)) = result.content.first_mut() {
-                text.text.push_str(note);
+            if let Some(Content::Text { text, .. }) = result.content.first_mut() {
+                text.push_str(note);
             }
-            result.meta.get_or_insert_with(Default::default).insert(
+            result.meta.insert(
                 "io.turbovault/writes".into(),
                 serde_json::Value::Array(writes),
             );
@@ -1612,78 +1697,65 @@ impl ObsidianMcpServer {
 impl ObsidianMcpServer {
     async fn complete_through_plugin(
         &self,
-        params: serde_json::Value,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
-        use turbomcp_protocol::types::completion::{
-            CompleteRequestParams, CompleteResult, CompletionData, CompletionReference,
-            MAX_COMPLETION_VALUES,
-        };
+        params: CompleteParams,
+        ctx: &CompleteContext,
+    ) -> McpResult<CompleteResult> {
+        use neutral::CompletionReference;
         use turbovault_plugin_api::CompletionTarget;
-
-        let request: CompleteRequestParams = serde_json::from_value(params).map_err(|error| {
-            McpError::invalid_params(format!("invalid completion request: {error}"))
-        })?;
 
         // Resolve the public reference to the plugin that owns it, and to the
         // local identifier that plugin knows the target by.
-        let (plugin, target) = match &request.reference {
-            CompletionReference::Prompt(prompt) => {
+        let (plugin, target) = match &params.reference {
+            CompletionReference::Prompt { name, .. } => {
                 let (plugin, local) = self
-                    .plugin_owning_name(&prompt.name)
-                    .ok_or_else(|| McpError::prompt_not_found(&prompt.name))?;
+                    .plugin_owning_name(name)
+                    .ok_or_else(|| super::unknown_prompt(name))?;
                 (plugin, CompletionTarget::Prompt(local.to_string()))
             }
-            CompletionReference::ResourceTemplate(resource) => {
+            CompletionReference::ResourceTemplate { uri, .. } => {
                 let plugin = self
-                    .plugin_owning_scheme(&resource.uri)
-                    .ok_or_else(|| McpError::resource_not_found(&resource.uri))?;
-                let local = resource
-                    .uri
+                    .plugin_owning_scheme(uri)
+                    .ok_or_else(|| McpError::resource_not_found(uri))?;
+                let local = uri
                     .split_once("://")
                     .map(|(_, local)| local.to_string())
                     .unwrap_or_default();
                 (plugin, CompletionTarget::ResourceTemplate(local))
             }
+            other => {
+                return Err(McpError::invalid_params(format!(
+                    "nothing completes for {other:?}"
+                )));
+            }
         };
 
-        let resolved = request
-            .context
-            .and_then(|context| context.arguments)
-            .map(|arguments| arguments.into_iter().collect())
-            .unwrap_or_default();
         let completion_request = turbovault_plugin_api::CompletionRequest::new(
             target,
-            request.argument.name,
-            request.argument.value,
+            params.argument.name,
+            params.argument.value,
         )
-        .with_resolved(resolved);
+        .with_resolved(params.context_arguments.into_iter().collect());
 
-        let mut completion = guarded(
+        let completion = guarded(
             &plugin.descriptor.id,
             "completion",
             plugin
                 .provider
-                .complete(completion_request, plugin_request_context(ctx)),
+                .complete(completion_request, plugin_request_context(&ctx.base)),
         )
         .await
         .map_err(plugin_error)?;
 
-        // MCP caps a single completion response. Enforced here rather than
-        // trusted to each plugin: a plugin that returns everything it knows is
-        // behaving reasonably, and silently emitting an over-long list would
-        // put an invalid message on the wire.
-        let has_more = completion.values.len() > MAX_COMPLETION_VALUES;
-        if has_more {
-            completion.values.truncate(MAX_COMPLETION_VALUES);
+        // TurboMCP cuts the values to MCP's limit for one response and sets
+        // `hasMore` when it does, so a plugin can return all it knows.
+        let mut result = CompleteResult::new(completion.values);
+        if let Some(total) = completion.total {
+            result = result.with_total(total);
         }
-        let data = CompletionData {
-            values: completion.values,
-            total: completion.total,
-            has_more: has_more.then_some(true).or(completion.has_more),
-        };
-        serde_json::to_value(CompleteResult::new(data))
-            .map_err(|error| McpError::internal(format!("could not encode completion: {error}")))
+        if let Some(has_more) = completion.has_more {
+            result = result.with_has_more(has_more);
+        }
+        Ok(result)
     }
 }
 

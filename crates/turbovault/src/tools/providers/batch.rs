@@ -29,7 +29,7 @@ impl BatchProvider {
     #[tool(
         description = "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
         title = "Batch Execute",
-        tags = ["write", "batch"],
+        tags("write", "batch"),
         read_only = false,
         destructive = true,
         idempotent = false,
@@ -46,8 +46,8 @@ impl BatchProvider {
             "Commit message for the batch on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the operations."
         )]
         commit_message: Option<String>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let mut stages = Stages::new(ctx, 2);
         stages.next("Checking the operations").await?;
         let vault_name = self.get_active_vault_name().await?;
@@ -126,7 +126,7 @@ impl BatchProvider {
             );
         }
 
-        response.to_json()
+        response.to_output()
     }
 }
 

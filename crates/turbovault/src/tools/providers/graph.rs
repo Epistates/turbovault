@@ -270,7 +270,7 @@ impl GraphProvider {
     #[tool(
         description = "List a note's links as vault-relative paths. `incoming` (the default) is its backlinks: the notes and canvases that link to it; check them before renaming or deleting a note. `outgoing` is the notes it links to; broken links are not included (graph_report with kind `broken_links` lists those).",
         title = "Get Links",
-        tags = ["read", "graph"],
+        tags("read", "graph"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -292,7 +292,7 @@ impl GraphProvider {
             "How many links to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let direction = direction.unwrap_or_default();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = SearchTools::new(manager.clone());
@@ -338,14 +338,14 @@ impl GraphProvider {
         if page.total == Some(0) && direction == LinkDirection::Incoming {
             response = response.with_warning("Note has no incoming links".to_string());
         }
-        response.with_page(page).to_json()
+        response.with_page(page).to_output()
     }
 
     /// Find related notes (by link proximity)
     #[tool(
         description = "List the notes within a number of link hops of a note, following links in either direction. Use it to gather a note's neighborhood; search with `related_to` finds notes with similar content instead.",
         title = "Get Related Notes",
-        tags = ["read", "graph"],
+        tags("read", "graph"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -367,7 +367,7 @@ impl GraphProvider {
             "How many notes to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = SearchTools::new(manager.clone());
         let max_hops = max_hops.unwrap_or(2).min(5); // Cap at 5 hops to prevent runaway traversal
@@ -383,7 +383,7 @@ impl GraphProvider {
             .with_page(page)
             .with_meta("max_hops", serde_json::json!(max_hops));
 
-        response.to_json()
+        response.to_output()
     }
 
     // ==================== Reports ====================
@@ -392,7 +392,7 @@ impl GraphProvider {
     #[tool(
         description = "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are, with each note's betweenness (how often it lies between other notes), closeness (how few links it is from the rest) and eigenvector centrality (how well linked its neighbors are); in a vault of more than 2,000 notes the first two are estimates from a sample, and `sampled_notes` says so. `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes or files that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
         title = "Graph Report",
-        tags = ["read", "graph"],
+        tags("read", "graph"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -411,7 +411,7 @@ impl GraphProvider {
             "How many items to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = GraphTools::new(manager.clone());
         let default = if kind == GraphReportKind::Hubs {
@@ -536,14 +536,14 @@ impl GraphProvider {
         for warning in warnings {
             response = response.with_warning(warning);
         }
-        response.with_page(page).to_json()
+        response.with_page(page).to_output()
     }
 
     /// The vault's link health.
     #[tool(
         description = "Score the vault's link health from 0 to 100, with counts of notes, links, broken links, orphans and dead ends. The score and verdict are the same at every depth; `depth: full` adds the hub count. Start here; graph_report lists the notes behind each count.",
         title = "Vault Health",
-        tags = ["read", "health"],
+        tags("read", "health"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -556,8 +556,8 @@ impl GraphProvider {
             "`quick` (default) for the score and its counts, `full` to add the hub count."
         )]
         depth: Option<HealthDepth>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let depth = depth.unwrap_or_default();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = GraphTools::new(Arc::clone(&manager));
@@ -599,7 +599,7 @@ impl GraphProvider {
                 .with_warning(warning)
                 .with_next_step("validate_vault");
         }
-        response.to_json()
+        response.to_output()
     }
 
     /// **HOLISTIC VAULT OVERVIEW** - Complete gestalt view for LLMs (FIX 7: Single call replaces 5+ separate calls)
@@ -607,7 +607,7 @@ impl GraphProvider {
     #[tool(
         description = "One-call overview of the vault: note and link counts, health score, folders with note counts, top hubs and dead ends, and suggested next actions. Use it to orient in an unfamiliar vault; get_vault_context is lighter.",
         title = "Explain Vault",
-        tags = ["read"],
+        tags("read"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -620,8 +620,8 @@ impl GraphProvider {
             "`detailed` (default) or `concise`. Concise leaves out `structure` (every folder and its note count, which grows with the vault) and `meta.alternatives`."
         )]
         response_format: Option<ResponseFormat>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let concise = ResponseFormat::is_concise(response_format);
         let mut stages = Stages::new(ctx, 3);
         let (vault_name, manager) = self.get_vault_pair().await?;
@@ -735,7 +735,7 @@ impl GraphProvider {
         }
         let response = response.with_next_steps(&["graph_report", "search"]);
 
-        response.to_json()
+        response.to_output()
     }
 }
 

@@ -6,8 +6,6 @@ use crate::tool_visibility::{
 };
 use clap::Parser;
 use std::path::PathBuf;
-use turbomcp::telemetry::TelemetryConfig;
-use turbomcp::{McpServerExt, ProtocolConfig};
 use turbovault_core::ConfigProfile;
 use turbovault_core::config::{VaultGitConfig, WriteBackend};
 use turbovault_tools::{
@@ -49,23 +47,18 @@ pub struct Args {
     )]
     profile: ConfigProfile,
 
-    /// Transport mode (stdio, http, websocket, tcp, unix)
+    /// Transport mode: stdio, http, or websocket (a `/ws` route beside
+    /// HTTP's `/mcp`)
     #[arg(short, long, default_value = "stdio", env = "TURBOVAULT_TRANSPORT")]
     transport: String,
 
-    /// Host/interface to bind for network transports (http, websocket, tcp)
+    /// Host/interface to bind for network transports (http, websocket)
     #[arg(long, default_value = "127.0.0.1", env = "TURBOVAULT_HOST")]
     host: String,
 
-    /// Port to bind for network transports (http, websocket, tcp)
+    /// Port to bind for network transports (http, websocket)
     #[arg(long, default_value = "3000", env = "TURBOVAULT_PORT")]
     port: u16,
-
-    /// Socket path for the unix transport. Defaults to `turbovault.sock` in
-    /// a private (0700) directory under `$XDG_RUNTIME_DIR`, or under
-    /// `~/.turbovault/run` without one.
-    #[arg(long, env = "TURBOVAULT_SOCKET_PATH")]
-    socket_path: Option<String>,
 
     /// Comma-separated directories `add_vault` may
     /// register vaults inside. Without it, runtime registration accepts any
@@ -203,7 +196,6 @@ pub struct Args {
 
     /// Comma-separated tags: tools carrying them are hidden from tools/list
     /// but still callable by name.
-    /// NOTE: no-op until turbomcp hide_tags() is available; a warning is logged at startup.
     #[arg(long, value_delimiter = ',', env = "TURBOVAULT_HIDDEN_TAGS")]
     hidden_tags: Vec<String>,
 
@@ -301,28 +293,17 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // One tracing subscriber for every transport and format, so `tracing`
     // events and `log` records (bridged by tracing-log) both reach it. STDIO
     // must log JSON to stderr: stdout is the MCP channel. Network transports
-    // log to stdout, as JSON or human-readable per --output-format.
-    let mut telemetry = TelemetryConfig::builder()
-        .service_name(&args.service_name)
-        .service_version(env!("CARGO_PKG_VERSION"))
-        .log_level(args.profile.log_filter())
-        .json_logs(args.transport == "stdio" || output_format == OutputFormat::Json)
-        .stderr_output(args.transport == "stdio");
-    // Traces leave the process only when an endpoint is named, and metrics
-    // are served only when a port is, on loopback.
-    if let Some(endpoint) = &args.otlp_endpoint {
-        telemetry = telemetry.otlp_endpoint(endpoint);
-    }
-    if let Some(port) = args.metrics_port {
-        telemetry = telemetry.prometheus_port(port);
-    }
-    let _observability_guard = telemetry.build().init()?;
-    if let Some(endpoint) = &args.otlp_endpoint {
-        tracing::info!("Exporting traces over OTLP to {endpoint}");
-    }
-    if let Some(port) = args.metrics_port {
-        tracing::info!("Serving Prometheus metrics on http://127.0.0.1:{port}/metrics");
-    }
+    // log to stdout, as JSON or human-readable per --output-format. Traces
+    // and metrics leave the process only when an endpoint is named, and
+    // metrics are served only when a port is, on loopback.
+    let _observability_guard = crate::observability::init(&crate::observability::ObservabilitySettings {
+        service_name: args.service_name.clone(),
+        log_filter: args.profile.log_filter().to_string(),
+        json_logs: args.transport == "stdio" || output_format == OutputFormat::Json,
+        stderr: args.transport == "stdio",
+        otlp_endpoint: args.otlp_endpoint.clone(),
+        metrics_port: args.metrics_port,
+    })?;
 
     tracing::info!("Turbo Vault MCP Server v{}", env!("CARGO_PKG_VERSION"));
     tracing::info!("Profile: {}", args.profile);
@@ -397,14 +378,9 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     // Cleanup must run on BOTH exit paths: a termination signal (the common
     // case for network transports and for a client killing the process) and a
-    // normal `serve()` return (stdio, when the client closes stdin). The signal
-    // task owns its own clone because `server` is consumed by the visibility
-    // layer below.
+    // normal `serve()` return (stdio, when the client closes stdin).
     spawn_shutdown_signal_handler(server.clone());
-    let shutdown_handle = server.clone();
 
-    // Start server with multi-version protocol support.
-    // Accepts both MCP 2025-06-18 and 2025-11-25 clients.
     tracing::info!("Starting TurboVault Server (multi-version MCP protocol)");
     if tool_visibility.has_rules() {
         tracing::info!(
@@ -418,119 +394,45 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             tool_visibility.require_read_only
         );
     }
-
-    let server = tool_visibility.apply_to_server(server);
     // Results suggest only tools the client is shown.
-    shutdown_handle.set_listed_tools(
-        turbomcp::McpHandler::list_tools(&server)
-            .into_iter()
-            .map(|tool| tool.name),
-    );
+    let builder = tool_visibility.apply_to_server(&server);
+    // Tool errors are written for the model to read, and the server serves
+    // one user's own vaults, so an internal error keeps its explanation.
+    let runtime = server
+        .runtime(builder.with_verbose_internal_errors())
+        .layer(turbomcp::telemetry::TelemetryLayer::new());
 
     match args.transport.as_str() {
         "stdio" => {
             tracing::info!("Running in STDIO mode for MCP protocol");
-            server
-                .builder()
-                .with_protocol(ProtocolConfig::multi_version())
-                .serve()
-                .await?;
+            runtime.serve(turbomcp::stdio()).await?;
         }
         #[cfg(feature = "http")]
-        "http" => {
-            let addr = format!("{}:{}", args.host, args.port);
-            tracing::info!("Running HTTP server on {}", addr);
-            tracing::info!("Output format: {:?}", output_format);
-            let config = crate::security::http_server_config(&security, &args.host, args.port)?;
-            server
-                .builder()
-                .with_config(config)
-                .transport(turbomcp::Transport::http(&addr))
-                .serve()
-                .await?;
-        }
-        #[cfg(feature = "websocket")]
-        "websocket" => {
-            let addr = format!("{}:{}", args.host, args.port);
-            tracing::info!("Running WebSocket server on {}", addr);
-            tracing::info!("Output format: {:?}", output_format);
-            server
-                .builder()
-                .with_config(crate::security::websocket_server_config(&security))
-                .transport(turbomcp::Transport::websocket(&addr))
-                .serve()
-                .await?;
-        }
-        #[cfg(feature = "tcp")]
-        "tcp" => {
-            let addr = format!("{}:{}", args.host, args.port);
-            tracing::info!("Running TCP server on {}", addr);
-            tracing::info!("Output format: {:?}", output_format);
-            // TurboMCP closes a connection whose first line isn't JSON, so a
-            // web page's request is refused before any of it runs.
-            server
-                .builder()
-                .with_protocol(ProtocolConfig::multi_version())
-                .transport(turbomcp::Transport::tcp(&addr))
-                .serve()
-                .await?;
-        }
-        #[cfg(feature = "unix")]
-        "unix" => {
-            let socket_path = match args.socket_path.clone() {
-                Some(path) => path,
-                None => crate::security::default_socket_path()?
-                    .to_string_lossy()
-                    .into_owned(),
-            };
-            crate::security::warn_if_socket_dir_is_shared(std::path::Path::new(&socket_path));
-            tracing::info!("Running Unix socket server on {}", socket_path);
-            tracing::info!("Output format: {:?}", output_format);
-            server
-                .builder()
-                .with_protocol(ProtocolConfig::multi_version())
-                .transport(turbomcp::Transport::unix(&socket_path))
-                .serve()
-                .await?;
-        }
-        transport => {
-            #[cfg(not(feature = "http"))]
-            if transport == "http" {
-                return Err("HTTP transport not enabled. Rebuild with --features http".into());
-            }
-            #[cfg(not(feature = "websocket"))]
+        transport @ ("http" | "websocket") => {
+            let host = args.host.trim_start_matches('[').trim_end_matches(']');
+            let addr = tokio::net::lookup_host((host, args.port))
+                .await
+                .ok()
+                .and_then(|mut addrs| addrs.next())
+                .ok_or_else(|| format!("cannot listen on --host {}: no such address", args.host))?;
+            let config = crate::security::http_config(&security, transport, &args.host, args.port)?;
+            tracing::info!("Running HTTP server on http://{addr}/mcp");
+            #[cfg(feature = "websocket")]
             if transport == "websocket" {
-                return Err(
-                    "WebSocket transport not enabled. Rebuild with --features websocket".into(),
+                tracing::info!(
+                    "Running WebSocket server on ws://{addr}{}",
+                    crate::security::WEBSOCKET_PATH
                 );
             }
-            #[cfg(not(feature = "tcp"))]
-            if transport == "tcp" {
-                return Err("TCP transport not enabled. Rebuild with --features tcp".into());
-            }
-            #[cfg(not(feature = "unix"))]
-            if transport == "unix" {
-                return Err(
-                    "Unix socket transport not enabled. Rebuild with --features unix".into(),
-                );
-            }
-            return Err(format!(
-                "Unknown transport '{}'. Valid options: stdio{}{}{}{}",
-                transport,
-                if cfg!(feature = "http") { ", http" } else { "" },
-                if cfg!(feature = "websocket") {
-                    ", websocket"
-                } else {
-                    ""
-                },
-                if cfg!(feature = "tcp") { ", tcp" } else { "" },
-                if cfg!(feature = "unix") { ", unix" } else { "" },
-            )
-            .into());
+            tracing::info!("Output format: {:?}", output_format);
+            runtime
+                .serve(turbomcp::http::Http::bind(addr).with_config(config))
+                .await?;
         }
+        transport => return Err(validate_transport(transport).unwrap_err().into()),
     }
 
-    shutdown_handle.shutdown().await;
+    server.shutdown().await;
     Ok(())
 }
 
@@ -855,18 +757,16 @@ fn validate_transport(transport: &str) -> Result<(), String> {
         "stdio" => Ok(()),
         "http" if cfg!(feature = "http") => Ok(()),
         "websocket" if cfg!(feature = "websocket") => Ok(()),
-        "tcp" if cfg!(feature = "tcp") => Ok(()),
-        "unix" if cfg!(feature = "unix") => Ok(()),
         "http" => Err("HTTP transport not enabled. Rebuild with --features http".to_string()),
         "websocket" => {
             Err("WebSocket transport not enabled. Rebuild with --features websocket".to_string())
         }
-        "tcp" => Err("TCP transport not enabled. Rebuild with --features tcp".to_string()),
-        "unix" => {
-            Err("Unix socket transport not enabled. Rebuild with --features unix".to_string())
-        }
+        "tcp" | "unix" => Err(format!(
+            "The {transport} transport was removed in TurboVault 6.0. Use stdio for a local \
+             client, or http for a network one"
+        )),
         unknown => Err(format!(
-            "Unknown transport '{}'. Valid options: stdio{}{}{}{}",
+            "Unknown transport '{}'. Valid options: stdio{}{}",
             unknown,
             if cfg!(feature = "http") { ", http" } else { "" },
             if cfg!(feature = "websocket") {
@@ -874,8 +774,6 @@ fn validate_transport(transport: &str) -> Result<(), String> {
             } else {
                 ""
             },
-            if cfg!(feature = "tcp") { ", tcp" } else { "" },
-            if cfg!(feature = "unix") { ", unix" } else { "" },
         )),
     }
 }
@@ -1077,11 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn socket_path_has_no_shared_default() {
-        assert_eq!(args(&[]).socket_path, None);
-    }
-
-    #[test]
     fn parses_network_and_visibility_arguments() {
         let args = args(&[
             "--transport",
@@ -1225,8 +1118,6 @@ mod tests {
         for (name, enabled) in [
             ("http", cfg!(feature = "http")),
             ("websocket", cfg!(feature = "websocket")),
-            ("tcp", cfg!(feature = "tcp")),
-            ("unix", cfg!(feature = "unix")),
         ] {
             assert_eq!(
                 validate_transport(name).is_ok(),
@@ -1238,6 +1129,11 @@ mod tests {
         let unknown = validate_transport("carrier-pigeon").unwrap_err();
         assert!(unknown.contains("Unknown transport 'carrier-pigeon'"));
         assert!(unknown.contains("stdio"));
+
+        for removed in ["tcp", "unix"] {
+            let error = validate_transport(removed).unwrap_err();
+            assert!(error.contains("removed in TurboVault 6.0"), "{error}");
+        }
     }
 
     #[tokio::test]

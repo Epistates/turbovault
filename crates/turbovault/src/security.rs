@@ -30,20 +30,23 @@
 //!   caller could be anyone who can reach the port. A filesystem root, the
 //!   home directory and the hidden and application-data directories inside
 //!   it are refused under every policy; see [`VaultRootPolicy`].
-//! - **Network exposure.** The HTTP transport may listen beyond loopback only
-//!   with authentication configured. WebSocket and TCP have no
-//!   authentication, so they listen on loopback only. Either refusal can be
+//! - **Network exposure.** The HTTP and WebSocket transports may listen
+//!   beyond loopback only with authentication configured. The refusal can be
 //!   overridden with `allow_unauthenticated_network` for a deployment that
 //!   authenticates in front of TurboVault, and it is logged loudly.
-//! - **Authentication** (HTTP only) makes the server an OAuth 2.1 protected
-//!   resource: every request needs `Authorization: Bearer <token>`, and the
-//!   server publishes its protected resource metadata (RFC 9728). `jwt`
-//!   validates tokens from an authorization server, including their
-//!   audience; `bearer` accepts one of a fixed set of shared secrets, for a
-//!   client configured with the token directly.
-//! - **Rate limiting** (HTTP only) is per client. It is off on loopback
-//!   unless asked for, and on at [`DEFAULT_NETWORK_RATE_LIMIT`] requests a
-//!   minute when the server is reachable from the network.
+//! - **Authentication** (HTTP and WebSocket) makes the server an OAuth 2.1
+//!   protected resource: every request needs `Authorization: Bearer
+//!   <token>`, and the server publishes its protected resource metadata
+//!   (RFC 9728). `jwt` validates tokens from an authorization server,
+//!   including their audience; `bearer` accepts one of a fixed set of shared
+//!   secrets, for a client configured with the token directly.
+//! - **Browser origins** (HTTP and WebSocket). A request from a browser page
+//!   is admitted only when the page's origin is in `allowed_origins`, even
+//!   for a page served from localhost. A client that sends no `Origin` is
+//!   not a browser and is not checked.
+//! - **Rate limiting** (HTTP and WebSocket) is per client. It is off on
+//!   loopback unless asked for, and on at [`DEFAULT_NETWORK_RATE_LIMIT`]
+//!   requests a minute when the server is reachable from the network.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -178,12 +181,14 @@ impl SecuritySettings {
     /// Refuse a listening configuration that would expose the server to the
     /// network without authentication. See the module docs.
     pub fn check_exposure(&self, transport: &str, host: &str) -> Result<(), String> {
-        if self.auth.mode != AuthMode::None && transport != "http" {
+        let networked = matches!(transport, "http" | "websocket");
+        if self.auth.mode != AuthMode::None && !networked {
             return Err(format!(
-                "authentication is only supported on the http transport, not {transport}"
+                "authentication is only supported on the http and websocket transports, \
+                 not {transport}"
             ));
         }
-        if !matches!(transport, "http" | "websocket" | "tcp") || is_loopback(host) {
+        if !networked || is_loopback(host) {
             return Ok(());
         }
         if self.allow_unauthenticated_network {
@@ -196,22 +201,18 @@ impl SecuritySettings {
             }
             return Ok(());
         }
-        match transport {
-            "http" if self.auth.mode != AuthMode::None => Ok(()),
-            "http" => Err(format!(
-                "refusing to listen on {host} without authentication: anyone who can reach \
-                 the port could read and write every registered vault. Configure \
-                 --auth-mode bearer or jwt, or listen on 127.0.0.1"
-            )),
-            _ => Err(format!(
-                "the {transport} transport has no authentication, so it only listens on \
-                 loopback (127.0.0.1 or ::1), not {host}. Use the http transport with \
-                 --auth-mode for network access"
-            )),
+        if self.auth.mode != AuthMode::None {
+            return Ok(());
         }
+        Err(format!(
+            "refusing to listen on {host} without authentication: anyone who can reach \
+             the port could read and write every registered vault. Configure \
+             --auth-mode bearer or jwt, or listen on 127.0.0.1"
+        ))
     }
 
-    /// The rate limit to apply on the HTTP transport, as (requests, window).
+    /// The rate limit to apply on the HTTP and WebSocket transports, as
+    /// (requests, window).
     pub fn effective_rate_limit(&self, host: &str) -> Option<(u32, std::time::Duration)> {
         match self.rate_limit {
             Some(RateLimitSettings { requests: 0, .. }) => None,
@@ -297,67 +298,30 @@ fn parse_bearer_tokens(text: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-/// Where the unix transport listens when no socket path is given: a
-/// private (0700) `turbovault` directory under `$XDG_RUNTIME_DIR`, or under
-/// `~/.turbovault/run` without one. Creates the directory.
-#[cfg(unix)]
-pub fn default_socket_path() -> Result<PathBuf, String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        Some(runtime) => PathBuf::from(runtime).join("turbovault"),
-        None => {
-            let home = shellexpand::tilde("~");
-            if home == "~" {
-                return Err(
-                    "cannot choose a private socket directory: neither XDG_RUNTIME_DIR nor HOME \
-                     is set. Pass --socket-path"
-                        .to_string(),
-                );
-            }
-            PathBuf::from(home.as_ref()).join(".turbovault").join("run")
-        }
-    };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|error| format!("cannot create socket directory {}: {error}", dir.display()))?;
-    // An existing directory keeps whatever mode it had; this one is ours.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-        format!(
-            "cannot restrict socket directory {}: {error}",
-            dir.display()
-        )
-    })?;
-    Ok(dir.join("turbovault.sock"))
-}
-
-/// Warn when a socket's directory lets other users reach it. TurboMCP binds
-/// the socket with the process umask, so the directory is what keeps other
-/// local users out.
-#[cfg(unix)]
-pub fn warn_if_socket_dir_is_shared(socket: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(dir) = socket.parent() else { return };
-    if let Ok(metadata) = std::fs::metadata(dir)
-        && metadata.permissions().mode() & 0o077 != 0
-    {
-        tracing::warn!(
-            "The socket directory {} is accessible to other users, who may be able to \
-             connect to this server and use every registered vault. Put the socket in a \
-             private (0700) directory",
-            dir.display()
-        );
-    }
-}
-
 /// HTTP authorization, built from [`AuthSettings`].
 #[cfg(feature = "http")]
 pub mod http_auth {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::future::BoxFuture;
+    use subtle::ConstantTimeEq;
+    use turbomcp::HttpAuthenticator;
+    use turbomcp::auth::{
+        Algorithm, AuthError, AuthPrincipal, BearerValidator, HttpJwks, JwtValidator,
+        ResourceMetadata, ResourceServer,
+    };
+
     use super::{AuthMode, AuthSettings, read_bearer_tokens};
-    use turbomcp::{BearerRejection, BearerTokenValidator, HttpAuthorization, ValidationFuture};
+
+    /// How long fetched JWKS signing keys are trusted before they are
+    /// fetched again. A key the cache doesn't know triggers a refetch sooner.
+    const JWKS_TTL: Duration = Duration::from_secs(60 * 60);
+
+    /// Signature algorithms a JWT may be signed with: the asymmetric ones
+    /// authorization servers commonly use. A shared-secret (HS*) signature
+    /// is never accepted.
+    const JWT_ALGORITHMS: [Algorithm; 3] = [Algorithm::ES256, Algorithm::RS256, Algorithm::PS256];
 
     /// Accepts any one of a fixed set of tokens, compared in constant time.
     pub struct StaticBearerValidator {
@@ -372,31 +336,53 @@ pub mod http_auth {
         }
     }
 
-    impl BearerTokenValidator for StaticBearerValidator {
-        fn validate<'a>(&'a self, token: &'a str) -> ValidationFuture<'a> {
+    impl BearerValidator for StaticBearerValidator {
+        fn validate<'a>(
+            &'a self,
+            token: &'a str,
+        ) -> BoxFuture<'a, Result<AuthPrincipal, AuthError>> {
             Box::pin(async move {
                 // Every token is compared, so the time taken doesn't depend
                 // on which one matched.
                 let matched = self.tokens.iter().enumerate().fold(None, |found, (i, t)| {
-                    let hit = turbomcp::auth::api_key_validation::validate_api_key(token, t);
+                    let hit = bool::from(token.as_bytes().ct_eq(t.as_bytes()));
                     found.or(hit.then_some(i))
                 });
                 match matched {
-                    Some(index) => Ok(turbomcp_core::auth::Principal::new(format!(
-                        "static-token-{}",
-                        index + 1
-                    ))),
-                    None => Err(BearerRejection::InvalidToken(
-                        "unrecognized token".to_string(),
+                    Some(index) => Ok(AuthPrincipal::new(
+                        format!("static-token-{}", index + 1),
+                        serde_json::Map::new(),
                     )),
+                    None => Err(AuthError::InvalidToken("unrecognized token".to_string())),
                 }
             })
+        }
+    }
+
+    /// The authorization an HTTP endpoint is served with.
+    pub struct HttpAuthorization {
+        resource: String,
+        authenticator: Arc<dyn HttpAuthenticator>,
+    }
+
+    impl HttpAuthorization {
+        /// The resource tokens are issued for.
+        pub fn resource(&self) -> &str {
+            &self.resource
+        }
+
+        /// What checks each request's token.
+        pub fn authenticator(&self) -> Arc<dyn HttpAuthenticator> {
+            Arc::clone(&self.authenticator)
         }
     }
 
     /// The authorization to configure, or `None` for mode `none`.
     /// `default_resource` is used when `settings.resource` is not set;
     /// `env_token` is a token from `TURBOVAULT_AUTH_TOKEN`.
+    ///
+    /// Every setting is checked here, so a mistake is reported as a
+    /// configuration error rather than found later.
     pub fn build(
         settings: &AuthSettings,
         default_resource: &str,
@@ -406,7 +392,7 @@ pub mod http_auth {
             .resource
             .clone()
             .unwrap_or_else(|| default_resource.to_string());
-        let authorization = match settings.mode {
+        let authenticator: Arc<dyn HttpAuthenticator> = match settings.mode {
             AuthMode::None => return Ok(None),
             AuthMode::Bearer => {
                 let mut tokens = match &settings.token_file {
@@ -424,14 +410,15 @@ pub mod http_auth {
                          TURBOVAULT_AUTH_TOKEN"
                         .to_string());
                 }
+                let metadata_url = metadata_url(&resource)?;
                 // A shared secret has no authorization server; the metadata
                 // still has to name one, so it names this resource.
-                let server = settings
-                    .authorization_servers
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| resource.clone());
-                HttpAuthorization::new(&resource, server, StaticBearerValidator::new(tokens))
+                let servers = authorization_servers(settings, &resource);
+                Arc::new(ResourceServer::new(
+                    StaticBearerValidator::new(tokens),
+                    ResourceMetadata::new(&resource, servers),
+                    metadata_url,
+                ))
             }
             AuthMode::Jwt => {
                 let issuer = settings
@@ -442,108 +429,138 @@ pub mod http_auth {
                     .jwks_uri
                     .clone()
                     .ok_or("--auth-mode jwt needs --auth-jwks-uri")?;
-                let audience = settings
-                    .audience
-                    .clone()
-                    .unwrap_or_else(|| resource.clone());
-                let validator = turbomcp::auth::jwt::JwtValidator::with_jwks_uri(
-                    issuer.clone(),
-                    audience,
-                    jwks_uri,
-                );
-                let server = settings
-                    .authorization_servers
-                    .first()
-                    .cloned()
-                    .unwrap_or(issuer);
-                HttpAuthorization::new(
-                    &resource,
-                    server,
-                    turbomcp::auth::server::JwtBearerValidator::new(validator)
-                        .with_required_scopes(settings.required_scopes.iter().cloned()),
+                let metadata_url = metadata_url(&resource)?;
+                let jwks = HttpJwks::try_new(jwks_uri, JWKS_TTL)
+                    .map_err(|error| format!("cannot fetch JWT signing keys: {error}"))?;
+                // Tokens issued for this resource are always accepted, since
+                // that is what a client asks for (RFC 8707). A configured
+                // audience is accepted as well, for an authorization server
+                // that names its APIs some other way.
+                let mut validator = JwtValidator::new(jwks, &resource, &issuer)
+                    .with_algorithms(JWT_ALGORITHMS.to_vec());
+                if let Some(audience) = settings.audience.as_ref().filter(|a| **a != resource) {
+                    validator = validator.with_audience(audience);
+                }
+                let servers = authorization_servers(settings, &issuer);
+                let mut metadata = ResourceMetadata::new(&resource, servers);
+                if !settings.required_scopes.is_empty() {
+                    metadata = metadata.with_scopes_supported(settings.required_scopes.iter());
+                }
+                Arc::new(
+                    ResourceServer::new(validator, metadata, metadata_url)
+                        .with_required_scopes(settings.required_scopes.iter()),
                 )
-                .with_scopes_supported(settings.required_scopes.iter().cloned())
             }
         };
-        Ok(Some(
-            settings
-                .authorization_servers
-                .iter()
-                .skip(1)
-                .fold(authorization, |authorization, server| {
-                    authorization.with_authorization_server(server)
-                }),
-        ))
+        Ok(Some(HttpAuthorization {
+            resource,
+            authenticator,
+        }))
+    }
+
+    /// The configured authorization servers, or `fallback` when none are.
+    fn authorization_servers(settings: &AuthSettings, fallback: &str) -> Vec<String> {
+        if settings.authorization_servers.is_empty() {
+            vec![fallback.to_string()]
+        } else {
+            settings.authorization_servers.clone()
+        }
+    }
+
+    /// Where the protected resource metadata for `resource` is published:
+    /// the well-known path inserted ahead of the resource's own path
+    /// (RFC 9728 section 3.1), which the endpoint serves.
+    fn metadata_url(resource: &str) -> Result<String, String> {
+        let url = url::Url::parse(resource)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            .ok_or_else(|| {
+                format!(
+                    "the auth resource `{resource}` is not an http or https URL like \
+                     https://vault.example.com/mcp"
+                )
+            })?;
+        let origin = url.origin().ascii_serialization();
+        let path = url.path().trim_end_matches('/');
+        Ok(format!("{origin}/.well-known/oauth-protected-resource{path}"))
     }
 }
 
-/// The Streamable HTTP server configuration: protocol versions, origin
-/// policy, rate limit and authorization.
+/// The path the WebSocket transport serves MCP on, beside HTTP's `/mcp`.
+#[cfg(feature = "websocket")]
+pub const WEBSOCKET_PATH: &str = "/ws";
+
+/// The configuration the HTTP endpoint is served with: origin policy,
+/// trusted proxies, rate limit, authorization and, for the WebSocket
+/// transport, the WebSocket route.
 #[cfg(feature = "http")]
-pub fn http_server_config(
+pub fn http_config(
     security: &SecuritySettings,
+    transport: &str,
     host: &str,
     port: u16,
-) -> Result<turbomcp_server::ServerConfig, String> {
-    let authorization = crate::security::http_auth::build(
+) -> Result<turbomcp::http::HttpConfig, String> {
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+
+    let mut config = turbomcp::http::HttpConfig::new();
+    for origin in &security.allowed_origins {
+        let is_origin = url::Url::parse(origin).is_ok_and(|url| url.origin().is_tuple());
+        if !is_origin {
+            return Err(format!(
+                "allowed origin `{origin}` is not an origin like https://app.example.com"
+            ));
+        }
+        config = config.with_allowed_origin(origin.as_str());
+    }
+    config = config.with_trusted_proxies(parse_trusted_proxies(&security.trusted_proxies)?);
+    if let Some((requests, window)) = security.effective_rate_limit(host) {
+        let burst = NonZeroU32::new(requests).ok_or("rate limit of zero requests")?;
+        let limiter = turbomcp::GovernorRateLimiter::per_period(window / requests, burst)
+            .ok_or_else(|| format!("rate limit of {requests} requests per {window:?} is too fast"))?;
+        tracing::info!("Rate limit: {requests} requests per {window:?} per client");
+        config = config.with_rate_limiter(Arc::new(limiter));
+    }
+    let authorization = http_auth::build(
         &security.auth,
         &format!("http://{}/mcp", host_port(host, port)),
         std::env::var("TURBOVAULT_AUTH_TOKEN").ok(),
     )?;
-    let mut builder = turbomcp_server::ServerConfig::builder()
-        .protocol(turbomcp::ProtocolConfig::multi_version())
-        .origin_validation(turbomcp_server::OriginValidationConfig {
-            allowed_origins: security.allowed_origins.iter().cloned().collect(),
-            trusted_proxies: security.trusted_proxies.clone(),
-            // Non-browser clients send no Origin. Admit them only when every
-            // request has to authenticate anyway.
-            allow_missing_origin: authorization.is_some() || security.allow_unauthenticated_network,
-            ..turbomcp_server::OriginValidationConfig::default()
-        });
-    if let Some((requests, window)) = security.effective_rate_limit(host) {
-        tracing::info!("Rate limit: {requests} requests per {window:?} per client");
-        builder = builder.rate_limit(turbomcp_server::RateLimitConfig::new(requests, window));
-    }
     match authorization {
         Some(authorization) => {
             tracing::info!(
-                "HTTP authorization required ({:?}) for resource {}",
+                "Authorization required ({:?}) for resource {}",
                 security.auth.mode,
                 authorization.resource()
             );
-            builder = builder.authorization(authorization);
+            config = config.with_authenticator(authorization.authenticator());
         }
         None => tracing::warn!(
-            "HTTP transport is unauthenticated: any local process can use every registered \
-             vault. Set --auth-mode to require a token"
+            "The {transport} transport is unauthenticated: any local process can use every \
+             registered vault. Set --auth-mode to require a token"
         ),
     }
-    Ok(builder.build())
+    #[cfg(feature = "websocket")]
+    if transport == "websocket" {
+        config = config.with_websocket(turbomcp::http::WebSocketConfig::new(WEBSOCKET_PATH));
+    }
+    Ok(config)
 }
 
-/// The server configuration the WebSocket transport is served with: the
-/// browser origins it admits.
-///
-/// A browser lets any page open a WebSocket to a local port and read what
-/// comes back, so unlike HTTP, which keeps a page from reading replies with
-/// CORS, a page served from another local port (a development server, an
-/// app's web interface) must not count as trusted for being on localhost.
-/// Only the origins in `allowed_origins` are admitted. A client that sends
-/// no `Origin` at all is not a browser; it is admitted from loopback, and
-/// from elsewhere only with `allow_unauthenticated_network`, since the
-/// WebSocket transport has no authorization of its own.
-#[cfg(feature = "websocket")]
-pub fn websocket_server_config(security: &SecuritySettings) -> turbomcp_server::ServerConfig {
-    turbomcp_server::ServerConfig::builder()
-        .protocol(turbomcp::ProtocolConfig::multi_version())
-        .origin_validation(turbomcp_server::OriginValidationConfig {
-            allowed_origins: security.allowed_origins.iter().cloned().collect(),
-            allow_localhost: false,
-            trusted_proxies: security.trusted_proxies.clone(),
-            allow_missing_origin: security.allow_unauthenticated_network,
-            ..turbomcp_server::OriginValidationConfig::default()
+/// Parse `trusted_proxies`: addresses or CIDR ranges.
+#[cfg(feature = "http")]
+fn parse_trusted_proxies(proxies: &[String]) -> Result<Vec<ipnet::IpNet>, String> {
+    proxies
+        .iter()
+        .map(|proxy| {
+            proxy
+                .parse::<ipnet::IpNet>()
+                .or_else(|_| proxy.parse::<IpAddr>().map(ipnet::IpNet::from))
+                .map_err(|_| {
+                    format!("trusted proxy `{proxy}` is not an address or a CIDR range")
+                })
         })
-        .build()
+        .collect()
 }
 
 #[cfg(feature = "http")]
@@ -588,21 +605,19 @@ mod tests {
     }
 
     #[test]
-    fn unauthenticated_transports_stay_on_loopback() {
+    fn unauthenticated_websocket_stays_on_loopback() {
         let settings = SecuritySettings::default();
-        for transport in ["websocket", "tcp"] {
-            assert!(settings.check_exposure(transport, "127.0.0.1").is_ok());
-            assert!(settings.check_exposure(transport, "0.0.0.0").is_err());
-        }
+        assert!(settings.check_exposure("websocket", "127.0.0.1").is_ok());
+        assert!(settings.check_exposure("websocket", "0.0.0.0").is_err());
         let overridden = SecuritySettings {
             allow_unauthenticated_network: true,
             ..SecuritySettings::default()
         };
-        assert!(overridden.check_exposure("tcp", "0.0.0.0").is_ok());
+        assert!(overridden.check_exposure("websocket", "0.0.0.0").is_ok());
     }
 
     #[test]
-    fn authentication_is_http_only() {
+    fn authentication_needs_a_network_transport() {
         let settings = SecuritySettings {
             auth: AuthSettings {
                 mode: AuthMode::Jwt,
@@ -610,7 +625,11 @@ mod tests {
             },
             ..SecuritySettings::default()
         };
-        assert!(settings.check_exposure("websocket", "127.0.0.1").is_err());
+        assert!(settings.check_exposure("stdio", "127.0.0.1").is_err());
+        // The WebSocket route shares the HTTP endpoint's authorization, so
+        // it may listen on the network once authenticated.
+        assert!(settings.check_exposure("websocket", "0.0.0.0").is_ok());
+        assert!(settings.check_exposure("http", "0.0.0.0").is_ok());
     }
 
     #[test]
@@ -622,7 +641,7 @@ mod tests {
                 .unwrap()
                 .allows_registration()
         );
-        for transport in ["http", "websocket", "tcp", "unix"] {
+        for transport in ["http", "websocket"] {
             assert!(
                 !settings
                     .vault_root_policy(transport)
@@ -698,24 +717,10 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn default_socket_directory_is_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(path) = default_socket_path() else {
-            return;
-        };
-        let mode = std::fs::metadata(path.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o077, 0, "socket directory is shared: {mode:o}");
-    }
-
     #[cfg(feature = "http")]
     #[tokio::test]
     async fn static_bearer_tokens_are_checked() {
-        use turbomcp::BearerTokenValidator;
+        use turbomcp::auth::BearerValidator;
         let token = "t".repeat(MIN_BEARER_TOKEN_LENGTH);
         let validator = http_auth::StaticBearerValidator::new(vec![token.clone()]);
         assert!(validator.validate(&token).await.is_ok());
@@ -757,5 +762,60 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn jwt_settings_are_checked_before_the_server_is_built() {
+        let jwt = AuthSettings {
+            mode: AuthMode::Jwt,
+            issuer: Some("https://auth.example.com".to_string()),
+            jwks_uri: Some("https://auth.example.com/.well-known/jwks.json".to_string()),
+            // An audience other than the resource is accepted beside it, so
+            // building never trips the resource server's audience check.
+            audience: Some("vault-api".to_string()),
+            required_scopes: vec!["vault:read".to_string()],
+            ..AuthSettings::default()
+        };
+        let authorization = http_auth::build(&jwt, "http://127.0.0.1:3000/mcp", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(authorization.resource(), "http://127.0.0.1:3000/mcp");
+
+        let not_a_url = AuthSettings {
+            resource: Some("vault.example.com".to_string()),
+            ..jwt
+        };
+        let error = http_auth::build(&not_a_url, "http://x/mcp", None).unwrap_err();
+        assert!(error.contains("not an http or https URL"), "{error}");
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn http_settings_are_checked() {
+        let bad_origin = SecuritySettings {
+            allowed_origins: vec!["app.example.com".to_string()],
+            ..SecuritySettings::default()
+        };
+        let error = http_config(&bad_origin, "http", "127.0.0.1", 3000).unwrap_err();
+        assert!(error.contains("not an origin"), "{error}");
+
+        let bad_proxy = SecuritySettings {
+            trusted_proxies: vec!["proxy.internal".to_string()],
+            ..SecuritySettings::default()
+        };
+        let error = http_config(&bad_proxy, "http", "127.0.0.1", 3000).unwrap_err();
+        assert!(error.contains("not an address"), "{error}");
+
+        let good = SecuritySettings {
+            allowed_origins: vec!["https://app.example.com".to_string()],
+            trusted_proxies: vec!["10.0.0.0/8".to_string(), "192.168.1.1".to_string()],
+            rate_limit: Some(RateLimitSettings {
+                requests: 120,
+                window_secs: 60,
+            }),
+            ..SecuritySettings::default()
+        };
+        assert!(http_config(&good, "http", "127.0.0.1", 3000).is_ok());
     }
 }

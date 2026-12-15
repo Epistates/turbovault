@@ -32,8 +32,8 @@ include = [
 default = []
 
 # Individual transports - add what you need (STDIO is always built in)
-http = ["turbomcp/http", "turbomcp/auth-jwks"]  # Add HTTP server support, with bearer/JWT authorization
-websocket = ["turbomcp/websocket"]           # Add WebSocket support: a /ws route on the HTTP endpoint
+http = ["turbomcp/http", "turbomcp/auth-jwks", "dep:ipnet", "dep:subtle", "dep:url"]  # Add HTTP server support, with bearer/JWT authorization
+websocket = ["http", "turbomcp/websocket"]   # Add WebSocket support: a /ws route on the HTTP endpoint
 
 # SQL frontmatter queries (GlueSQL)
 sql = ["turbovault-tools/sql"]
@@ -74,7 +74,7 @@ turbovault-plugin-api = { workspace = true, optional = true }
 turbovault-plugin-vector = { workspace = true, optional = true }
 
 # MCP server framework (features passed through from turbovault)
-turbomcp = { workspace = true, features = ["server", "schema-validation", "telemetry"] }
+turbomcp = { workspace = true, features = ["server", "schema-validation", "telemetry", "otlp-grpc"] }
 
 schemars = { workspace = true }
 chrono = { workspace = true }
@@ -91,6 +91,13 @@ async-trait = { workspace = true, optional = true }
 futures = { workspace = true }
 percent-encoding = { workspace = true }
 strsim = { workspace = true }
+# The tool-call metrics --metrics-port has always served (see src/metrics.rs).
+metrics = "0.25.1"
+metrics-exporter-prometheus = "0.19"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+ipnet = { version = "2.12", optional = true }
+subtle = { version = "2.6", optional = true }
+url = { version = "2.5", optional = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

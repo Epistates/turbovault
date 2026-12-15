@@ -38,6 +38,23 @@ mod plugin_storage;
 #[cfg(feature = "sql")]
 use turbovault_tools::FrontmatterSqlEngine;
 
+/// What a tool returns: its JSON response, as pretty-printed text for the model
+/// to read and, when it is an object, as `structuredContent` for a client that
+/// checks it against the tool's output schema.
+pub struct ToolOutput(pub serde_json::Value);
+
+impl turbomcp::IntoCallToolResult for ToolOutput {
+    fn into_call_tool_result(self) -> McpResult<neutral::CallToolResult> {
+        let text = serde_json::to_string_pretty(&self.0)
+            .map_err(|e| McpError::internal(e.to_string()))?;
+        let mut result = neutral::CallToolResult::text(text);
+        if self.0.is_object() {
+            result.structured_content = Some(self.0);
+        }
+        Ok(result)
+    }
+}
+
 /// A frontmatter key-value filter for advanced search
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct FrontmatterFilter {
@@ -69,17 +86,45 @@ fn to_mcp_error(e: Error) -> McpError {
         data["path"] = serde_json::json!(turbovault_core::path_to_slash(path));
     }
     let error = match category {
-        ErrorCategory::NotFound => {
-            McpError::new(turbomcp_core::error::ErrorKind::ResourceNotFound, message)
-        }
+        ErrorCategory::NotFound => not_found(
+            e.path()
+                .map(turbovault_core::path_to_slash)
+                .unwrap_or_default(),
+            message,
+        ),
         // A stale `expected_hash` is a request to retry with different
         // arguments, which is what invalid params tells a client.
         ErrorCategory::InvalidInput | ErrorCategory::Conflict => McpError::invalid_params(message),
         ErrorCategory::PermissionDenied => McpError::permission_denied(message),
-        ErrorCategory::Unavailable => McpError::unavailable(message),
+        ErrorCategory::Unavailable => unavailable(message),
         _ => McpError::internal(message),
     };
     error.with_data(data)
+}
+
+/// A not-found error about `what` (a path, a vault, an id), saying so in
+/// `message`. TurboMCP's resource-not-found kind carries `what` as its `uri`.
+pub(crate) fn not_found(what: impl Into<String>, message: impl Into<String>) -> McpError {
+    McpError::resource_not_found(what).with_message(message)
+}
+
+/// An error for a call that can't run now but may later: no vault is active,
+/// or something it needs is busy or still starting. TurboMCP 4 has no
+/// `unavailable` kind; `transport` is the retryable one.
+pub(crate) fn unavailable(message: impl Into<String>) -> McpError {
+    McpError::transport(message)
+}
+
+/// The user declined a confirmation, or it couldn't be had: permission to go
+/// ahead was not given.
+pub(crate) fn declined(message: impl Into<String>) -> McpError {
+    McpError::permission_denied(message)
+}
+
+/// A prompt name no one here serves, answered as TurboMCP's own dispatcher
+/// answers an unknown prompt.
+pub(crate) fn unknown_prompt(name: &str) -> McpError {
+    McpError::invalid_params(format!("unknown prompt: {name}"))
 }
 
 /// The snake_case name an [`ErrorCategory`] goes by in error `data`.
@@ -776,6 +821,11 @@ impl<T: serde::Serialize> StandardResponse<T> {
         serde_json::to_value(self).map_err(|e| McpError::internal(e.to_string()))
     }
 
+    /// The response as a tool's result: see [`ToolOutput`].
+    pub fn to_output(self) -> McpResult<ToolOutput> {
+        self.to_json().map(ToolOutput)
+    }
+
     /// Add multiple next steps at once (reduces boilerplate)
     pub fn with_next_steps(mut self, steps: &[&str]) -> Self {
         for step in steps {
@@ -813,14 +863,14 @@ impl<T: serde::Serialize> StandardResponse<T> {
 /// anything yet, so a cancelled call either did nothing or finished; a stage
 /// that writes is announced with [`Stages::report`], which never stops.
 pub(super) struct Stages<'a> {
-    ctx: &'a RequestContext,
+    ctx: &'a CallToolContext,
     total: f64,
     done: f64,
 }
 
 impl<'a> Stages<'a> {
     /// A call of `total` stages.
-    pub(super) fn new(ctx: &'a RequestContext, total: usize) -> Self {
+    pub(super) fn new(ctx: &'a CallToolContext, total: usize) -> Self {
         Self {
             ctx,
             total: total as f64,
@@ -830,8 +880,8 @@ impl<'a> Stages<'a> {
 
     /// Begin the next stage, or stop if the client cancelled the call.
     pub(super) async fn next(&mut self, message: &str) -> McpResult<()> {
-        if self.ctx.is_cancelled() {
-            return Err(McpError::cancelled(
+        if self.ctx.base.cancellation.is_cancelled() {
+            return Err(unavailable(
                 "The client cancelled the call before it changed anything",
             ));
         }
@@ -842,20 +892,19 @@ impl<'a> Stages<'a> {
     /// Begin the next stage without stopping for a cancellation, for a stage
     /// that follows a change already made.
     pub(super) async fn report(&mut self, message: &str) {
-        // Progress is optional; a client that can't take it is no reason to
-        // fail the call.
-        let _ = self
-            .ctx
-            .report_progress(self.done, Some(self.total), Some(message))
+        // Progress is optional; a client that didn't ask for it gets none.
+        self.ctx
+            .progress
+            .report(self.done, Some(self.total), Some(message))
             .await;
         self.done += 1.0;
     }
 
     /// Every stage is done.
     pub(super) async fn finish(self) {
-        let _ = self
-            .ctx
-            .report_progress(self.total, Some(self.total), Some("Done"))
+        self.ctx
+            .progress
+            .report(self.total, Some(self.total), Some("Done"))
             .await;
     }
 }
@@ -1045,7 +1094,7 @@ impl CoreToolHandler {
     /// answer that can't be had, stops the call with nothing changed.
     pub(super) async fn confirm_destructive(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         action: String,
     ) -> McpResult<()> {
         if !self.asks_to_confirm(ctx).await {
@@ -1063,25 +1112,39 @@ impl CoreToolHandler {
             },
             "required": ["confirm"],
         });
-        let answer = ctx
-            .elicit_form(action.clone(), schema)
+        // The key names this question across re-runs of the call: on
+        // 2026-07-28 the handler runs again from the top once the answer
+        // arrives, possibly on another replica, and finds it by this key.
+        let key = format!(
+            "confirm-{}",
+            &turbovault_core::compute_hash(&action)[..16]
+        );
+        let answer = match ctx
+            .client
+            .elicit(&key, neutral::ElicitParams::new(action, schema))
             .await
-            .map_err(|error| {
-                McpError::user_rejected(format!(
-                    "Couldn't confirm with the user ({error}), so nothing was changed"
-                ))
-            })?;
-        let confirmed = answer.action == turbomcp_types::ElicitAction::Accept
+        {
+            Ok(answer) => answer,
+            // The client is being asked: TurboMCP answers for the call and
+            // runs it again with the reply.
+            Err(error) if error.is_input_required() => return Err(error),
+            Err(error) => {
+                return Err(declined(format!(
+                    "Couldn't confirm with the user ({}), so nothing was changed",
+                    error.message()
+                )));
+            }
+        };
+        let confirmed = answer.action == neutral::ElicitAction::Accept
             && answer
                 .content
-                .as_ref()
-                .and_then(|content| content.get("confirm"))
+                .get("confirm")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
         if confirmed {
             Ok(())
         } else {
-            Err(McpError::user_rejected(
+            Err(declined(
                 "The user declined, so nothing was changed. Ask them before trying again",
             ))
         }
@@ -1094,7 +1157,7 @@ impl CoreToolHandler {
     /// the source's own file under another spelling, is neither.
     pub(super) async fn confirm_move_replacing(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         manager: &VaultManager,
         vault_name: &str,
         from: &str,
@@ -1138,24 +1201,10 @@ impl CoreToolHandler {
 
     /// Whether [`Self::confirm_destructive`] would ask the user: confirmation
     /// is on and the client supports form elicitation.
-    pub(super) async fn asks_to_confirm(&self, ctx: &RequestContext) -> bool {
-        if !self
-            .confirm_destructive
+    pub(super) async fn asks_to_confirm(&self, ctx: &CallToolContext) -> bool {
+        self.confirm_destructive
             .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return false;
-        }
-        let Some(session) = ctx.session() else {
-            return false;
-        };
-        matches!(
-            session.client_capabilities().await,
-            Ok(Some(capabilities))
-                if capabilities
-                    .elicitation
-                    .as_ref()
-                    .is_some_and(|elicitation| elicitation.supports_form())
-        )
+            && ctx.client.can_elicit()
     }
 
     /// Ask the user to confirm a call that replaces or removes the notes at
@@ -1166,7 +1215,7 @@ impl CoreToolHandler {
     /// the user would be asked, with a request to split it.
     pub(super) async fn confirm_paths(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         paths: &[String],
         action: impl FnOnce(String) -> String,
     ) -> McpResult<()> {
@@ -1551,39 +1600,44 @@ impl CoreToolHandler {
     /// it, in its message and its `data.path`, as [`Self::polish_error_result`]
     /// does for a tool result. For errors that leave the server some other
     /// way, such as `resources/read`.
-    pub(super) async fn relativize_error(&self, mut error: McpError) -> McpError {
+    pub(super) async fn relativize_error(&self, error: McpError) -> McpError {
         let roots = self.vault_roots().await;
-        error.message = relativize_paths(&error.message, &roots);
-        if let Some(data) = error.context.as_mut().and_then(|ctx| ctx.data.as_mut())
-            && let Some(path) = data.get("path").and_then(serde_json::Value::as_str)
-        {
-            data["path"] = serde_json::json!(relativize_paths(path, &roots));
+        let message = relativize_paths(error.message(), &roots);
+        let data = error.data().cloned().map(|mut data| {
+            if let Some(path) = data.get("path").and_then(serde_json::Value::as_str) {
+                data["path"] = serde_json::json!(relativize_paths(path, &roots));
+            }
+            data
+        });
+        let error = error.with_message(message);
+        match data {
+            Some(data) => error.with_data(data),
+            None => error,
         }
-        error
     }
 
     /// Finish a failed tool result for the model that reads it. A path under
     /// a registered vault is written relative to it, so no absolute server
     /// path leaves the server, and a note that was not found gets up to
     /// three close matches from the call's vault. Other results pass through.
-    async fn polish_error_result(&self, mut result: ToolResult) -> ToolResult {
-        if result.is_error != Some(true) {
+    async fn polish_error_result(&self, mut result: neutral::CallToolResult) -> neutral::CallToolResult {
+        if !result.is_error {
             return result;
         }
         let roots = self.vault_roots().await;
         for content in &mut result.content {
-            if let Content::Text(text) = content {
-                text.text = plain_type_names(&relativize_paths(&text.text, &roots));
+            if let neutral::Content::Text { text, .. } = content {
+                *text = plain_type_names(&relativize_paths(text, &roots));
             }
         }
 
-        let Some(data) = result
-            .meta
-            .as_mut()
-            .and_then(|meta| meta.get_mut(turbomcp_core::meta_keys::ERROR_DATA))
-        else {
+        let Some(data) = result.meta.get_mut(turbomcp::meta::keys::ERROR_DATA) else {
             return result;
         };
+        // A not-found error names what was missing as its `uri` too.
+        if let Some(uri) = data.get("uri").and_then(serde_json::Value::as_str) {
+            data["uri"] = serde_json::json!(relativize_paths(uri, &roots));
+        }
         let Some(path) = data
             .get("path")
             .and_then(serde_json::Value::as_str)
@@ -1600,8 +1654,8 @@ impl CoreToolHandler {
             return result;
         }
         data["suggestions"] = serde_json::json!(suggestions);
-        if let Some(Content::Text(text)) = result.content.first_mut() {
-            text.text = format!("{}. Did you mean: {}?", text.text, suggestions.join(", "));
+        if let Some(neutral::Content::Text { text, .. }) = result.content.first_mut() {
+            *text = format!("{text}. Did you mean: {}?", suggestions.join(", "));
         }
         result
     }
@@ -1611,17 +1665,17 @@ impl CoreToolHandler {
     /// pretty-printed text copy for clients that read only the text; the
     /// indentation is a third or more of that copy's tokens and tells a
     /// model nothing. `structuredContent` is left exactly as it was.
-    fn compact_json_text(mut result: ToolResult) -> ToolResult {
-        if result.is_error == Some(true) {
+    fn compact_json_text(mut result: neutral::CallToolResult) -> neutral::CallToolResult {
+        if result.is_error {
             return result;
         }
         let Some(structured) = result.structured_content.as_ref() else {
             return result;
         };
-        if let [Content::Text(text)] = result.content.as_mut_slice()
+        if let [neutral::Content::Text { text, .. }] = result.content.as_mut_slice()
             && let Ok(compact) = serde_json::to_string(structured)
         {
-            text.text = compact;
+            *text = compact;
         }
         result
     }
@@ -1734,7 +1788,7 @@ impl CoreToolHandler {
             {
                 self.resource_hub.forget(vault_name);
             }
-            return Err(McpError::unavailable(format!(
+            return Err(unavailable(format!(
                 "The vault '{vault_name}' was removed or registered again while it was being \
                  opened. Call list_vaults to see the vaults there are now"
             )));
@@ -1959,8 +2013,8 @@ impl CoreToolHandler {
             .get_vault_config(vault_name)
             .await
             .map_err(|e| {
-                McpError::new(
-                    turbomcp_core::error::ErrorKind::ResourceNotFound,
+                not_found(
+                    vault_name,
                     format!("no vault named {vault_name:?}: {e}. Use list_vaults to see the names"),
                 )
             })
@@ -2010,7 +2064,7 @@ impl CoreToolHandler {
         }
         let vault_name = self.multi_vault_mgr.get_active_vault().await;
         if vault_name.is_empty() {
-            return Err(McpError::unavailable(
+            return Err(unavailable(
                 "No active vault. Call list_vaults and then set_active_vault, or add_vault to \
                  register one"
                     .to_string(),

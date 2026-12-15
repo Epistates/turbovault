@@ -51,7 +51,7 @@ impl ExportProvider {
     #[tool(
         description = "One report about the vault as a single JSON or CSV document in `content`, to save or hand to another tool. `health`: link-health score, counts, broken links and orphans. `broken_links`: every broken link. `stats`: note, link, orphan and word counts and averages. `analysis`: health, statistics, links and clusters together, the largest. To act on findings, vault_health and graph_report return them as data.",
         title = "Export Report",
-        tags = ["read", "export"],
+        tags("read", "export"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -60,11 +60,11 @@ impl ExportProvider {
     )]
     async fn export(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         #[description("Which report: `health`, `broken_links`, `stats` or `analysis`.")]
         report: ExportReport,
         #[description("`json` or `csv`.")] format: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = ExportTools::new(manager);
         let mut stages = Stages::new(ctx, 1);
@@ -87,6 +87,6 @@ impl ExportProvider {
             },
         )
         .with_meta("format", serde_json::json!(format))
-        .to_json()
+        .to_output()
     }
 }

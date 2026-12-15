@@ -9,22 +9,22 @@
 //! URI percent-escaped (RFC 6570 reserved expansion).
 //!
 //! The listing is a snapshot kept current by the vault change listener, the
-//! one every write and every freshness sweep reports through, since
-//! `resources/list` is answered synchronously. The same report drives the
-//! notifications: `notifications/resources/updated` to each session that
-//! subscribed to a note that changed, and `notifications/resources/list_changed`
-//! to each session that has listed resources when a note appears or goes.
-//! The SDK keeps no subscription registry, so this does; sessions are held
-//! weakly and a closed one is dropped the first time it cannot be reached.
+//! one every write and every freshness sweep reports through. The same report
+//! drives the notifications, sent through TurboMCP's [`ServerNotifier`]:
+//! `notifications/resources/updated` for a note someone subscribed to, and
+//! `notifications/resources/list_changed` when a note appears or goes.
+//! TurboMCP keeps the subscriptions and coalesces bursts of `list_changed`;
+//! the hub counts who watches which note only to know which vaults to keep
+//! fresh for edits made outside TurboVault.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use turbomcp::ServerNotifier;
+use turbomcp::neutral::{ReadResourceResult, Resource, ResourceTemplate};
 use turbomcp::prelude::*;
-use turbomcp_core::session::McpSession;
 
 /// The scheme and kind every note URI starts with.
 pub(crate) const NOTE_URI_PREFIX: &str = "obsidian://note/";
@@ -54,10 +54,6 @@ const PATH_ESCAPES: &AsciiSet = &CONTROLS
 /// A vault name is one URI segment, so its `/` is escaped too.
 const SEGMENT_ESCAPES: &AsciiSet = &PATH_ESCAPES.add(b'/');
 
-/// How long a burst of added or removed notes is gathered into one
-/// `list_changed`, so a batch write or a `git pull` is one notification.
-const LIST_CHANGED_DELAY: Duration = Duration::from_millis(250);
-
 /// How often a vault someone subscribed to is checked for edits made outside
 /// TurboVault. The freshness gate debounces on its own, so this only bounds
 /// how late an external edit's notification can be.
@@ -84,36 +80,25 @@ pub(crate) fn parse_note_uri(uri: &str) -> Option<(String, String)> {
 
 /// The resource template for notes.
 pub(crate) fn note_template() -> ResourceTemplate {
-    let mut template = ResourceTemplate::new(NOTE_URI_TEMPLATE, "note").with_description(
-        "A note in a registered vault, as markdown: `vault` is the vault's name (list_vaults), \
-         `path` the note's vault-relative path, such as `projects/Plan.md`. Subscribe to be told \
-         when it changes, by TurboVault or by any other editor.",
-    );
-    template.mime_type = Some("text/markdown".to_string());
-    template.title = Some("Vault note".to_string());
-    template
+    ResourceTemplate::new(NOTE_URI_TEMPLATE, "note")
+        .with_description(
+            "A note in a registered vault, as markdown: `vault` is the vault's name (list_vaults), \
+             `path` the note's vault-relative path, such as `projects/Plan.md`. Subscribe to be \
+             told when it changes, by TurboVault or by any other editor.",
+        )
+        .with_mime_type("text/markdown")
+        .with_title("Vault note")
 }
 
-type SessionKey = usize;
-
-fn session_key(session: &Arc<dyn McpSession>) -> SessionKey {
-    Arc::as_ptr(session).cast::<()>() as usize
-}
-
-/// Sessions by identity, held weakly so a closed one can go.
-type Sessions = HashMap<SessionKey, Weak<dyn McpSession>>;
-
-/// Every note published as a resource, and who wants to hear about them.
+/// Every note published as a resource, and how many watch each one.
 #[derive(Default)]
 pub(crate) struct ResourceHub {
     /// Vault name to its notes' vault-relative paths.
     notes: RwLock<BTreeMap<String, BTreeSet<String>>>,
-    /// Note URI to the sessions subscribed to it.
-    subscriptions: Mutex<HashMap<String, Sessions>>,
-    /// Sessions that listed resources, and so may want `list_changed`.
-    listeners: Mutex<Sessions>,
-    /// A `list_changed` is already on its way.
-    list_changed_pending: AtomicBool,
+    /// Note URI to how many subscribers watch it.
+    watched: Mutex<HashMap<String, usize>>,
+    /// Where notifications go, once the server is built.
+    notifier: OnceLock<ServerNotifier>,
 }
 
 impl ResourceHub {
@@ -191,7 +176,7 @@ impl ResourceHub {
     }
 
     /// Publish `vault`'s notes, replacing whatever was listed for it.
-    pub(crate) fn seed(self: &Arc<Self>, vault: &str, paths: impl IntoIterator<Item = String>) {
+    pub(crate) fn seed(&self, vault: &str, paths: impl IntoIterator<Item = String>) {
         let paths: BTreeSet<String> = paths.into_iter().collect();
         let changed = {
             let mut notes = self.notes.write().unwrap_or_else(PoisonError::into_inner);
@@ -203,7 +188,7 @@ impl ResourceHub {
     }
 
     /// Stop publishing `vault`'s notes, as when it is removed.
-    pub(crate) fn forget(self: &Arc<Self>, vault: &str) {
+    pub(crate) fn forget(&self, vault: &str) {
         let removed = self
             .notes
             .write()
@@ -217,9 +202,9 @@ impl ResourceHub {
 
     /// Apply a change report from `vault`'s change listener: each
     /// `(path, present)` is a note that changed and whether it exists now.
-    /// Tells each subscriber of a changed note, and every session that listed
-    /// resources when a note came or went.
-    pub(crate) fn apply(self: &Arc<Self>, vault: &str, changed: &[(String, bool)]) {
+    /// Tells each subscriber of a changed note, and every client when a note
+    /// came or went.
+    pub(crate) fn apply(&self, vault: &str, changed: &[(String, bool)]) {
         if changed.is_empty() {
             return;
         }
@@ -239,32 +224,15 @@ impl ResourceHub {
             }
         }
 
-        let updated: Vec<(String, Vec<Arc<dyn McpSession>>)> = {
-            let mut subscriptions = self
-                .subscriptions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            changed
-                .iter()
-                .filter_map(|(path, _)| {
-                    let uri = note_uri(vault, path);
-                    let sessions = subscriptions.get_mut(&uri)?;
-                    let live = live_sessions(sessions);
-                    (!live.is_empty()).then_some((uri, live))
-                })
-                .collect()
-        };
-        for (uri, sessions) in updated {
-            for session in sessions {
-                let uri = uri.clone();
-                spawn(async move {
-                    let _ = session
-                        .notify(
-                            "notifications/resources/updated",
-                            serde_json::json!({ "uri": uri }),
-                        )
-                        .await;
-                });
+        if let Some(notifier) = self.notifier.get() {
+            let watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+            for (path, _) in changed {
+                let uri = note_uri(vault, path);
+                if !watched.contains_key(&uri) {
+                    continue;
+                }
+                let notifier = notifier.clone();
+                spawn(async move { notifier.resource_updated(&uri).await });
             }
         }
 
@@ -273,95 +241,50 @@ impl ResourceHub {
         }
     }
 
-    /// Remember that `session` lists resources, so it hears when the list
-    /// changes.
-    pub(crate) fn remember(&self, session: &Arc<dyn McpSession>) {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(session_key(session), Arc::downgrade(session));
+    /// Send notifications through `notifier` from now on. Before this, the
+    /// listing is kept current but nobody is told.
+    pub(crate) fn attach(&self, notifier: ServerNotifier) {
+        let _ = self.notifier.set(notifier);
     }
 
-    /// Subscribe `session` to `uri`.
-    pub(crate) fn subscribe(&self, uri: &str, session: &Arc<dyn McpSession>) {
-        self.remember(session);
-        self.subscriptions
+    /// One more subscriber watches `uri`.
+    pub(crate) fn watch(&self, uri: &str) {
+        *self
+            .watched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(uri.to_string())
-            .or_default()
-            .insert(session_key(session), Arc::downgrade(session));
+            .or_default() += 1;
     }
 
-    /// Cancel `session`'s subscription to `uri`.
-    pub(crate) fn unsubscribe(&self, uri: &str, session: &Arc<dyn McpSession>) {
-        let mut subscriptions = self
-            .subscriptions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(sessions) = subscriptions.get_mut(uri) {
-            sessions.remove(&session_key(session));
-            if sessions.is_empty() {
-                subscriptions.remove(uri);
+    /// One subscriber stopped watching `uri`.
+    pub(crate) fn unwatch(&self, uri: &str) {
+        let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = watched.get_mut(uri) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                watched.remove(uri);
             }
         }
     }
 
-    /// The vaults that have at least one note someone is subscribed to and
-    /// still connected for.
+    /// The vaults that have at least one note someone watches.
     pub(crate) fn subscribed_vaults(&self) -> BTreeSet<String> {
-        let mut subscriptions = self
-            .subscriptions
+        self.watched
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        subscriptions.retain(|_, sessions| !live_sessions(sessions).is_empty());
-        subscriptions
+            .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .filter_map(|uri| parse_note_uri(uri).map(|(vault, _)| vault))
             .collect()
     }
 
-    /// Tell every session that listed resources that the list changed, once
-    /// for a burst of changes: the first change schedules the notification,
-    /// and those that land before it goes out ride along with it.
-    fn announce_list_changed(self: &Arc<Self>) {
-        if self.list_changed_pending.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let hub = Arc::clone(self);
-        let scheduled = spawn(async move {
-            tokio::time::sleep(LIST_CHANGED_DELAY).await;
-            // Cleared before the sessions are read, so a change after this
-            // point schedules a notification of its own.
-            hub.list_changed_pending.store(false, Ordering::Release);
-            let sessions =
-                live_sessions(&mut hub.listeners.lock().unwrap_or_else(PoisonError::into_inner));
-            for session in sessions {
-                let _ = session
-                    .notify(
-                        "notifications/resources/list_changed",
-                        serde_json::json!({}),
-                    )
-                    .await;
-            }
-        });
-        if !scheduled {
-            self.list_changed_pending.store(false, Ordering::Release);
+    /// Tell clients the list of resources changed. TurboMCP gathers a burst
+    /// of these into one notification.
+    fn announce_list_changed(&self) {
+        if let Some(notifier) = self.notifier.get() {
+            notifier.resources_list_changed();
         }
     }
-}
-
-/// The sessions in `sessions` that are still open, dropping the rest.
-fn live_sessions(sessions: &mut Sessions) -> Vec<Arc<dyn McpSession>> {
-    let mut live = Vec::new();
-    sessions.retain(|_, weak| match weak.upgrade() {
-        Some(session) => {
-            live.push(session);
-            true
-        }
-        None => false,
-    });
-    live
 }
 
 /// Run `future` on the current Tokio runtime, if there is one. Notifications
@@ -387,14 +310,6 @@ impl super::CoreToolHandler {
         self.resource_hub.list()
     }
 
-    /// Remember that the client behind `ctx` lists resources, so it is told
-    /// when notes come and go.
-    pub(super) fn remember_resource_listener(&self, ctx: &RequestContext) {
-        if let Some(session) = ctx.session() {
-            self.resource_hub.remember(session);
-        }
-    }
-
     /// The manager for `vault`, building it on first use like the active
     /// vault's.
     pub(super) async fn manager_for_vault(
@@ -412,9 +327,10 @@ impl super::CoreToolHandler {
             .iter()
             .any(|registered| registered.name == vault)
         {
-            return Err(McpError::resource_not_found(format!(
-                "no vault named {vault:?} is registered (list_vaults shows those that are)"
-            )));
+            return Err(super::not_found(
+                vault,
+                format!("no vault named {vault:?} is registered (list_vaults shows those that are)"),
+            ));
         }
         self.activate_vault_manager(vault).await
     }
@@ -422,7 +338,7 @@ impl super::CoreToolHandler {
     /// Read the note `uri` names, as markdown, under the same rules as
     /// read_note: protected folders and `max_file_size` apply, and only notes
     /// are resources.
-    pub(super) async fn read_note_resource(&self, uri: &str) -> McpResult<ResourceResult> {
+    pub(super) async fn read_note_resource(&self, uri: &str) -> McpResult<ReadResourceResult> {
         let (vault, path) = parse_note_uri(uri).ok_or_else(|| McpError::resource_not_found(uri))?;
         if !self.serves_note_resources() || !turbovault_core::is_note(std::path::Path::new(&path)) {
             return Err(McpError::resource_not_found(uri));
@@ -437,38 +353,26 @@ impl super::CoreToolHandler {
             // server's own paths stay on the server.
             Err(error) => return Err(self.relativize_error(super::to_mcp_error(error)).await),
         };
-        Ok(ResourceResult::text(uri, content).with_mime_type("text/markdown"))
+        Ok(ReadResourceResult::text(uri, content).with_default_mime_type("text/markdown"))
     }
 
-    /// Subscribe the client behind `ctx` to `uri`, a note or one of the
-    /// vault's fixed resources (which never change, so it hears nothing).
-    pub(super) async fn subscribe_resource(
-        &self,
-        uri: &str,
-        ctx: &RequestContext,
-    ) -> McpResult<()> {
-        let session = ctx.session().ok_or_else(|| {
-            McpError::capability_not_supported(
-                "resources/subscribe needs a session to send notifications on",
-            )
-        })?;
+    /// A subscriber started watching `uri`, a note or one of the vault's
+    /// fixed resources (which never change, so it hears nothing). Watching a
+    /// note activates its vault, which is what starts the vault's change
+    /// listener, and keeps the vault fresh for edits made elsewhere.
+    pub(super) async fn watch_resource(&self, uri: &str) {
         if let Some((vault, _)) = parse_note_uri(uri) {
-            if !self.serves_note_resources() {
-                return Err(McpError::resource_not_found(uri));
+            if !self.serves_note_resources() || self.manager_for_vault(&vault).await.is_err() {
+                return;
             }
-            // Activating the vault is what starts its change listener.
-            self.manager_for_vault(&vault).await?;
+            self.resource_hub.watch(uri);
+            self.ensure_subscription_sweep();
         }
-        self.resource_hub.subscribe(uri, session);
-        self.ensure_subscription_sweep();
-        Ok(())
     }
 
-    /// Cancel the subscription of the client behind `ctx` to `uri`.
-    pub(super) fn unsubscribe_resource(&self, uri: &str, ctx: &RequestContext) {
-        if let Some(session) = ctx.session() {
-            self.resource_hub.unsubscribe(uri, session);
-        }
+    /// A subscriber stopped watching `uri`.
+    pub(super) fn unwatch_resource(&self, uri: &str) {
+        self.resource_hub.unwatch(uri);
     }
 
     /// Keep the vaults someone is subscribed to fresh, so an edit made in

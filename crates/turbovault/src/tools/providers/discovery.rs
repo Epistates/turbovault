@@ -137,7 +137,7 @@ impl DiscoveryProvider {
     #[tool(
         description = "Find notes, best match first (BM25). `query` words are matched in each note's names (title, file name, aliases), text, tags and property values, in any letter case and whatever their endings (`plans` finds `plan`), and the note named for them ranks first. Narrow with `tags`, `paths`, `exclude_paths` and `frontmatter_filters`, or give only filters to list every note they match, in path order. With `related_to` instead, find the notes that share the most distinctive words with that note. Each result has the passage that matched (`snippet`), the `line` it starts on and the `heading` it is under; `meta.pagination.total` counts every match. A plain query that matches nothing is retried with words one typo away, and a warning names them. For conditions or aggregates over frontmatter use query_frontmatter_sql; to rank notes by shared wording, find_similar.",
         title = "Search Notes",
-        tags = ["read", "search"],
+        tags("read", "search"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -182,7 +182,7 @@ impl DiscoveryProvider {
             "`detailed` (default) or `concise`. Concise leaves out each result's `preview`, `outgoing_links`, `word_count` and `char_count`, keeping the path, title, score, snippet, line, heading, tags and backlink count."
         )]
         response_format: Option<ResponseFormat>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let engine = self.get_search_engine(&vault_name, &manager).await?;
         let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS)?;
@@ -246,7 +246,7 @@ impl DiscoveryProvider {
         }
         response
             .with_next_steps(&["read_note", "find_similar"])
-            .to_json()
+            .to_output()
     }
 
     // ==================== SQL Frontmatter Queries (feature = "sql") ====================
@@ -255,14 +255,14 @@ impl DiscoveryProvider {
     #[tool(
         description = "Describe the frontmatter across all notes as SQL columns: each key's name, type, how many notes have it, and whether it can be empty. Call it before query_frontmatter_sql to learn what columns exist.",
         title = "Inspect Frontmatter",
-        tags = ["read", "frontmatter"],
+        tags("read", "frontmatter"),
         read_only = true,
         destructive = false,
         idempotent = true,
         open_world = false,
         output_schema = StandardResponse<FrontmatterInspection>,
     )]
-    async fn inspect_frontmatter(&self) -> McpResult<serde_json::Value> {
+    async fn inspect_frontmatter(&self) -> McpResult<ToolOutput> {
         #[cfg(feature = "sql")]
         {
             let (vault_name, manager) = self.get_vault_pair().await?;
@@ -272,11 +272,11 @@ impl DiscoveryProvider {
             let response = StandardResponse::new(vault_name, "inspect_frontmatter", result)
                 .with_next_step("query_frontmatter_sql");
 
-            response.to_json()
+            response.to_output()
         }
         #[cfg(not(feature = "sql"))]
         {
-            Err(McpError::unavailable(
+            Err(unavailable(
                 "SQL feature not enabled. Rebuild TurboVault with: cargo build --features sql"
                     .to_string(),
             ))
@@ -287,7 +287,7 @@ impl DiscoveryProvider {
     #[tool(
         description = "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Each call runs one SELECT, or SHOW COLUMNS FROM a table; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
         title = "Query Frontmatter with SQL",
-        tags = ["read", "frontmatter", "sql"],
+        tags("read", "frontmatter", "sql"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -300,7 +300,7 @@ impl DiscoveryProvider {
             "One SQL SELECT, such as `SELECT path, status FROM files WHERE status = 'draft' ORDER BY path`. Quote frontmatter keys with spaces or dashes in double quotes."
         )]
         sql: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         #[cfg(feature = "sql")]
         {
             let (vault_name, manager) = self.get_vault_pair().await?;
@@ -310,12 +310,12 @@ impl DiscoveryProvider {
             let response = StandardResponse::new(vault_name, "query_frontmatter_sql", result)
                 .with_next_steps(&["inspect_frontmatter", "read_note"]);
 
-            response.to_json()
+            response.to_output()
         }
         #[cfg(not(feature = "sql"))]
         {
             let _ = sql;
-            Err(McpError::unavailable(
+            Err(unavailable(
                 "SQL feature not enabled. Rebuild TurboVault with: cargo build --features sql"
                     .to_string(),
             ))
