@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-14
+
 5.0 makes every write say what it did and refuse what it can't do safely: each tool result lists the writes it landed, plain-folder writes keep their undo data before they change a file, a Git commit that landed is reported as landed, and moves and batches check links before they write. Some refusals are new, and each is under Changed with what to do instead. The fields 4.2 deprecated are removed, and the Rust types these changes extend are marked `#[non_exhaustive]` so later additions don't break callers again; Removed and Changed list each break with how to update. Every crate moves to 5.0.0 with the workspace, turbovault-vector and turbovault-plugin-vector move to 0.2.1, and turbovault-plugin-api moves to 0.1.1.
 
 ### Added
