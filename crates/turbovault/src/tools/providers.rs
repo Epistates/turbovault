@@ -302,6 +302,13 @@ fn strip_schema_annotations(schema: &mut serde_json::Value) {
     }
 }
 
+/// The vault a tool call settled on in its first round, carried to the
+/// rounds after it in the call's sealed request state.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PinnedVault {
+    vault: String,
+}
+
 /// A plugin's catalog in its own local names, validated when it is built.
 #[cfg(feature = "plugin-api")]
 struct PluginProviderAdapter {
@@ -1562,12 +1569,26 @@ impl ObsidianMcpServer {
         // the whole call, a `set_active_vault` landing midway (while the user
         // is asked to confirm a delete, say) can't move the rest of the call
         // to another vault. The tool itself never sees the argument.
+        //
+        // A call that asks the user something runs again from the top once
+        // they answer, on a revision where the client carries the answer
+        // back (2026-07-28). The active vault may have changed by then, so
+        // the vault the first round settled on travels with the call, sealed
+        // into its request state, and the later rounds work on that one.
         let mut params = params.clone();
         let pinned_vault = if self.vault_scoped.contains(name) {
             match params.arguments.remove("vault") {
                 None | Some(serde_json::Value::Null) => {
-                    Some(self.core.multi_vault().get_active_vault().await)
-                        .filter(|active| !active.is_empty())
+                    match ctx.client.load_state::<PinnedVault>() {
+                        Ok(Some(PinnedVault { vault })) => {
+                            match self.core.registered_vault(&vault).await {
+                                Ok(vault) => Some(vault),
+                                Err(error) => return Ok(super::error_result(&error)),
+                            }
+                        }
+                        _ => Some(self.core.multi_vault().get_active_vault().await)
+                            .filter(|active| !active.is_empty()),
+                    }
                 }
                 // A vault that isn't registered is the call's mistake, and
                 // answered as the tool's error, like any other bad argument.
@@ -1590,6 +1611,13 @@ impl ObsidianMcpServer {
         } else {
             None
         };
+        if let Some(vault) = &pinned_vault {
+            // Only a round that goes on to ask the client anything sends
+            // this anywhere.
+            let _ = ctx.client.store_state(&PinnedVault {
+                vault: vault.clone(),
+            });
+        }
         let call = async {
             let call = async {
                 #[cfg(feature = "plugin-api")]
