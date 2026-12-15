@@ -991,20 +991,18 @@ fn git_err_to_core(e: turbovault_git::Error) -> Error {
 }
 
 /// The error for a change that failed to publish. A delete whose file is
-/// gone is a missing file. A write or move keeps the I/O error with its
-/// path: there a not-found means a folder on the way couldn't be used (a
-/// file in place of a folder, which Windows reports as a missing path and
-/// Unix as not a directory), not that the note is missing.
+/// gone is a missing file. A write or move keeps the plain I/O error, as
+/// 4.2 did and as a folder that can't be made reports it: there a not-found
+/// means a folder on the way couldn't be used (a file in place of a folder,
+/// which Windows reports as a missing path and Unix as not a directory),
+/// not that the note is missing.
 fn publish_error(change: &Change, path: &str, e: std::io::Error) -> Error {
     match (change, e.kind()) {
         (_, std::io::ErrorKind::AlreadyExists) => Error::concurrency_error(format!(
             "File changed during write at '{path}'. Read again."
         )),
         (Change::Remove { .. }, _) => Error::io_at(path, e),
-        _ => Error::IoAt {
-            path: path.into(),
-            source: e,
-        },
+        _ => Error::io(e),
     }
 }
 
@@ -1020,9 +1018,7 @@ mod tests {
         };
         let error = super::publish_error(&write, "blocker.md/child.md", windows_style());
         assert!(
-            error
-                .to_string()
-                .starts_with("I/O error on blocker.md/child.md:"),
+            matches!(error, Error::Io(_)) && error.to_string().starts_with("I/O error:"),
             "{error}"
         );
         let delete = Change::Remove {
