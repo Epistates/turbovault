@@ -1410,13 +1410,11 @@ impl WithResources for ObsidianMcpServer {
         if uri.starts_with(note_resources::NOTE_URI_PREFIX) {
             return self.core.read_note_resource(uri).await;
         }
-        if self.resources.iter().any(|resource| resource.uri == uri) {
-            return WithResources::read_resource(&self.composite, ctx, params).await;
-        }
-        // Not enumerated. A plugin owns its whole URI scheme, so a URI
-        // expanded from one of its templates reaches it even though no
-        // listing named it; otherwise a template could be advertised and
-        // never read.
+        // A plugin owns its whole URI scheme: the resources it listed, and a
+        // URI expanded from one of its templates though no listing named it,
+        // or a template could be advertised and never read. Its listed
+        // resources are in `self.resources` too, so this comes first; no
+        // plugin may mount on a scheme the vault publishes under.
         #[cfg(feature = "plugin-api")]
         if let Some(plugin) = self.plugin_owning_scheme(uri) {
             let local = uri
@@ -1434,6 +1432,9 @@ impl WithResources for ObsidianMcpServer {
             .await
             .map(|result| publish_contents(id, result))
             .map_err(|error| plugin_resource_error(uri, error));
+        }
+        if self.resources.iter().any(|resource| resource.uri == uri) {
+            return WithResources::read_resource(&self.composite, ctx, params).await;
         }
         Err(McpError::resource_not_found(uri))
     }
