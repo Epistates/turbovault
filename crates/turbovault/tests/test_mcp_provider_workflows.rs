@@ -8,24 +8,22 @@ mod output_schema;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 
-fn ctx() -> RequestContext {
-    RequestContext::new()
-}
+mod mcp_session;
+use mcp_session::Direct;
 
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments, &ctx())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("public MCP tool {name:?} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "public MCP tool {name:?} returned an error: {}",
         result
-            .first_text()
-            .unwrap_or("tool returned an error without text")
+            .text_content()
+            .unwrap_or_else(|| "tool returned an error without text".to_string())
     );
     let structured = result
         .structured_content
@@ -35,10 +33,10 @@ async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value
 }
 
 async fn call_error(server: &ObsidianMcpServer, name: &str, arguments: Value) -> String {
-    match server.call_tool(name, arguments, &ctx()).await {
-        Ok(result) if result.is_error() => result
-            .first_text()
-            .unwrap_or("tool returned an error without text")
+    match server.call(name, arguments).await {
+        Ok(result) if result.is_error => result
+            .text_content()
+            .unwrap_or_else(|| "tool returned an error without text".to_string())
             .to_string(),
         Ok(result) => panic!(
             "public MCP tool {name:?} unexpectedly succeeded: {:?}",

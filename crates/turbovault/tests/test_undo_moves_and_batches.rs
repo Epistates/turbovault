@@ -5,20 +5,19 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, WriteBackend};
+
+mod mcp_session;
+use mcp_session::Direct;
 
 async fn call_raw(
     server: &ObsidianMcpServer,
     name: &str,
     arguments: Value,
 ) -> Result<Value, String> {
-    match server
-        .call_tool(name, arguments, &RequestContext::new())
-        .await
-    {
-        Ok(result) if result.is_error() => Err(result.first_text().unwrap_or_default().to_string()),
+    match server.call(name, arguments).await {
+        Ok(result) if result.is_error => Err(result.text_content().unwrap_or_default()),
         Ok(result) => Ok(result.structured_content.unwrap_or(Value::Null)),
         Err(error) => Err(error.to_string()),
     }
@@ -273,19 +272,15 @@ async fn an_undo_that_stops_partway_reports_what_landed() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let result = server
-        .call_tool(
-            "rollback_note",
-            json!({"transaction_id": transaction}),
-            &RequestContext::new(),
-        )
+        .call("rollback_note", json!({"transaction_id": transaction}))
         .await
         .unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(result.is_error(), "{result:?}");
-    let text = result.first_text().unwrap_or_default().to_string();
+    assert!(result.is_error, "{result:?}");
+    let text = result.text_content().unwrap_or_default();
     assert!(text.contains("landed before the error"), "{text}");
-    let receipts = &result.meta.as_ref().expect("receipts in _meta")["io.turbovault/writes"];
+    let receipts = &result.meta["io.turbovault/writes"];
     assert_eq!(receipts[0]["changed_paths"], 1, "{receipts}");
     assert_eq!(receipts[0]["partial"], true, "{receipts}");
     assert_eq!(read(&dir, "Second.md"), None);

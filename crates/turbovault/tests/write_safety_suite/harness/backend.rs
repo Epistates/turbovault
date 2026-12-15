@@ -20,7 +20,6 @@ use std::path::Path;
 use std::sync::{Arc, Once};
 
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{ServerConfig, VaultConfig, WriteBackend};
 use turbovault_tools::{BatchOperation, BatchTools};
@@ -29,6 +28,8 @@ use turbovault_vault::VaultManager;
 use super::outcome::{Observed, ObservedError};
 use super::precondition::Precondition;
 use super::state::{GitState, Oids};
+
+use crate::mcp_session::Direct;
 
 /// Commit subject / message threaded to every op (the matrix never asserts it).
 pub const MSG: &str = "wss";
@@ -383,12 +384,11 @@ impl WireWorld {
     /// the same `list_tools()` output the golden `providers/tool_catalog.json`
     /// pins. `None` == the server declares no such tool.
     pub fn declared_params(&self, tool: &str) -> Option<std::collections::BTreeSet<String>> {
-        let listed = self.server.list_tools();
+        let listed = self.server.catalog();
         let found = listed.iter().find(|t| t.name == tool)?;
-        let schema = serde_json::to_value(found).ok()?;
         Some(
-            schema
-                .get("inputSchema")?
+            found
+                .input_schema
                 .get("properties")?
                 .as_object()?
                 .keys()
@@ -430,13 +430,9 @@ impl WireWorld {
     ) -> Result<(), ObservedError> {
         self.assert_declared(tool, &params);
         self.ensure_active().await;
-        match self
-            .server
-            .call_tool(tool, params, &RequestContext::new())
-            .await
-        {
-            Ok(result) if !result.is_error() => Ok(()),
-            Ok(result) => Err(classify_wire(result.first_text())),
+        match self.server.call(tool, params).await {
+            Ok(result) if !result.is_error => Ok(()),
+            Ok(result) => Err(classify_wire(result.text_content().as_deref())),
             Err(e) => Err(classify_wire(Some(&e.to_string()))),
         }
     }

@@ -8,9 +8,13 @@
 //! backends must refuse — the git substrate never passes through
 //! `VaultManager::resolve_path`, so it needs its own coverage.
 
-use turbomcp::prelude::*;
+use turbomcp::McpResult;
+use turbomcp::neutral::CallToolResult;
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, VaultGitConfig, WriteBackend};
+
+mod mcp_session;
+use mcp_session::Direct;
 
 const PROTECTED_PATHS: [&str; 3] = [
     ".obsidian/plugins/tasks/main.js",
@@ -18,9 +22,9 @@ const PROTECTED_PATHS: [&str; 3] = [
     ".turbovault/audit/operations.jsonl",
 ];
 
-fn is_error(result: &McpResult<ToolResult>) -> bool {
+fn is_error(result: &McpResult<CallToolResult>) -> bool {
     match result {
-        Ok(tool_result) => tool_result.is_error.unwrap_or(false),
+        Ok(tool_result) => tool_result.is_error,
         Err(_) => true,
     }
 }
@@ -83,14 +87,11 @@ async fn git_server() -> (tempfile::TempDir, ObsidianMcpServer) {
 }
 
 async fn assert_protected(temp: &tempfile::TempDir, server: &ObsidianMcpServer, backend: &str) {
-    let ctx = RequestContext::new();
-
     for path in PROTECTED_PATHS {
         let write = server
-            .call_tool(
+            .call(
                 "write_note",
                 serde_json::json!({"path": path, "content": "payload"}),
-                &ctx,
             )
             .await;
         assert!(
@@ -103,7 +104,7 @@ async fn assert_protected(temp: &tempfile::TempDir, server: &ObsidianMcpServer, 
         );
 
         let read = server
-            .call_tool("read_note", serde_json::json!({"path": path}), &ctx)
+            .call("read_note", serde_json::json!({"path": path}))
             .await;
         assert!(
             is_error(&read),
@@ -113,13 +114,12 @@ async fn assert_protected(temp: &tempfile::TempDir, server: &ObsidianMcpServer, 
 
     // The policy must not swallow ordinary notes.
     let allowed = server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({
                 "path": "notes/ordinary.md",
                 "content": "# Ordinary",
             }),
-            &ctx,
         )
         .await;
     assert!(
@@ -153,12 +153,10 @@ async fn existing_obsidian_config_is_not_readable_as_a_note() {
     )
     .expect("config file");
 
-    let ctx = RequestContext::new();
     let read = server
-        .call_tool(
+        .call(
             "read_note",
             serde_json::json!({"path": ".obsidian/plugins/tasks/data.json"}),
-            &ctx,
         )
         .await;
     assert!(is_error(&read), "config read should be refused: {read:?}");
@@ -169,13 +167,8 @@ async fn existing_obsidian_config_is_not_readable_as_a_note() {
 #[tokio::test]
 async fn vault_boundary_still_holds() {
     let (_temp, server) = legacy_server().await;
-    let ctx = RequestContext::new();
     let read = server
-        .call_tool(
-            "read_note",
-            serde_json::json!({"path": "../outside.md"}),
-            &ctx,
-        )
+        .call("read_note", serde_json::json!({"path": "../outside.md"}))
         .await;
     assert!(is_error(&read), "traversal should be refused: {read:?}");
 }

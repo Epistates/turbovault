@@ -11,18 +11,22 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("tool {name:?} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "tool {name:?} returned an error: {}",
-        result.first_text().unwrap_or("no text")
+        result
+            .text_content()
+            .unwrap_or_else(|| "no text".to_string())
     );
     result
         .structured_content

@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 use turbomcp::client::{
-    Client, ClientBuilder, ClientResult, ElicitationHandler, HandlerContext, NotificationHandler,
+    Client, ClientBuilder, ClientResult, ConnectMode, ElicitationHandler, HandlerContext,
+    NotificationHandler,
 };
 use turbomcp::neutral::{
     self, CallToolResult, CompleteParams, CompleteResult, GetPromptResult, ListParams, Prompt,
@@ -32,10 +33,16 @@ use turbomcp::{
 };
 use turbovault::ObsidianMcpServer;
 
-/// The context a direct call runs in: a client on 2025-11-25 that can't be
+/// The context a direct call runs in: a request of its own, with an id as
+/// every dispatched request has, from a client on 2025-11-25 that can't be
 /// asked anything.
 pub fn context() -> RequestContext {
-    RequestContext::new(ProtocolVersion::V2025_11_25)
+    static NEXT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    let mut ctx = RequestContext::new(ProtocolVersion::V2025_11_25);
+    ctx.request_id = Some(turbomcp::RequestId::from(
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
+    ctx
 }
 
 /// `arguments` as a JSON object; anything else is an empty one.
@@ -97,13 +104,10 @@ impl Direct for ObsidianMcpServer {
         let mut resources = Vec::new();
         let mut params = ListParams::new();
         loop {
-            let page = WithResources::list_resources(
-                self,
-                &ListResourcesContext::new(context()),
-                params,
-            )
-            .await
-            .expect("resources/list");
+            let page =
+                WithResources::list_resources(self, &ListResourcesContext::new(context()), params)
+                    .await
+                    .expect("resources/list");
             resources.extend(page.resources);
             match page.next_cursor {
                 Some(cursor) => params = ListParams::with_cursor(cursor),
@@ -152,7 +156,7 @@ impl Direct for ObsidianMcpServer {
 }
 
 /// What a client session saw and how it answers. See the module docs.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct RecordingSession {
     /// `(method, params)` of every notification, in order.
     pub notifications: Mutex<Vec<(String, Value)>>,
@@ -162,6 +166,19 @@ pub struct RecordingSession {
     pub elicits: bool,
     /// The answer to an `elicitation/create` request.
     pub elicitation_reply: Mutex<Option<Value>>,
+    /// Run once, while the first question is in front of the user, before
+    /// it is answered: what another client does meanwhile.
+    pub meanwhile: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+impl std::fmt::Debug for RecordingSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingSession")
+            .field("notifications", &self.notifications)
+            .field("requests", &self.requests)
+            .field("elicits", &self.elicits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RecordingSession {
@@ -181,6 +198,28 @@ impl RecordingSession {
         })
     }
 
+    /// Like [`Self::eliciting`], doing `meanwhile` before it answers the
+    /// first question.
+    pub fn eliciting_after(
+        reply: Value,
+        meanwhile: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Arc<Self> {
+        let session = Self::eliciting(reply);
+        *session.meanwhile.lock().unwrap() = Some(Box::pin(meanwhile));
+        session
+    }
+
+    /// The messages of the questions the user was asked, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "elicitation/create")
+            .map(|(_, params)| params["message"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
     /// Connect this session to `server`, built as it is.
     pub async fn connect(self: &Arc<Self>, server: &ObsidianMcpServer) -> Client {
         let builder = server.clone().into_server();
@@ -194,8 +233,29 @@ impl RecordingSession {
         server: &ObsidianMcpServer,
         builder: ServerBuilder<ObsidianMcpServer>,
     ) -> Client {
+        self.connect_as(server, builder, ConnectMode::Auto).await
+    }
+
+    /// Connect this session to `server`, built by `builder`, on a stateful
+    /// revision (2025-11-25), where a client subscribes to a resource.
+    pub async fn connect_stateful_to(
+        self: &Arc<Self>,
+        server: &ObsidianMcpServer,
+        builder: ServerBuilder<ObsidianMcpServer>,
+    ) -> Client {
+        self.connect_as(server, builder, ConnectMode::Stateful)
+            .await
+    }
+
+    async fn connect_as(
+        self: &Arc<Self>,
+        server: &ObsidianMcpServer,
+        builder: ServerBuilder<ObsidianMcpServer>,
+        mode: ConnectMode,
+    ) -> Client {
         let runtime = server.runtime(builder);
         let mut client = ClientBuilder::new("turbovault-tests", "1.0.0")
+            .with_connect_mode(mode)
             .with_notifications(Recorder(Arc::clone(self)));
         if self.elicits {
             client = client.with_elicitation(Recorder(Arc::clone(self)));
@@ -262,6 +322,10 @@ impl ElicitationHandler for Recorder {
             "elicitation/create".to_string(),
             serde_json::json!({ "message": request.message }),
         ));
+        let meanwhile = self.0.meanwhile.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
         let reply = self
             .0
             .elicitation_reply

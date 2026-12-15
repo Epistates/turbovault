@@ -8,32 +8,31 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, WriteBackend};
 
+mod mcp_session;
+use mcp_session::Direct;
+
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments.clone(), &RequestContext::new())
+        .call(name, arguments.clone())
         .await
         .unwrap_or_else(|error| panic!("{name} {arguments} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "{name} {arguments}: {:?}",
-        result.first_text()
+        result.text_content()
     );
     result.structured_content.unwrap_or(Value::Null)
 }
 
 /// The error text of a call that must fail.
 async fn call_error(server: &ObsidianMcpServer, name: &str, arguments: Value) -> String {
-    match server
-        .call_tool(name, arguments.clone(), &RequestContext::new())
-        .await
-    {
+    match server.call(name, arguments.clone()).await {
         Ok(result) => {
-            assert!(result.is_error(), "{name} {arguments} succeeded");
-            result.first_text().unwrap_or_default().to_string()
+            assert!(result.is_error, "{name} {arguments} succeeded");
+            result.text_content().unwrap_or_default()
         }
         Err(error) => error.to_string(),
     }

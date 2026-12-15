@@ -6,32 +6,18 @@
 //! Each test drives the real binary over stdio, with the registry in a temp
 //! directory.
 
-use std::collections::HashMap;
+mod child_server;
+
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
-use turbomcp_client::Client;
-use turbomcp_transport::child_process::{ChildProcessConfig, ChildProcessTransport};
 
-fn child_config(args: Vec<String>, cache_home: &Path) -> ChildProcessConfig {
-    ChildProcessConfig {
-        command: env!("CARGO_BIN_EXE_turbovault").to_string(),
-        args,
-        // The registry goes to a temp directory, never the real one.
-        environment: Some(vec![(
-            "XDG_CACHE_HOME".to_string(),
-            cache_home.display().to_string(),
-        )]),
-        kill_on_drop: true,
-        ..Default::default()
-    }
-}
+use child_server::{ChildServer, call, call_raw};
 
-async fn start_with(args: Vec<String>, cache_home: &Path) -> Client<ChildProcessTransport> {
-    let client = Client::new(ChildProcessTransport::new(child_config(args, cache_home)));
-    client.initialize().await.expect("initialize over stdio");
-    client
+async fn start_with(args: Vec<String>, cache_home: &Path) -> ChildServer {
+    // The registry goes to a temp directory, never the real one.
+    child_server::spawn(&args, cache_home).await
 }
 
 /// Run the binary with `args` and stdin closed, and return what it printed
@@ -56,35 +42,12 @@ fn config_file(yaml: &str) -> (TempDir, Vec<String>) {
     (dir, args)
 }
 
-async fn start(vault: &Path, cache_home: &Path) -> Client<ChildProcessTransport> {
+async fn start(vault: &Path, cache_home: &Path) -> ChildServer {
     start_with(
         vec!["--vault".to_string(), vault.display().to_string()],
         cache_home,
     )
     .await
-}
-
-fn arguments(args: Value) -> HashMap<String, Value> {
-    match args {
-        Value::Object(map) => map.into_iter().collect(),
-        _ => HashMap::new(),
-    }
-}
-
-/// The tool's result as JSON, error or not.
-async fn call_raw(client: &Client<ChildProcessTransport>, name: &str, args: Value) -> Value {
-    let result = client
-        .call_tool(name, Some(arguments(args)), None)
-        .await
-        .unwrap_or_else(|e| panic!("{name} failed: {e}"));
-    serde_json::to_value(&result).unwrap()
-}
-
-/// The tool's structured result; panics on a tool error.
-async fn call(client: &Client<ChildProcessTransport>, name: &str, args: Value) -> Value {
-    let value = call_raw(client, name, args).await;
-    assert_ne!(value["isError"], json!(true), "{name} errored: {value}");
-    value["structuredContent"].clone()
 }
 
 /// A restart with `--vault` pointing at another folder works on that folder,
@@ -152,8 +115,9 @@ async fn a_config_file_change_to_a_saved_vault_takes_effect() {
         "write_note",
         json!({"path": "Written.md", "content": "written to a read-only vault\n"}),
     )
-    .await;
-    assert_eq!(written["isError"], json!(true), "{written}");
+    .await
+    .unwrap();
+    assert!(written.is_error, "{written:?}");
     assert!(!vault.path().join("Written.md").exists());
 }
 

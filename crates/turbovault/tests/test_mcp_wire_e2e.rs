@@ -33,14 +33,14 @@
 //!   by vault-relative path and making the path field a raw STRING so
 //!   `delete_term` matches (was a tokenized TEXT field).
 
-use std::collections::HashMap;
+mod child_server;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp_client::Client;
-use turbomcp_protocol::types::CallToolResult;
-use turbomcp_transport::child_process::{ChildProcessConfig, ChildProcessTransport};
+
+use child_server::{ChildServer, call, call_raw};
 
 // ---------------------------------------------------------------------------
 // Fixture
@@ -52,8 +52,8 @@ use turbomcp_transport::child_process::{ChildProcessConfig, ChildProcessTranspor
 ///
 /// Returns the vault + config `TempDir`s (kept alive for the test's
 /// lifetime) and the connected client. Dropping the returned tuple drops the
-/// client first (killing the server via `kill_on_drop`), then the temp dirs.
-async fn setup_wire_vault() -> (TempDir, TempDir, Client<ChildProcessTransport>) {
+/// server first (killing its process), then the temp dirs.
+async fn setup_wire_vault() -> (TempDir, TempDir, ChildServer) {
     let vault = TempDir::new().expect("vault tempdir");
     init_git_repo(vault.path());
 
@@ -69,29 +69,17 @@ async fn setup_wire_vault() -> (TempDir, TempDir, Client<ChildProcessTransport>)
     );
     std::fs::write(&cfg_path, yaml).expect("write config yaml");
 
-    let config = ChildProcessConfig {
-        command: env!("CARGO_BIN_EXE_turbovault").to_string(),
-        args: vec!["--config".to_string(), cfg_path.display().to_string()],
-        // turbovault-1co: isolate the spawned server's persistent vault cache to
-        // a per-test temp dir. Without this, the child runs cli.rs's cache
-        // recovery against the shared ~/.cache/turbovault registry, which
-        // accumulates fanout scratch vaults across runs and fills to
-        // MAX_VAULTS=50 — making begin_fanout's add_vault trip. get_cache_dir()
-        // honors XDG_CACHE_HOME, and the transport ADDS this to the child's
-        // inherited env (HOME/PATH preserved), so recovery starts from an empty
-        // cache every run.
-        environment: Some(vec![(
-            "XDG_CACHE_HOME".to_string(),
-            cfg_dir.path().join("cache").display().to_string(),
-        )]),
-        kill_on_drop: true,
-        ..Default::default()
-    };
-    let client = Client::new(ChildProcessTransport::new(config));
-    client
-        .initialize()
-        .await
-        .expect("MCP initialize handshake over stdio");
+    // turbovault-1co: isolate the spawned server's persistent vault cache to
+    // a per-test temp dir. Without this, the child runs cli.rs's cache
+    // recovery against the shared ~/.cache/turbovault registry, which
+    // accumulates fanout scratch vaults across runs and fills to
+    // MAX_VAULTS=50, making begin_fanout's add_vault trip. get_cache_dir()
+    // honors XDG_CACHE_HOME, so recovery starts from an empty cache every run.
+    let client = child_server::spawn(
+        &["--config".to_string(), cfg_path.display().to_string()],
+        &cfg_dir.path().join("cache"),
+    )
+    .await;
 
     // The YAML marks gvault `is_default: true`; set it active explicitly so
     // the test is robust to default-selection changes.
@@ -119,59 +107,6 @@ fn init_git_repo(path: &Path) {
 // ---------------------------------------------------------------------------
 // Wire helpers
 // ---------------------------------------------------------------------------
-
-/// Call a tool over the wire, assert it did not error, and return the
-/// decoded `StandardResponse` JSON (the `{ vault, operation, success, data,
-/// count, ... }` envelope turbovault tools emit).
-async fn call(client: &Client<ChildProcessTransport>, name: &str, args: Value) -> Value {
-    let result = call_raw(client, name, args)
-        .await
-        .unwrap_or_else(|e| panic!("call_tool {name} returned a protocol error: {e}"));
-    assert_ne!(
-        result.is_error,
-        Some(true),
-        "tool {name} returned is_error: {}",
-        serde_json::to_value(&result).unwrap_or(Value::Null)
-    );
-    extract(&result)
-}
-
-/// Raw tool call: returns the protocol `Result` so callers can assert on
-/// failure modes (used by the TV-006 regression test).
-async fn call_raw(
-    client: &Client<ChildProcessTransport>,
-    name: &str,
-    args: Value,
-) -> turbomcp_protocol::Result<CallToolResult> {
-    let map: HashMap<String, Value> = match args {
-        Value::Object(m) => m.into_iter().collect(),
-        Value::Null => HashMap::new(),
-        other => panic!("tool args must be a JSON object, got: {other}"),
-    };
-    client.call_tool(name, Some(map), None).await
-}
-
-/// Decode the tool payload from a `CallToolResult`: prefer `structuredContent`,
-/// else parse the first text `content` block as JSON.
-fn extract(result: &CallToolResult) -> Value {
-    let v = serde_json::to_value(result).expect("serialize CallToolResult");
-    if let Some(sc) = v.get("structuredContent")
-        && !sc.is_null()
-    {
-        return sc.clone();
-    }
-    let text = v
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find_map(|b| b.get("text").and_then(Value::as_str))
-        })
-        .unwrap_or_else(|| panic!("no text content block in tool result: {v}"));
-    serde_json::from_str(text)
-        .unwrap_or_else(|e| panic!("tool text content was not JSON ({e}): {text}"))
-}
 
 /// True if the response's `data` payload mentions `needle` anywhere (link
 /// list items are structs whose path/target we don't want to pin exactly).
@@ -435,20 +370,17 @@ async fn wire_edit_note_rejects_ambiguous_divider_tv006() {
 
     let errored = match &result {
         Err(_) => true,
-        Ok(r) => r.is_error == Some(true),
+        Ok(r) => r.is_error,
     };
     assert!(
         errored,
         "TV-006 regression: edit_note silently accepted an ambiguous `=======` block \
-         instead of failing loud (result: {:?})",
-        result
-            .as_ref()
-            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+         instead of failing loud (result: {result:?})"
     );
 
     let msg = match &result {
         Err(e) => e.to_string(),
-        Ok(r) => serde_json::to_value(r).unwrap_or(Value::Null).to_string(),
+        Ok(r) => r.text_content().unwrap_or_default(),
     };
     assert!(
         msg.contains("=======") || msg.to_lowercase().contains("divider"),
@@ -590,7 +522,7 @@ async fn wire_write_note_stale_expected_hash_conflicts() {
     .await;
     let errored = match &result {
         Err(_) => true,
-        Ok(r) => r.is_error == Some(true),
+        Ok(r) => r.is_error,
     };
     assert!(
         errored,
@@ -633,7 +565,7 @@ async fn wire_rollback_of_an_unknown_commit_is_refused_on_git_backend() {
         let result = call_raw(&client, tool, json!({ "operation_id": "x" })).await;
         let errored = match &result {
             Err(_) => true,
-            Ok(r) => r.is_error == Some(true),
+            Ok(r) => r.is_error,
         };
         assert!(errored, "{tool} must refuse an unknown commit: {result:?}");
     }

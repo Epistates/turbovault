@@ -39,10 +39,7 @@ async fn call_failure(server: &ObsidianMcpServer, name: &str, arguments: Value) 
 }
 
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
-    let result = server
-        .call(name, arguments)
-        .await
-        .expect("tool call");
+    let result = server.call(name, arguments).await.expect("tool call");
     assert!(
         !result.is_error,
         "{name} failed: {:?}",

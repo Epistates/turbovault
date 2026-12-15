@@ -13,8 +13,10 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 /// Long enough to clear `RECONCILE_MIN_INTERVAL` (500ms), so a quiet test
 /// gives the freshness gate a chance to look.
@@ -45,21 +47,17 @@ async fn total_notes(server: &ObsidianMcpServer) -> serde_json::Value {
     context["data"]["current_stats"]["total_notes"].clone()
 }
 
-fn ctx() -> RequestContext {
-    RequestContext::new()
-}
-
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments, &ctx())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("tool {name:?} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "tool {name:?} returned an error: {}",
         result
-            .first_text()
-            .unwrap_or("tool returned an error without text")
+            .text_content()
+            .unwrap_or_else(|| "tool returned an error without text".to_string())
     );
     result
         .structured_content

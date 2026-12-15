@@ -4,13 +4,12 @@
 //! each tool must say whether it is safe to call (the four behavior hints and
 //! a title) and each parameter must say what it takes.
 
-use turbomcp::McpHandler;
 use turbovault::ObsidianMcpServer;
 
 #[test]
 fn every_tool_is_fully_annotated() {
     let server = ObsidianMcpServer::new().expect("server");
-    let tools = server.list_tools();
+    let tools = server.catalog();
     assert!(tools.len() >= 52, "catalog shrank to {}", tools.len());
 
     for tool in &tools {
@@ -19,8 +18,10 @@ fn every_tool_is_fully_annotated() {
             .annotations
             .as_ref()
             .unwrap_or_else(|| panic!("{name} has no annotations"));
+        // turbomcp 4 sends the title as the tool's own `title`, which every
+        // revision it serves reads, and no longer repeats it in annotations.
         assert!(
-            annotations.title.as_deref().is_some_and(|t| !t.is_empty()),
+            tool.title.as_deref().is_some_and(|t| !t.is_empty()),
             "{name} has no title"
         );
         assert!(annotations.read_only_hint.is_some(), "{name}: readOnlyHint");
@@ -50,7 +51,7 @@ fn every_tool_is_fully_annotated() {
 fn every_parameter_and_tool_is_described() {
     let server = ObsidianMcpServer::new().expect("server");
 
-    for tool in server.list_tools() {
+    for tool in server.catalog() {
         let name = &tool.name;
         let description = tool.description.as_deref().unwrap_or_default();
         assert!(description.len() > 20, "{name} needs a real description");

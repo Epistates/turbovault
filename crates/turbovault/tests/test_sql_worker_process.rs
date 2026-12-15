@@ -9,17 +9,18 @@
 
 #![cfg(feature = "sql")]
 
-use std::collections::HashMap;
+mod child_server;
+
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp_client::Client;
-use turbomcp_transport::child_process::{ChildProcessConfig, ChildProcessTransport};
+
+use child_server::ChildServer;
 
 /// A server over stdio, with the temp dirs it needs kept alive.
 struct Server {
-    client: Client<ChildProcessTransport>,
+    client: ChildServer,
     /// Unique to this server, so its process can be found by command line.
     config_path: String,
     _dirs: (TempDir, TempDir),
@@ -46,20 +47,11 @@ async fn start_server() -> Server {
     std::fs::write(&config_path, yaml).expect("write config yaml");
     let config_path = config_path.display().to_string();
 
-    let client = Client::new(ChildProcessTransport::new(ChildProcessConfig {
-        command: env!("CARGO_BIN_EXE_turbovault").to_string(),
-        args: vec!["--config".to_string(), config_path.clone()],
-        environment: Some(vec![(
-            "XDG_CACHE_HOME".to_string(),
-            cfg_dir.path().join("cache").display().to_string(),
-        )]),
-        kill_on_drop: true,
-        ..Default::default()
-    }));
-    client
-        .initialize()
-        .await
-        .expect("MCP initialize handshake over stdio");
+    let client = child_server::spawn(
+        &["--config".to_string(), config_path.clone()],
+        &cfg_dir.path().join("cache"),
+    )
+    .await;
     Server {
         client,
         config_path,
@@ -70,25 +62,14 @@ async fn start_server() -> Server {
 impl Server {
     /// Run `sql` and return the tool's answer, or its error text.
     async fn sql(&self, sql: &str) -> Result<Value, String> {
-        let args = HashMap::from([("sql".to_string(), json!(sql))]);
-        let result = self
-            .client
-            .call_tool("query_frontmatter_sql", Some(args), None)
-            .await
-            .map_err(|e| e.to_string())?;
-        let value = serde_json::to_value(&result).expect("serialize CallToolResult");
-        let text = value["content"]
-            .as_array()
-            .and_then(|blocks| blocks.iter().find_map(|b| b["text"].as_str()))
-            .unwrap_or_default()
-            .to_string();
-        if result.is_error == Some(true) {
-            return Err(text);
+        let result =
+            child_server::call_raw(&self.client, "query_frontmatter_sql", json!({ "sql": sql }))
+                .await
+                .map_err(|e| e.to_string())?;
+        if result.is_error {
+            return Err(result.text_content().unwrap_or_default());
         }
-        match value.get("structuredContent") {
-            Some(structured) if !structured.is_null() => Ok(structured.clone()),
-            _ => Ok(serde_json::from_str(&text).expect("tool text content is JSON")),
-        }
+        Ok(child_server::payload(&result))
     }
 
     /// The pids of this server's processes: the server first, then its
