@@ -329,7 +329,9 @@ impl super::CoreToolHandler {
         {
             return Err(super::not_found(
                 vault,
-                format!("no vault named {vault:?} is registered (list_vaults shows those that are)"),
+                format!(
+                    "no vault named {vault:?} is registered (list_vaults shows those that are)"
+                ),
             ));
         }
         self.activate_vault_manager(vault).await

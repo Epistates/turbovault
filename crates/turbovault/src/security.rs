@@ -490,7 +490,9 @@ pub mod http_auth {
             })?;
         let origin = url.origin().ascii_serialization();
         let path = url.path().trim_end_matches('/');
-        Ok(format!("{origin}/.well-known/oauth-protected-resource{path}"))
+        Ok(format!(
+            "{origin}/.well-known/oauth-protected-resource{path}"
+        ))
     }
 }
 
@@ -525,7 +527,9 @@ pub fn http_config(
     if let Some((requests, window)) = security.effective_rate_limit(host) {
         let burst = NonZeroU32::new(requests).ok_or("rate limit of zero requests")?;
         let limiter = turbomcp::GovernorRateLimiter::per_period(window / requests, burst)
-            .ok_or_else(|| format!("rate limit of {requests} requests per {window:?} is too fast"))?;
+            .ok_or_else(|| {
+                format!("rate limit of {requests} requests per {window:?} is too fast")
+            })?;
         tracing::info!("Rate limit: {requests} requests per {window:?} per client");
         config = config.with_rate_limiter(Arc::new(limiter));
     }
@@ -564,9 +568,7 @@ fn parse_trusted_proxies(proxies: &[String]) -> Result<Vec<ipnet::IpNet>, String
             proxy
                 .parse::<ipnet::IpNet>()
                 .or_else(|_| proxy.parse::<IpAddr>().map(ipnet::IpNet::from))
-                .map_err(|_| {
-                    format!("trusted proxy `{proxy}` is not an address or a CIDR range")
-                })
+                .map_err(|_| format!("trusted proxy `{proxy}` is not an address or a CIDR range"))
         })
         .collect()
 }

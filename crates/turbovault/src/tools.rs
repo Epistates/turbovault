@@ -45,8 +45,8 @@ pub struct ToolOutput(pub serde_json::Value);
 
 impl turbomcp::IntoCallToolResult for ToolOutput {
     fn into_call_tool_result(self) -> McpResult<neutral::CallToolResult> {
-        let text = serde_json::to_string_pretty(&self.0)
-            .map_err(|e| McpError::internal(e.to_string()))?;
+        let text =
+            serde_json::to_string_pretty(&self.0).map_err(|e| McpError::internal(e.to_string()))?;
         let mut result = neutral::CallToolResult::text(text);
         if self.0.is_object() {
             result.structured_content = Some(self.0);
@@ -1139,10 +1139,7 @@ impl CoreToolHandler {
         // The key names this question across re-runs of the call: on
         // 2026-07-28 the handler runs again from the top once the answer
         // arrives, possibly on another replica, and finds it by this key.
-        let key = format!(
-            "confirm-{}",
-            &turbovault_core::compute_hash(&action)[..16]
-        );
+        let key = format!("confirm-{}", &turbovault_core::compute_hash(&action)[..16]);
         let answer = match ctx
             .client
             .elicit(&key, neutral::ElicitParams::new(action, schema))
@@ -1644,7 +1641,10 @@ impl CoreToolHandler {
     /// a registered vault is written relative to it, so no absolute server
     /// path leaves the server, and a note that was not found gets up to
     /// three close matches from the call's vault. Other results pass through.
-    async fn polish_error_result(&self, mut result: neutral::CallToolResult) -> neutral::CallToolResult {
+    async fn polish_error_result(
+        &self,
+        mut result: neutral::CallToolResult,
+    ) -> neutral::CallToolResult {
         if !result.is_error {
             return result;
         }

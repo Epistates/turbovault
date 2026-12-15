@@ -296,14 +296,15 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // log to stdout, as JSON or human-readable per --output-format. Traces
     // and metrics leave the process only when an endpoint is named, and
     // metrics are served only when a port is, on loopback.
-    let _observability_guard = crate::observability::init(&crate::observability::ObservabilitySettings {
-        service_name: args.service_name.clone(),
-        log_filter: args.profile.log_filter().to_string(),
-        json_logs: args.transport == "stdio" || output_format == OutputFormat::Json,
-        stderr: args.transport == "stdio",
-        otlp_endpoint: args.otlp_endpoint.clone(),
-        metrics_port: args.metrics_port,
-    })?;
+    let _observability_guard =
+        crate::observability::init(&crate::observability::ObservabilitySettings {
+            service_name: args.service_name.clone(),
+            log_filter: args.profile.log_filter().to_string(),
+            json_logs: args.transport == "stdio" || output_format == OutputFormat::Json,
+            stderr: args.transport == "stdio",
+            otlp_endpoint: args.otlp_endpoint.clone(),
+            metrics_port: args.metrics_port,
+        })?;
 
     tracing::info!("Turbo Vault MCP Server v{}", env!("CARGO_PKG_VERSION"));
     tracing::info!("Profile: {}", args.profile);

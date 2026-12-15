@@ -42,8 +42,8 @@ pub(crate) fn init(
         )?),
         None => None,
     };
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(&settings.log_filter));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&settings.log_filter));
     let fmt = tracing_subscriber::fmt::layer();
     let fmt = match (settings.json_logs, settings.stderr) {
         (true, true) => fmt.json().with_writer(std::io::stderr).boxed(),

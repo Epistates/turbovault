@@ -248,7 +248,10 @@ impl ResolvedToolVisibility {
     /// Install these decisions on `builder`. A tool that may not be called
     /// is refused exactly as an unknown one is, and left out of every list;
     /// one that is callable but not listed is only left out of `tools/list`.
-    pub fn install<S: turbomcp::McpServerCore>(self, mut builder: ServerBuilder<S>) -> ServerBuilder<S> {
+    pub fn install<S: turbomcp::McpServerCore>(
+        self,
+        mut builder: ServerBuilder<S>,
+    ) -> ServerBuilder<S> {
         if !self.every_tool_callable {
             let callable = Arc::clone(&self.callable);
             builder = builder.with_visibility(Arc::new(move |component: &VisibleComponent<'_>| {
@@ -323,10 +326,8 @@ mod tests {
     #[test]
     fn hidden_tags_leave_tools_callable_but_unlisted() {
         let tagged = |name: &str, tag: &str| {
-            Tool::new(name, serde_json::json!({"type": "object"})).with_meta_entry(
-                turbomcp::meta::keys::TAGS,
-                serde_json::json!([tag]),
-            )
+            Tool::new(name, serde_json::json!({"type": "object"}))
+                .with_meta_entry(turbomcp::meta::keys::TAGS, serde_json::json!([tag]))
         };
         let tools = vec![tagged("delete_note", "delete"), tagged("graph", "analysis")];
         let settings = ToolVisibilitySettings {
@@ -404,7 +405,10 @@ tool_visibility:
         assert!(settings.require_read_only);
         assert_eq!(settings.allowed, ["read_note"]);
         assert_eq!(settings.disabled, ["delete_note", "write_note"]);
-        assert_eq!(settings.hidden, ["full_health_analysis", "query_frontmatter_sql"]);
+        assert_eq!(
+            settings.hidden,
+            ["full_health_analysis", "query_frontmatter_sql"]
+        );
         let resolved = settings.resolve(&catalog());
 
         assert!(resolved.is_listed("read_note"));
