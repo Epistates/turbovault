@@ -22,7 +22,7 @@ resolver = "3"
 [workspace.package]
 version = "5.0.0"
 edition = "2024"
-rust-version = "1.90.0"
+rust-version = "1.95.0"
 authors = ["Epistates, Inc <nick@epistates.com>"]
 license = "MIT"
 repository = "https://github.com/epistates/turbovault"
@@ -90,17 +90,11 @@ criterion = "0.8"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 
-# MCP server framework
-turbomcp = { version = "3.7.3", default-features = false }
-turbomcp-core = "3.7.3"
-turbomcp-protocol = "3.7.3"
-turbomcp-server = { version = "3.7.3", default-features = false }
-turbomcp-types = "3.7.3"
-# Used by the wire-level e2e test. Declared here with the rest so a turbomcp
-# bump cannot leave the client behind, which is how it ended up driving a
-# 3.3.0 server from a 3.1.5 client.
-turbomcp-client = "3.7.3"
-turbomcp-transport = "3.7.3"
+# MCP server framework. Everything TurboVault uses comes through the facade;
+# the plugin crates take turbomcp-protocol alone for the neutral types, so a
+# plugin doesn't pull the server runtime in.
+turbomcp = { version = "4.0.0-rc.1", default-features = false }
+turbomcp-protocol = "4.0.0-rc.1"
 
 # SQL query engine (optional, for frontmatter SQL queries)
 gluesql = { version = "0.21", default-features = false, features = ["gluesql_memory_storage"] }
@@ -183,3 +177,19 @@ debug = true  # turbovault-qxl: enabled for cargo-flamegraph / perf
 [profile.dev]
 opt-level = 0
 debug = true
+
+# turbomcp 4.0 fixes TurboVault needs (tool errors with _meta, ToolTransform,
+# ClientHandle::can_elicit, McpError::with_message) are on turbomcp main but
+# not yet in a release. Pinned here until the next rc is on crates.io; remove
+# this section then.
+[patch.crates-io]
+turbomcp = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-protocol = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-core = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-server = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-macros = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-service = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-transport-http = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-telemetry = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-auth = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }
+turbomcp-client = { git = "https://github.com/Epistates/turbomcp", rev = "70ea6051" }

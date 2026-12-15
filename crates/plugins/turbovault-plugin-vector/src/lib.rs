@@ -20,11 +20,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
-use turbomcp_types::ToolInputSchema;
 use turbovault_plugin_api::{
-    HookBus, HookRecvError, NoteListing, Plugin, PluginContext, PluginDescriptor, PluginError,
-    PluginProvider, PluginRequestContext, PluginResult, PluginStorage, ShutdownSignal, Tool,
-    ToolResult, VaultApi, VaultDescriptor,
+    CallToolResult, HookBus, HookRecvError, NoteListing, Plugin, PluginContext, PluginDescriptor,
+    PluginError, PluginProvider, PluginRequestContext, PluginResult, PluginStorage, ShutdownSignal,
+    Tool, VaultApi, VaultDescriptor, json_result,
 };
 use turbovault_vector::{
     EmbeddingEngine, IndexEngine, Model2VecEmbedder, NoteRecord, VectorConfig, VectorError,
@@ -394,7 +393,7 @@ pub struct VectorSearchProvider {
 }
 
 impl VectorSearchProvider {
-    async fn search(&self, arguments: &Value) -> PluginResult<ToolResult> {
+    async fn search(&self, arguments: &Value) -> PluginResult<CallToolResult> {
         let query = arguments
             .get("query")
             .and_then(Value::as_str)
@@ -429,12 +428,12 @@ impl VectorSearchProvider {
         }))
     }
 
-    async fn reindex(&self) -> PluginResult<ToolResult> {
+    async fn reindex(&self) -> PluginResult<CallToolResult> {
         let reindexed = self.handle.hard_reset().await?;
         ok_json(json!({ "reindexed_notes": reindexed }))
     }
 
-    async fn status(&self) -> PluginResult<ToolResult> {
+    async fn status(&self) -> PluginResult<CallToolResult> {
         if let Some((_, index_engine)) = self.handle.engine.get() {
             let stats = index_engine.stats().await;
             let config = index_engine.config();
@@ -510,7 +509,7 @@ impl PluginProvider for VectorSearchProvider {
         name: &str,
         arguments: Value,
         _context: PluginRequestContext,
-    ) -> PluginResult<ToolResult> {
+    ) -> PluginResult<CallToolResult> {
         match name {
             "search" => self.search(&arguments).await,
             "reindex" => self.reindex().await,
@@ -571,11 +570,11 @@ impl PluginProvider for VectorSearchProvider {
 }
 
 fn tool(name: &str, description: &str, schema: Value) -> Tool {
-    Tool::new(name, description).with_schema(ToolInputSchema::from_value(schema))
+    Tool::new(name, schema).with_description(description)
 }
 
-fn ok_json(value: Value) -> PluginResult<ToolResult> {
-    ToolResult::json(&value).map_err(|error| PluginError::internal(error.to_string()))
+fn ok_json(value: Value) -> PluginResult<CallToolResult> {
+    json_result(&value).map_err(|error| PluginError::internal(error.to_string()))
 }
 
 #[cfg(test)]

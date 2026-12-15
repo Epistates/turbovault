@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Completion, CompletionRequest, HookBus, PluginError, PluginResult, PluginStorage, Prompt,
-    PromptResult, Resource, ResourceResult, ResourceTemplate, ShutdownSignal, Tool, ToolResult,
-    VaultApi,
+    CallToolResult, Completion, CompletionRequest, GetPromptResult, HookBus, PluginError,
+    PluginResult, PluginStorage, Prompt, ReadResourceResult, Resource, ResourceTemplate,
+    ShutdownSignal, Tool, VaultApi,
 };
 
 /// Maximum tool-name length recommended by MCP SEP-986.
@@ -196,12 +196,64 @@ pub fn namespaced_resource_uri(plugin_id: &str, local_path: &str) -> PluginResul
 pub fn namespaced_resource_template(plugin_id: &str, local_template: &str) -> PluginResult<String> {
     validate_plugin_id(plugin_id)?;
     validate_plugin_resource_path(local_template)?;
-    turbomcp_types::validate_uri_template(local_template).map_err(|error| {
+    check_uri_template(local_template).map_err(|error| {
         PluginError::invalid_input(format!(
             "invalid plugin resource template {local_template:?}: {error}"
         ))
     })?;
     Ok(format!("{plugin_id}://{local_template}"))
+}
+
+/// Check the structural shape of an RFC 6570 URI template: balanced braces,
+/// no nesting, and well-formed variable names after an optional operator.
+///
+/// It does not expand the template. It catches the typos a plugin author makes
+/// (a missing `}`, an empty `{}`) when the plugin is mounted.
+fn check_uri_template(template: &str) -> Result<(), &'static str> {
+    let mut expression_start: Option<usize> = None;
+    let bytes = template.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'{' => {
+                if expression_start.is_some() {
+                    return Err("nested '{' is not allowed in RFC 6570");
+                }
+                expression_start = Some(index + 1);
+            }
+            b'}' => {
+                let Some(start) = expression_start.take() else {
+                    return Err("unbalanced '}' (no matching '{')");
+                };
+                let body = &bytes[start..index];
+                if body.is_empty() {
+                    return Err("empty expression `{}`");
+                }
+                let variables = match body[0] {
+                    b'+' | b'#' | b'.' | b'/' | b';' | b'?' | b'&' => &body[1..],
+                    _ => body,
+                };
+                let Some(&first) = variables.first() else {
+                    return Err("operator without a variable name");
+                };
+                if !(first.is_ascii_alphabetic() || first == b'_') {
+                    return Err("a variable name must start with a letter or underscore");
+                }
+                if !variables
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b','))
+                {
+                    return Err(
+                        "invalid character in a variable name (allowed: letters, digits, '_', '.', ',')",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if expression_start.is_some() {
+        return Err("unbalanced '{' (missing closing '}')");
+    }
+    Ok(())
 }
 
 /// Validate the local path half of a plugin resource URI.
@@ -323,7 +375,7 @@ pub trait PluginProvider: Send + Sync {
         name: &str,
         arguments: Value,
         context: PluginRequestContext,
-    ) -> PluginResult<ToolResult>;
+    ) -> PluginResult<CallToolResult>;
 
     /// Return local, unprefixed resource descriptors.
     ///
@@ -372,7 +424,7 @@ pub trait PluginProvider: Send + Sync {
         &self,
         uri: &str,
         context: PluginRequestContext,
-    ) -> PluginResult<ResourceResult> {
+    ) -> PluginResult<ReadResourceResult> {
         let _ = context;
         Err(PluginError::not_found(format!("unknown resource {uri:?}")))
     }
@@ -395,7 +447,7 @@ pub trait PluginProvider: Send + Sync {
         name: &str,
         arguments: Option<Value>,
         context: PluginRequestContext,
-    ) -> PluginResult<PromptResult> {
+    ) -> PluginResult<GetPromptResult> {
         let _ = (arguments, context);
         Err(PluginError::not_found(format!("unknown prompt {name:?}")))
     }
