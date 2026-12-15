@@ -28,7 +28,7 @@ use std::path::Path;
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = parent_of(path);
     fs::create_dir_all(parent)?;
-    replace_file(parent, path, contents)
+    replace_file(parent, path, contents, false, || Ok(()))
 }
 
 /// [`write_atomic`] for a file inside `root`, a folder that has to be there
@@ -45,7 +45,21 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 pub fn write_atomic_under(root: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = parent_of(path);
     create_dir_all_under(root, parent)?;
-    replace_file(parent, path, contents)
+    replace_file(parent, path, contents, false, || Ok(()))
+}
+
+/// Publish a complete file only after the caller rechecks its preimage.
+/// With create_only, publication itself fails if the name is taken.
+pub fn write_guarded_under(
+    root: &Path,
+    path: &Path,
+    contents: &[u8],
+    create_only: bool,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = parent_of(path);
+    create_dir_all_under(root, parent)?;
+    replace_file(parent, path, contents, create_only, check)
 }
 
 /// Create `dir` and any folder missing between it and `root`, but never
@@ -82,20 +96,33 @@ fn parent_of(path: &Path) -> &Path {
 
 /// Write `contents` to a temp file in `parent`, which must exist, and rename
 /// it over `path`.
-fn replace_file(parent: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
+fn replace_file(
+    parent: &Path,
+    path: &Path,
+    contents: &[u8],
+    create_only: bool,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let temp = parent.join(temp_name());
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
         file.write_all(contents)?;
         if let Ok(existing) = fs::metadata(path) {
             file.set_permissions(existing.permissions())?;
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        check()?;
+        if create_only {
+            fs::hard_link(&temp, path)?;
+            let _ = fs::remove_file(&temp);
+            Ok(())
+        } else {
+            fs::rename(&temp, path)
+        }
     })();
     if let Err(error) = written {
         let _ = fs::remove_file(&temp);

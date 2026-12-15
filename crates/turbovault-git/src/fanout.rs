@@ -197,8 +197,8 @@ impl VaultRepo {
     ///
     /// Errors if this branch is unborn (no commit to fork from) or detached.
     #[instrument(
-        skip(self),
-        fields(id = %id, worktree_path = ?worktree_path),
+        skip_all,
+        fields(id = %id),
         name = "git_begin_fanout"
     )]
     pub fn begin_fanout(&self, id: &str, worktree_path: &Path) -> Result<FanoutWorktree<'_>> {
@@ -221,8 +221,8 @@ impl VaultRepo {
     ///
     /// Same preconditions: branch must be born + not detached.
     #[instrument(
-        skip(self),
-        fields(id = %id, worktree_path = ?worktree_path),
+        skip_all,
+        fields(id = %id),
         name = "git_open_fanout_worktree"
     )]
     pub fn open_fanout_worktree(&self, id: &str, worktree_path: &Path) -> Result<FanoutInfo> {
@@ -262,7 +262,7 @@ impl VaultRepo {
     /// later) or a fan-out with nothing to merge. A merge that didn't land
     /// keeps both, since the branch is the only ref reaching the work.
     #[instrument(
-        skip(self, info),
+        skip_all,
         fields(
             wip_branch = %info.wip_branch,
             main_branch = %info.main_branch,
@@ -316,7 +316,7 @@ impl VaultRepo {
     /// Stateless abandon — cleanup the worktree + wip branch without
     /// touching main.
     #[instrument(
-        skip(self, info),
+        skip_all,
         fields(
             wip_branch = %info.wip_branch,
             worktree_name = %info.worktree_name,

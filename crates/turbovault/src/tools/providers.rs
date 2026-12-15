@@ -165,6 +165,14 @@ fn with_vault_parameter(mut tool: Tool) -> Tool {
 }
 
 /// `result` with a `resource_link` to each note in its `data`.
+/// Whether any write receipt from a request shows a change that landed, or
+/// one whose recovery is pending.
+fn writes_landed(writes: &[serde_json::Value]) -> bool {
+    writes.iter().any(|write| {
+        write["recovery_pending"] == true || write["changed_paths"].as_u64().is_some_and(|n| n > 0)
+    })
+}
+
 fn with_note_links(mut result: ToolResult) -> ToolResult {
     if result.is_error == Some(true) {
         return result;
@@ -1324,7 +1332,26 @@ impl McpHandler for ObsidianMcpServer {
             let elapsed = started.elapsed();
             let span = tracing::Span::current();
             let outcome = match &result {
-                Ok(result) if result.is_error == Some(true) => "error",
+                Ok(r)
+                    if r.structured_content
+                        .as_ref()
+                        .and_then(|v| v.pointer("/meta/writes"))
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|rows| rows.iter().any(|w| w["recovery_pending"] == true)) =>
+                {
+                    "recovery_pending"
+                }
+                Ok(result)
+                    if result.is_error == Some(true)
+                        || result
+                            .structured_content
+                            .as_ref()
+                            .and_then(|v| v.get("success"))
+                            .and_then(|v| v.as_bool())
+                            == Some(false) =>
+                {
+                    "error"
+                }
                 Ok(_) => "ok",
                 Err(_) => "failed",
             };
@@ -1437,6 +1464,7 @@ impl ObsidianMcpServer {
         args: serde_json::Value,
         ctx: &RequestContext,
     ) -> McpResult<ToolResult> {
+        let started = std::time::Instant::now();
         let routed = self
             .tool_routes
             .get(name)
@@ -1511,17 +1539,67 @@ impl ObsidianMcpServer {
             // the vault it was looked for in.
             McpResult::Ok(self.core.polish_error_result(result).await)
         };
-        let result = match pinned_vault {
-            Some(vault) => super::in_requested_vault(vault, call).await,
-            None => call.await,
-        }?;
+        let call = Box::pin(call);
+        let (result, writes) = turbovault_vault::substrate::with_write_receipts(async move {
+            match pinned_vault {
+                Some(vault) => super::in_requested_vault(vault, call).await,
+                None => call.await,
+            }
+        })
+        .await;
+        let result = result?;
         // A plugin's text block is the plugin's to word; it need not be
         // a copy of its structured result.
+        // Its receipts still go in `_meta`, where they change nothing it wrote.
         #[cfg(feature = "plugin-api")]
         if self.plugin_owning_name(name).is_some() {
+            let mut result = result;
+            if !writes.is_empty() {
+                result.meta.get_or_insert_with(Default::default).insert(
+                    "io.turbovault/writes".into(),
+                    serde_json::Value::Array(writes),
+                );
+            }
             return Ok(result);
         }
-        let result = self.without_unlisted_tools(result);
+        let mut result = self.without_unlisted_tools(result);
+        if result.is_error == Some(true) && writes_landed(&writes) {
+            // An error result has no structured payload to carry `meta`, but
+            // a multi-change direct write (a rollback, say) can land a prefix
+            // before it fails. Say so, and keep the receipts.
+            let note = " Some changes in this request landed before the error. Inspect the \
+                        receipts in _meta[\"io.turbovault/writes\"] and the affected files \
+                        before retrying. Do not replay the write.";
+            if let Some(Content::Text(text)) = result.content.first_mut() {
+                text.text.push_str(note);
+            }
+            result.meta.get_or_insert_with(Default::default).insert(
+                "io.turbovault/writes".into(),
+                serde_json::Value::Array(writes),
+            );
+            return Ok(result);
+        }
+        if let Some(payload) = result.structured_content.as_mut()
+            && let Some(ms) = payload.get_mut("took_ms")
+        {
+            *ms = serde_json::json!(started.elapsed().as_millis() as u64);
+            if !writes.is_empty() {
+                if writes.iter().any(|w| w["recovery_pending"] == true) {
+                    let message = if writes.iter().any(|w| w["commit"].is_string()) {
+                        "Committed. Checkout recovery is pending. Do not replay the write."
+                    } else {
+                        "Write applied. Audit reconciliation is pending. Inspect .turbovault/audit/pending-audit.json before further writes. Do not replay."
+                    };
+                    if payload.get("warnings").is_none() {
+                        payload["warnings"] = serde_json::json!([]);
+                    }
+                    if let Some(list) = payload["warnings"].as_array_mut() {
+                        list.push(message.into());
+                    }
+                }
+                payload["meta"]["writes"] = serde_json::Value::Array(writes);
+            }
+        }
         let result = CoreToolHandler::compact_json_text(result);
         if RESOURCE_LINK_TOOLS.contains(&name) && self.core.serves_note_resources() {
             return Ok(with_note_links(result));

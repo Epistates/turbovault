@@ -125,7 +125,7 @@ struct SqlQueryResult {
     tag_count: usize,
     link_count: usize,
     /// The statement's result: rows for a SELECT (with `truncated` when
-    /// cut), or one result per statement for several.
+    /// cut), or one `{field, type}` row per column for SHOW COLUMNS.
     result: serde_json::Value,
 }
 
@@ -229,7 +229,9 @@ impl DiscoveryProvider {
             .into_iter()
             .map(|found| SearchHit::new(found, concise))
             .collect();
-        let mut response = StandardResponse::new(vault_name, "search", hits).with_page(page);
+        let mut response = StandardResponse::new(vault_name, "search", hits)
+            .with_page(page)
+            .with_observation_warning(&manager);
         for correction in found.corrections {
             response = response.with_warning(format!(
                 "No note has \"{}\". Searched for {} instead",
@@ -283,7 +285,7 @@ impl DiscoveryProvider {
 
     /// Execute SQL query against frontmatter
     #[tool(
-        description = "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
+        description = "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Each call runs one SELECT, or SHOW COLUMNS FROM a table; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
         title = "Query Frontmatter with SQL",
         tags = ["read", "frontmatter", "sql"],
         read_only = true,

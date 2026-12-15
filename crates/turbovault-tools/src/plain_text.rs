@@ -3,19 +3,9 @@
 use turbovault_core::VaultFile;
 use turbovault_parser::to_plain_text;
 
-/// `file`'s content as plain text: [`to_plain_text`], or its Markdown as
-/// written when rendering that panics.
-///
-/// Rendering parses the note a second time, with the block parser, which the
-/// vault's scan never ran on it. Search, similarity, quality scoring and the
-/// vault statistics each render every note, so a note that trips a parser
-/// bug there would fail the whole index or report, and fail it again on
-/// every call. Caught here, it costs that note its rendering and nothing
-/// else: the raw text still holds every word in it, and a warning names the
-/// note.
-///
-/// The closure borrows only the note's text and returns a new `String`, so a
-/// panic leaves nothing half-updated behind it.
+/// Render a note for search and analytics. If rendering panics, keep
+/// Markdown with paired comments removed. If even determining visibility
+/// fails, skip this note's text and let the remaining notes proceed.
 pub(crate) fn note_text(file: &VaultFile) -> String {
     let content = file.content.as_str();
     std::panic::catch_unwind(|| {
@@ -23,13 +13,13 @@ pub(crate) fn note_text(file: &VaultFile) -> String {
         panic_on_marker(content);
         to_plain_text(content)
     })
-    .unwrap_or_else(|panic| {
+    .unwrap_or_else(|_| {
         tracing::warn!(
-            "Rendering {} as plain text failed, so its Markdown is indexed as written: {}",
-            file.path.display(),
-            turbovault_core::panic_message(panic.as_ref())
+            "Plain text rendering failed for {}, using filtered Markdown",
+            file.path.display()
         );
-        content.to_string()
+        std::panic::catch_unwind(|| turbovault_parser::visible_body(content).into_owned())
+            .unwrap_or_default()
     })
 }
 
@@ -76,5 +66,7 @@ mod tests {
     fn a_note_whose_rendering_panics_keeps_its_text_as_written() {
         let content = format!("# Title\n\n{RENDER_PANIC_MARKER}\n\n**harbor**\n");
         assert_eq!(note_text(&note(&content)), content);
+        let hidden = format!("{content}%% hidden %%");
+        assert_eq!(note_text(&note(&hidden)), content);
     }
 }

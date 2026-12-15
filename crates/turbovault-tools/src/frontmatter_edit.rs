@@ -129,6 +129,11 @@ impl<'a> NoteFrontmatter<'a> {
             content.push_str(&self.content[block.body_start..]);
             return edit(content);
         }
+        if let Some(content) =
+            turbovault_parser::rewrite_yaml_properties(self.content, &Value::Object(target.clone()))
+        {
+            return edit(content);
+        }
         if let Some(content) = self.edited_in_place(block, target, &keys_set, &keys_removed) {
             return edit(content);
         }
@@ -509,6 +514,15 @@ status: draft
 ";
 
     #[test]
+    fn nested_updates_preserve_comments_and_scalar_style() {
+        let note = "---\npeople: [{name: 'Ana', role: admin}] # unchanged\n---\nHello";
+        assert_eq!(
+            set(note, json!({"people":[{"name":"Jo","role":"admin"}]})),
+            note.replace("Ana", "Jo")
+        );
+    }
+
+    #[test]
     fn setting_one_key_changes_only_its_line() {
         assert_eq!(
             set(PLAN, json!({"status": "done"})),
@@ -597,7 +611,7 @@ status: draft
             ),
             PLAN.replace(
                 "aliases: [Plan, \"Q-Plan\"]",
-                "aliases: [Plan, Q-Plan, \"Roadmap, v2\", \"2026\"]"
+                "aliases: [Plan, \"Q-Plan\", \"Roadmap, v2\", \"2026\"]"
             )
         );
     }

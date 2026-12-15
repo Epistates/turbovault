@@ -479,6 +479,7 @@ pub enum CalloutType {
 
 /// A callout block in vault content
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Callout {
     /// The callout's type, from `[!type]`.
     pub type_: CalloutType,
@@ -490,6 +491,48 @@ pub struct Callout {
     pub position: SourcePosition,
     /// Whether it has a `+` or `-` fold marker.
     pub is_foldable: bool,
+    /// Original unstripped body including line endings and quote markers.
+    #[serde(default)]
+    pub body_position: SourcePosition,
+    /// Number of quote markers to remove when rendering the body.
+    #[serde(default)]
+    pub quote_depth: usize,
+    /// A full body was requested but the aggregate expansion budget ran out.
+    #[serde(default)]
+    pub body_omitted: bool,
+    /// Initial visibility for a foldable callout, true for + and false for -.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initially_expanded: Option<bool>,
+    /// Original identifier, preserving custom spelling and aliases.
+    #[serde(default)]
+    pub identifier: String,
+    /// Optional theme metadata after the first pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
+impl Callout {
+    /// A callout of `type_`, spelled `identifier` in its `[!identifier]`
+    /// header, at `position`: no title, body, fold marker or metadata yet.
+    pub fn new(
+        type_: CalloutType,
+        identifier: impl Into<String>,
+        position: SourcePosition,
+    ) -> Self {
+        Self {
+            type_,
+            title: None,
+            content: String::new(),
+            position,
+            is_foldable: false,
+            body_position: SourcePosition::default(),
+            quote_depth: 0,
+            body_omitted: false,
+            initially_expanded: None,
+            identifier: identifier.into(),
+            metadata: None,
+        }
+    }
 }
 
 /// A block in vault content (Obsidian block reference with ^id)
@@ -942,7 +985,7 @@ pub struct FileMetadata {
 pub struct VaultFile {
     /// The file's path.
     pub path: PathBuf,
-    /// Its full text.
+    /// Body text after the opening properties. Source positions index the original file.
     pub content: String,
     /// Size, times and content hash.
     pub metadata: FileMetadata,
@@ -997,7 +1040,10 @@ impl VaultFile {
     pub fn outgoing_links(&self) -> HashSet<&str> {
         self.links
             .iter()
-            .filter(|link| matches!(link.type_, LinkType::WikiLink | LinkType::Embed))
+            .filter(|link| {
+                !matches!(link.type_, LinkType::ExternalLink | LinkType::Anchor)
+                    && !link.target.starts_with('#')
+            })
             .map(|link| link.target.as_str())
             .collect()
     }

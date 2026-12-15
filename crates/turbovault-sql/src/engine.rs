@@ -18,14 +18,13 @@ use turbovault_core::property_tags;
 use turbovault_vault::VaultManager;
 
 /// Most rows a query returns. A larger result is cut to this many and
-/// reported with `truncated: true` and its `total_rows`.
+/// reported with `truncated: true`.
 pub const MAX_RESULT_ROWS: usize = 1000;
 
 /// How long a query may run before the caller gets an error instead.
 ///
-/// GlueSQL cannot be interrupted, so a query past this keeps its thread
-/// until it finishes on its own; the caller is released at the deadline, and
-/// the session's tables go with the query.
+/// The server enforces this deadline across projection, loading and
+/// execution by terminating its disposable worker on cancellation.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The deepest an expression in a query may nest, counting each operator in
@@ -62,6 +61,14 @@ pub struct SqlSession {
     pub link_count: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    rows: Vec<(String, serde_json::Map<String, Value>)>,
+    links: Vec<(String, String, String, bool)>,
+}
+
+mod worker;
+
 impl FrontmatterSqlEngine {
     /// An engine over `manager`'s vault.
     pub fn new(manager: Arc<VaultManager>) -> Self {
@@ -71,6 +78,15 @@ impl FrontmatterSqlEngine {
     /// Build all tables and return a reusable session.
     #[instrument(skip(self), name = "sql_session_build")]
     pub async fn session(&self) -> Result<SqlSession> {
+        let snapshot = self.snapshot().await?;
+        tokio::task::spawn_blocking(move || Self::build(snapshot))
+            .await
+            .map_err(|_| Error::other("SQL session build failed".to_string()))?
+    }
+
+    fn build(snapshot: Snapshot) -> Result<SqlSession> {
+        let Snapshot { rows, links } = snapshot;
+        let _quiet = worker::quiet();
         let storage = MemoryStorage::default();
         let mut glue = Glue::new(storage);
 
@@ -82,53 +98,17 @@ impl FrontmatterSqlEngine {
             "CREATE TABLE links (source TEXT, target TEXT, link_type TEXT, is_valid BOOLEAN)",
         )?;
 
-        let files = self.manager.scan_vault().await?;
-        let mut file_count = 0usize;
-        let mut tag_count = 0usize;
-        let mut rows = Vec::new();
-
-        for file_path in &files {
-            if !turbovault_core::is_note(file_path) {
-                continue;
+        let file_count = rows.len();
+        let mut tag_count = 0;
+        for (path, row) in &rows {
+            for tag in property_tags(row.get("tags")) {
+                exec_with(
+                    &mut glue,
+                    "INSERT INTO tags VALUES ($1, $2)",
+                    params![path.as_str(), tag.as_str()],
+                )?;
+                tag_count += 1;
             }
-
-            let vault_file = match self.manager.parse_file(file_path).await {
-                Ok(vf) => vf,
-                Err(_) => continue,
-            };
-
-            file_count += 1;
-
-            let rel_path = self.manager.relative_path(file_path);
-
-            // --- files table (schemaless JSON) ---
-            let mut row = serde_json::Map::new();
-
-            if let Some(fm) = &vault_file.frontmatter {
-                for (key, value) in &fm.data {
-                    // The note's real path is the `path` column, whatever
-                    // its frontmatter claims.
-                    if key != "path" {
-                        row.insert(key.clone(), value.clone());
-                    }
-                }
-
-                // --- tags table (unnested from frontmatter) ---
-                for tag in &property_tags(fm.data.get("tags")) {
-                    let inserted = exec_with(
-                        &mut glue,
-                        "INSERT INTO tags VALUES ($1, $2)",
-                        params![rel_path.as_str(), tag.as_str()],
-                    );
-                    if let Err(e) = inserted {
-                        tracing::warn!("Tag insert error for {rel_path}: {e}");
-                    } else {
-                        tag_count += 1;
-                    }
-                }
-            }
-
-            rows.push((rel_path, row));
         }
 
         // GlueSQL compares and aggregates a column in the type of the value
@@ -150,18 +130,20 @@ impl FrontmatterSqlEngine {
             row.insert("path".to_string(), json!(rel_path));
             let json_str = serde_json::to_string(&Value::Object(row))
                 .map_err(|e| Error::other(format!("JSON serialization error: {e}")))?;
-            let inserted = exec_with(
+            exec_with(
                 &mut glue,
                 "INSERT INTO files VALUES ($1)",
                 params![json_str],
-            );
-            if let Err(e) = inserted {
-                tracing::warn!("Skipping {rel_path}: insert error: {e}");
-            }
+            )?;
         }
-
-        // --- links table (from link graph) ---
-        let link_count = self.populate_links(&mut glue).await;
+        let link_count = links.len();
+        for (source, target, kind, valid) in links {
+            exec_with(
+                &mut glue,
+                "INSERT INTO links VALUES ($1, $2, $3, $4)",
+                params![source, target, kind, valid],
+            )?;
+        }
 
         Ok(SqlSession {
             glue,
@@ -172,30 +154,28 @@ impl FrontmatterSqlEngine {
     }
 
     /// One-shot: build tables, execute SQL, discard.
-    #[instrument(skip(self), fields(sql = sql), name = "sql_query")]
+    #[instrument(skip_all, name = "sql_query")]
     pub async fn query(&self, sql: &str) -> Result<Value> {
-        let mut session = self.session().await?;
-        session.query(sql).await
+        worker::check_length(sql)?;
+        tokio::time::timeout(QUERY_TIMEOUT, worker::query(self, sql))
+            .await
+            .map_err(|_| {
+                Error::other("SQL query exceeded 10s. Narrow it with WHERE or LIMIT".to_string())
+            })?
     }
 
     /// Inspect the frontmatter schema across all vault files.
     #[instrument(skip(self), name = "sql_inspect")]
     pub async fn inspect(&self) -> Result<Value> {
-        let files = self.manager.scan_vault().await?;
+        self.manager.ensure_fresh_now().await;
+        let mut files = self.manager.cached_notes().await;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut schema: HashMap<String, SchemaInfo> = HashMap::new();
         let mut file_count = 0usize;
         let mut sample_paths: Vec<String> = Vec::new();
 
-        for file_path in &files {
-            if !turbovault_core::is_note(file_path) {
-                continue;
-            }
-
-            let vault_file = match self.manager.parse_file(file_path).await {
-                Ok(vf) => vf,
-                Err(_) => continue,
-            };
-
+        for vault_file in files {
+            let file_path = &vault_file.path;
             file_count += 1;
 
             if sample_paths.len() < 3 {
@@ -208,9 +188,10 @@ impl FrontmatterSqlEngine {
                     let info = schema.entry(key.clone()).or_insert_with(|| SchemaInfo {
                         type_name: "null".to_string(),
                         count: 0,
-                        nullable: true,
+                        nullable: false,
                     });
                     info.count += 1;
+                    info.nullable |= value.is_null();
                     let observed = json_type_name(value);
                     if info.type_name == "null" {
                         info.type_name = observed.to_string();
@@ -222,7 +203,7 @@ impl FrontmatterSqlEngine {
         }
 
         for info in schema.values_mut() {
-            info.nullable = info.count < file_count;
+            info.nullable |= info.count < file_count;
         }
 
         let mut schema_json = serde_json::Map::new();
@@ -255,10 +236,28 @@ impl FrontmatterSqlEngine {
         }))
     }
 
-    /// Populate the `links` table from the vault link graph: every resolved
-    /// link, and every link that resolves to no note, with `is_valid` as the
-    /// graph has it (false for a broken link).
-    async fn populate_links(&self, glue: &mut Glue<MemoryStorage>) -> usize {
+    async fn snapshot(&self) -> Result<Snapshot> {
+        self.manager.ensure_fresh_now().await;
+        let generation = self.manager.index_generation();
+        let mut rows = Vec::new();
+        let mut budget = worker::MAX_INPUT;
+        for (i, file) in self.manager.cached_notes().await.into_iter().enumerate() {
+            if i % 128 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let path = self.manager.relative_path(&file.path);
+            worker::charge(&mut budget, path.len() + 8)?;
+            let mut row = serde_json::Map::new();
+            if let Some(fm) = &file.frontmatter {
+                for (key, value) in fm.data.iter().filter(|(key, _)| *key != "path") {
+                    worker::charge(&mut budget, key.len() + 4)?;
+                    worker::measure(&mut budget, value)?;
+                    row.insert(key.clone(), value.clone());
+                }
+            }
+            rows.push((path, row));
+        }
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let graph = self.manager.link_graph_flushed().await;
         let graph_read = graph.read().await;
         let resolved = graph_read.all_links();
@@ -267,29 +266,24 @@ impl FrontmatterSqlEngine {
             .chain(graph_read.all_unresolved_links())
             .collect();
         all_links.sort_by(|a, b| a.0.cmp(b.0));
-        let mut count = 0usize;
-
+        let mut edges = Vec::new();
         for (source_path, links) in all_links {
-            let source_rel = self.manager.relative_path(source_path);
-
+            let source = self.manager.relative_path(source_path);
             for link in links {
-                let inserted = exec_with(
-                    glue,
-                    "INSERT INTO links VALUES ($1, $2, $3, $4)",
-                    params![
-                        source_rel.as_str(),
-                        link.target.as_str(),
-                        format!("{:?}", link.type_),
-                        link.is_valid
-                    ],
-                );
-                if inserted.is_ok() {
-                    count += 1;
-                }
+                let kind = format!("{:?}", link.type_);
+                worker::charge(
+                    &mut budget,
+                    source.len() + link.target.len() + kind.len() + 16,
+                )?;
+                edges.push((source.clone(), link.target.clone(), kind, link.is_valid));
             }
         }
-
-        count
+        if self.manager.index_generation() != generation {
+            return Err(Error::other(
+                "Vault changed while preparing SQL. Retry the query".to_string(),
+            ));
+        }
+        Ok(Snapshot { rows, links: edges })
     }
 }
 
@@ -323,13 +317,22 @@ fn mixed_number_keys<'a>(
 impl SqlSession {
     /// Execute a SQL query against the pre-built tables.
     ///
-    /// Only `SELECT` (and `SHOW COLUMNS`) statements run: the tool that
-    /// calls this is read-only, and the tables are a view of the vault, not
-    /// somewhere to keep data. The query runs on a blocking thread for at
-    /// most [`QUERY_TIMEOUT`], and each result keeps its first
-    /// [`MAX_RESULT_ROWS`] rows.
+    /// One `SELECT` or `SHOW COLUMNS` statement runs: the tool that calls
+    /// this is read-only, and the tables are a view of the vault, not
+    /// somewhere to keep data. The query runs on its own thread for at most
+    /// [`QUERY_TIMEOUT`] and keeps its first [`MAX_RESULT_ROWS`] rows. A
+    /// query that times out can't be stopped: it keeps one of the two query
+    /// slots until it finishes, and the session loses its tables.
     pub async fn query(&mut self, sql: &str) -> Result<Value> {
-        check_query_shape(sql)?;
+        worker::check_length(sql)?;
+        let permit = worker::thread_slot().await?;
+        // Scoped to the synchronous check: a guard held across the await
+        // below would silence this runtime thread's other tasks, and would
+        // reset another thread's subscriber if the task moved.
+        {
+            let _quiet = worker::quiet();
+            check_query_shape(sql)?;
+        }
         // The tables move to the query's thread with it and come back with
         // its result. A query that times out keeps them. The thread is the
         // query's own rather than one of the runtime's blocking threads, so
@@ -342,6 +345,8 @@ impl SqlSession {
             .name("sql-query".to_string())
             .stack_size(QUERY_STACK_BYTES)
             .spawn(move || {
+                let _permit = permit;
+                let _quiet = worker::quiet();
                 // GlueSQL panics on some input (LPAD cutting text inside a
                 // character), which answers the call rather than ending it.
                 let payloads = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -408,6 +413,11 @@ fn run_select(glue: &mut Glue<MemoryStorage>, sql: &str) -> Result<Vec<Payload>>
     if parsed.is_empty() {
         return Err(Error::validation_error(
             "SQL error: no statement".to_string(),
+        ));
+    }
+    if parsed.len() != 1 {
+        return Err(Error::validation_error(
+            "Supply exactly one SELECT or SHOW COLUMNS statement".to_owned(),
         ));
     }
     let mut statements = parsed

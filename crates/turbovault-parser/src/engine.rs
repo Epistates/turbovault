@@ -23,8 +23,8 @@ use turbovault_core::{
 use crate::ParseOptions;
 use crate::blocks::slugify;
 use crate::frontmatter::{
-    BYTE_ORDER_MARK, FrontmatterBlock, FrontmatterFormat, front_matter_comments, frontmatter_block,
-    lone_cr_to_lf,
+    BYTE_ORDER_MARK, FrontmatterBlock, FrontmatterFormat, frontmatter_block, lone_cr_to_lf,
+    property_exclusions,
 };
 use crate::parsers::link_utils::{
     classify_url, classify_wikilink, link_destination_end, markdown_link_target, split_wikilink,
@@ -163,6 +163,11 @@ impl ExcludedRanges {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParseResult {
     pub frontmatter: Option<Frontmatter>,
+    pub property_error: bool,
+    pub fields: Vec<crate::InlineField>,
+    /// First omitted image label when nested alt text exhausts its budget.
+    pub omitted_label: Option<SourcePosition>,
+    pub blocks: Vec<turbovault_core::Block>,
     /// Where the body starts: past a byte order mark and the front matter
     /// block. Zero when the document has neither.
     pub body_start: usize,
@@ -210,13 +215,14 @@ pub struct ReferenceDefinition {
 pub(crate) fn reference_definitions(content: &str) -> Vec<ReferenceDefinition> {
     let content = &*lone_cr_to_lf(content);
     let body_start = Document::of(content).body_start;
+    let content = crate::visibility::visible_source(content, body_start);
     let parser = Parser::new_ext(&content[body_start..], markdown_options());
     let mut definitions: Vec<ReferenceDefinition> = parser
         .reference_definitions()
         .iter()
         .filter_map(|(label, definition)| {
-            let start = destination_start(content, body_start + definition.span.start)?;
-            let end = link_destination_end(content, start)?;
+            let start = destination_start(&content, body_start + definition.span.start)?;
+            let end = link_destination_end(&content, start)?;
             Some(ReferenceDefinition {
                 label: label.to_string(),
                 target: markdown_link_target(&definition.dest),
@@ -226,6 +232,36 @@ pub(crate) fn reference_definitions(content: &str) -> Vec<ReferenceDefinition> {
         .collect();
     definitions.sort_by_key(|definition| definition.destination.start);
     definitions
+}
+
+/// Reference uses keyed by opening byte, with the exact destination span of
+/// their definition. Use the Markdown parser's label normalization, so two
+/// different labels with the same destination remain independent.
+pub fn reference_destinations(content: &str) -> std::collections::HashMap<usize, Range<usize>> {
+    let source = lone_cr_to_lf(content);
+    let base = Document::of(&source).body_start;
+    let source = crate::visibility::visible_source(&source, base);
+    let mut events = Parser::new_ext(&source[base..], markdown_options()).into_offset_iter();
+    let mut destinations = std::collections::HashMap::new();
+    let mut definitions = std::collections::HashMap::new();
+    while let Some((event, range)) = events.next() {
+        if let Event::Start(Tag::Link { link_type, id, .. } | Tag::Image { link_type, id, .. }) =
+            event
+            && is_reference(link_type)
+            && let Some(definition) = events.reference_definitions().get(&id)
+        {
+            let span = definitions
+                .entry(base + definition.span.start)
+                .or_insert_with_key(|&offset| {
+                    let start = destination_start(&source, offset)?;
+                    Some(start..link_destination_end(&source, start)?)
+                });
+            if let Some(span) = span {
+                destinations.insert(base + range.start, span.clone());
+            }
+        }
+    }
+    destinations
 }
 
 /// Where the destination of the definition whose `[` is at `start` begins:
@@ -280,6 +316,7 @@ fn markdown_options() -> Options {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_MATH
 }
 
 /// How a document divides into front matter and body.
@@ -307,12 +344,12 @@ impl Document {
 }
 
 /// The attribute block that ends a heading, `## Title {#id .class}`.
-struct HeadingAttributes {
+pub(crate) struct HeadingAttributes {
     /// Where the heading's text ends, as an offset into the heading's source:
     /// before the block, and before a closing `##` in front of it.
-    text_end: usize,
+    pub(crate) text_end: usize,
     /// The `#id` the block gives the heading, if it gives one.
-    id: Option<String>,
+    pub(crate) id: Option<String>,
 }
 
 impl HeadingAttributes {
@@ -325,7 +362,7 @@ impl HeadingAttributes {
     /// only when it holds what Pandoc reads as attributes (`#id`, `.class`,
     /// `key=value` and `-`) and its `{` is not escaped, so `{id}`,
     /// `{"a": 1}` and `\{#id}` stay part of the heading's text.
-    fn of(source: &str) -> Option<Self> {
+    pub(crate) fn of(source: &str) -> Option<Self> {
         let opening = source.trim_start_matches(' ');
         let hashes = opening.bytes().take_while(|&byte| byte == b'#').count();
         let is_atx = (1..=6).contains(&hashes)
@@ -438,11 +475,13 @@ fn attribute_block_id(inside: &str) -> Option<Option<String>> {
 ///    and the code block ranges
 /// 2. Regex pass: Extract wikilinks, embeds and tags, skipping excluded ranges
 pub(crate) struct ParseEngine<'a> {
+    original: &'a str,
     /// The document, with a lone `\r` read as the line ending it is. The
     /// swap keeps every byte where it was, so offsets index the caller's
     /// text too.
     content: Cow<'a, str>,
-    index: LineIndex,
+    pub(crate) index: LineIndex,
+    pub(crate) collect_fields: bool,
     source_file: Option<&'a Path>,
     /// The line the last task was found on, as `(line, start, length)`: where
     /// its text starts past the indentation, and how long it is. Tasks can
@@ -454,9 +493,18 @@ pub(crate) struct ParseEngine<'a> {
 impl<'a> ParseEngine<'a> {
     /// Create a new parse engine for the given content.
     pub(crate) fn new(content: &'a str) -> Self {
-        let content = lone_cr_to_lf(content);
+        let original = content;
+        let mut content = lone_cr_to_lf(content);
+        if content.contains("%%") {
+            let body = Document::of(&content).body_start;
+            if let Cow::Owned(masked) = crate::visibility::visible_source(&content, body) {
+                content = Cow::Owned(masked);
+            }
+        }
         Self {
+            original,
             index: LineIndex::new(&content),
+            collect_fields: false,
             content,
             source_file: None,
             task_line: std::cell::Cell::new(None),
@@ -484,11 +532,26 @@ impl<'a> ParseEngine<'a> {
         // Phase 1: pulldown-cmark pass over the body
         // - Extract headings, markdown links, tasks
         // - Build excluded ranges (code blocks, inline code)
-        let excluded = self.pulldown_pass(body_start, options, &mut result);
+        let excluded = if options.parse_tasks
+            || options.parse_callouts
+            || options.parse_tags
+            || options.parse_headings
+            || options.parse_wikilinks
+            || options.parse_markdown_links
+        {
+            self.pulldown_pass(body_start, options, &mut result)
+        } else {
+            ExcludedRanges::default()
+        };
 
         if let Some(block) = &document.frontmatter {
             if options.parse_frontmatter {
                 result.frontmatter = self.parse_frontmatter(block);
+                result.property_error = result.frontmatter.is_none()
+                    && self.content[block.content.clone()].lines().any(|line| {
+                        let line = line.trim();
+                        !line.is_empty() && !line.starts_with('#')
+                    });
             }
 
             // Phase 1.5: Extract wikilinks and embeds from frontmatter values.
@@ -496,16 +559,23 @@ impl<'a> ParseEngine<'a> {
             // Area: "[[Hub]]" and Links: ["[[Doc A]]", "[[Doc B]]"].
             // These are invisible to the body-only regex pass, so we scan them here.
             let frontmatter_text = &self.content[..block.range.end];
-            if options.parse_wikilinks || options.parse_markdown_links {
-                let comments = ExcludedRanges {
-                    ranges: front_matter_comments(frontmatter_text),
+            if (options.parse_wikilinks || options.parse_markdown_links)
+                && frontmatter_text.contains('[')
+                && block.content.len() <= crate::MAX_FRONTMATTER_BYTES
+            {
+                let mut comments = ExcludedRanges {
+                    ranges: property_exclusions(frontmatter_text, block.format),
                 };
+                comments.optimize();
                 if options.parse_wikilinks {
                     self.parse_frontmatter_wikilinks(frontmatter_text, &comments, &mut result);
                 }
-                if options.parse_markdown_links {
-                    self.parse_frontmatter_markdown_links(frontmatter_text, &comments, &mut result);
-                }
+                self.parse_frontmatter_markdown_links(
+                    frontmatter_text,
+                    &comments,
+                    options,
+                    &mut result,
+                );
             }
         }
 
@@ -520,6 +590,10 @@ impl<'a> ParseEngine<'a> {
             result.embeds.sort_by_key(|embed| embed.position.offset);
         }
 
+        if self.collect_fields && body.contains("::") {
+            result.fields =
+                crate::report::inline_fields(body, body_start, |at| excluded.contains(at));
+        }
         if options.parse_tags {
             self.parse_tags(body, body_start, &excluded, &mut result);
         }
@@ -583,6 +657,10 @@ impl<'a> ParseEngine<'a> {
         // text can hold another image. `None` stands for one that is not
         // read as an image, so every end still closes its own start.
         let mut open_images: Vec<Option<OpenImage>> = Vec::new();
+        // Nested images share their alt text. Append each event once and
+        // materialize only the labels actually returned to the caller.
+        let mut alt_text = String::new();
+        let mut label_budget = self.content.len().saturating_mul(8).max(256 * 1024);
 
         let find_callouts = options.parse_callouts && has_callout(&self.content[body_start..]);
         // How many quotes are open, and the one that opened with the last
@@ -591,6 +669,11 @@ impl<'a> ParseEngine<'a> {
         let mut quote_depth = 0usize;
         let mut opened_quote: Option<Range<usize>> = None;
 
+        let mut html = Vec::<(String, usize)>::new();
+        let mut checkbox_end = 0;
+        let mut full_body_bytes = 0usize;
+        let find_blocks = options.parse_headings && self.content[body_start..].contains('^');
+        let mut sections: Vec<(Range<usize>, &str)> = Vec::new();
         for (event, range) in parser {
             // A task's text is its item's first block. What the item holds
             // after that, a sub-list or a second paragraph, is not part of
@@ -612,9 +695,55 @@ impl<'a> ParseEngine<'a> {
                 task.reading = false;
             }
 
+            // Retain outer block bounds only for documents containing IDs.
+            if find_blocks
+                && sections
+                    .last()
+                    .is_none_or(|(prev, _)| prev.end <= range.start)
+            {
+                let kind = match event {
+                    Event::Start(Tag::List(_)) => Some("list"),
+                    Event::Start(Tag::BlockQuote(_)) => Some("quote"),
+                    Event::Start(Tag::Table(_)) => Some("table"),
+                    Event::Start(Tag::Heading { .. }) => Some("heading"),
+                    Event::Start(Tag::Paragraph) => Some("paragraph"),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    sections.push((range.clone(), kind));
+                }
+            }
             let quote_just_opened = opened_quote.take();
 
             match event {
+                Event::InlineHtml(tag) => {
+                    excluded.add(range.clone());
+                    if let Some((closing, name)) = crate::visibility::html_element(&tag) {
+                        if !closing {
+                            html.push((name, range.start));
+                        } else if html.last().is_some_and(|(open, _)| *open == name)
+                            && let Some((_, start)) = html.pop()
+                        {
+                            excluded.add(start..range.end);
+                        }
+                    }
+                }
+                Event::End(TagEnd::Paragraph | TagEnd::TableCell | TagEnd::Item) => {
+                    html.clear();
+                    if options.parse_tasks
+                        && matches!(event, Event::End(TagEnd::Item))
+                        && let Some(Some(task)) = open_items.pop()
+                        && (!task.text.trim().is_empty()
+                            || self.content[task.text_start..]
+                                .trim_start_matches([' ', '\t'])
+                                .chars()
+                                .next()
+                                .is_none_or(|c| matches!(c, '\n' | '\r')))
+                    {
+                        tasks.push((range.start, task.build()));
+                    }
+                }
+                Event::InlineMath(_) | Event::DisplayMath(_) => excluded.add(range),
                 // === Callouts ===
                 Event::Start(Tag::BlockQuote(_)) => {
                     quote_depth += 1;
@@ -627,9 +756,20 @@ impl<'a> ParseEngine<'a> {
                 }
                 Event::Start(Tag::Paragraph) => {
                     if let Some(quote) = quote_just_opened
-                        && let Some(callout) =
-                            self.callout_at(&quote, range.start, quote_depth, options.full_callouts)
+                        && let Some(mut callout) = self.callout_at(&quote, range.start, quote_depth)
                     {
+                        if options.full_callouts {
+                            let budget = self.content.len().saturating_mul(8).max(256 * 1024);
+                            if full_body_bytes.saturating_add(callout.body_position.length)
+                                <= budget
+                            {
+                                callout.content =
+                                    render_callout(&self.content, &callout).unwrap_or_default();
+                                full_body_bytes += callout.content.len();
+                            } else {
+                                callout.body_omitted = true;
+                            }
+                        }
                         result.callouts.push(callout);
                     }
                 }
@@ -648,17 +788,18 @@ impl<'a> ParseEngine<'a> {
                 // Code is text of whatever holds it: a heading, a task, a
                 // link's label.
                 Event::Code(text) => {
-                    if in_heading_text(&current_heading, &range) {
+                    if open_images.is_empty() && in_heading_text(&current_heading, &range) {
                         heading_text.push_str(&text);
                     }
                     if let Some(task) = task_reading(&mut open_items, &range) {
                         task.text.push_str(&text);
+                        task.literal_end = task.text.len();
                     }
                     if current_link.is_some() {
                         link_text.push_str(&text);
                     }
-                    for image in open_images.iter_mut().flatten() {
-                        image.alt.push_str(&text);
+                    if !open_images.is_empty() {
+                        alt_text.push_str(&text);
                     }
                     excluded.add(range.clone());
                 }
@@ -690,6 +831,14 @@ impl<'a> ParseEngine<'a> {
                             HeadingLevel::H6 => 6,
                         };
 
+                        if heading_text.contains("[[") {
+                            heading_text = WIKILINK
+                                .replace_all(&heading_text, |caps: &regex::Captures| {
+                                    let (target, alias) = split_wikilink(&caps[1]);
+                                    alias.unwrap_or(target)
+                                })
+                                .into_owned();
+                        }
                         // Generate anchor if not provided. A heading with no text,
                         // such as one that is only an image, has none, the same
                         // as the block parser reports for it.
@@ -739,12 +888,15 @@ impl<'a> ParseEngine<'a> {
                     }
                     if let Some(task) = task_reading(&mut open_items, &range) {
                         task.text.push_str(&text);
+                        if markdown_link_range_start.is_some() || !open_images.is_empty() {
+                            task.literal_end = task.text.len();
+                        }
                     }
                     if current_link.is_some() {
                         link_text.push_str(&text);
                     }
-                    for image in open_images.iter_mut().flatten() {
-                        image.alt.push_str(&text);
+                    if !open_images.is_empty() {
+                        alt_text.push_str(&text);
                     }
                 }
                 // A line break inside a heading, a task or a label separates
@@ -760,8 +912,8 @@ impl<'a> ParseEngine<'a> {
                     if current_link.is_some() {
                         link_text.push(' ');
                     }
-                    for image in open_images.iter_mut().flatten() {
-                        image.alt.push(' ');
+                    if !open_images.is_empty() {
+                        alt_text.push(' ');
                     }
                 }
 
@@ -769,17 +921,13 @@ impl<'a> ParseEngine<'a> {
                 // The checkbox is read from the item's source, the one way
                 // for every status. pulldown-cmark reports a marker only for
                 // `[ ]` and `[x]`; Obsidian takes any character.
-                Event::Start(Tag::Item) if options.parse_tasks => {
-                    open_items.push(self.task_at(range.start));
-                }
-                Event::End(TagEnd::Item) if options.parse_tasks => {
-                    if let Some(Some(task)) = open_items.pop()
-                        && !task.text.trim().is_empty()
-                    {
-                        tasks.push((range.start, task.build()));
+                Event::Start(Tag::Item) => {
+                    checkbox_end =
+                        checkbox(&self.content[range.start..]).map_or(0, |(_, n)| range.start + n);
+                    if options.parse_tasks {
+                        open_items.push(self.task_at(range.start));
                     }
                 }
-
                 // === Markdown Links ===
                 // `[[Note]]` is a wikilink, but when the note also defines
                 // `[note]: ...`, CommonMark reads the inner `[Note]` as a
@@ -798,11 +946,8 @@ impl<'a> ParseEngine<'a> {
                 // `- [a] text` is a task even when the note defines
                 // `[a]: ...`, which has CommonMark read the checkbox as a
                 // shortcut reference.
-                Event::Start(Tag::Link { .. })
-                    if matches!(
-                        open_items.last(),
-                        Some(Some(task)) if range.end <= task.text_start
-                    ) => {}
+                Event::Start(Tag::Link { .. }) if range.end <= checkbox_end || !html.is_empty() => {
+                }
                 Event::Start(Tag::Link {
                     link_type,
                     dest_url,
@@ -857,7 +1002,8 @@ impl<'a> ParseEngine<'a> {
                 // `![[photo.png]](caption)` is an embed and then a
                 // parenthesis, as a wikilink before one is a wikilink.
                 Event::Start(Tag::Image { .. })
-                    if OPENS_WITH_WIKILINK.is_match(&self.content[range.clone()]) =>
+                    if !html.is_empty()
+                        || OPENS_WITH_WIKILINK.is_match(&self.content[range.clone()]) =>
                 {
                     open_images.push(None);
                 }
@@ -870,7 +1016,7 @@ impl<'a> ParseEngine<'a> {
                         start: range.start,
                         written_as: link_type,
                         destination: dest_url.to_string(),
-                        alt: String::new(),
+                        alt_start: alt_text.len(),
                     }));
                 }
                 Event::End(TagEnd::Image) => {
@@ -887,7 +1033,17 @@ impl<'a> ParseEngine<'a> {
                             && !image.destination.is_empty()
                             && classify_url(&image.destination) != LinkType::ExternalLink
                         {
-                            let alt = image.alt.trim();
+                            let position = SourcePosition::from_offset_indexed(
+                                &self.index,
+                                image.start,
+                                end - image.start,
+                            );
+                            let display_text = bounded_label(
+                                &alt_text[image.alt_start..],
+                                position,
+                                &mut label_budget,
+                                result,
+                            );
                             result.embeds.push(Link {
                                 type_: LinkType::Embed,
                                 source_file: self
@@ -895,12 +1051,8 @@ impl<'a> ParseEngine<'a> {
                                     .map(|p| p.to_path_buf())
                                     .unwrap_or_default(),
                                 target: markdown_link_target(&image.destination),
-                                display_text: (!alt.is_empty()).then(|| alt.to_string()),
-                                position: SourcePosition::from_offset_indexed(
-                                    &self.index,
-                                    image.start,
-                                    end - image.start,
-                                ),
+                                display_text,
+                                position,
                                 resolved_target: None,
                                 is_valid: true,
                             });
@@ -918,7 +1070,59 @@ impl<'a> ParseEngine<'a> {
         result.tasks.extend(tasks.into_iter().map(|(_, task)| task));
 
         excluded.optimize();
+        if find_blocks {
+            self.collect_blocks(body_start, &sections, &excluded, result);
+        }
         excluded
+    }
+
+    fn collect_blocks(
+        &self,
+        base: usize,
+        sections: &[(Range<usize>, &str)],
+        excluded: &ExcludedRanges,
+        result: &mut ParseResult,
+    ) {
+        static ID: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?m)(?:^|[ \t])\^([A-Za-z0-9-]+)[ \t]*\r?$").unwrap());
+        let mut floor = base;
+        for captures in ID.captures_iter(&self.content[base..]) {
+            let id = captures.get(1).unwrap();
+            let marker = base + id.start() - 1;
+            if excluded.contains(marker) {
+                continue;
+            }
+            let i = sections.partition_point(|(span, _)| span.start <= marker);
+            let Some((span, kind)) = i.checked_sub(1).and_then(|i| sections.get(i)) else {
+                continue;
+            };
+            if marker >= span.end {
+                continue;
+            }
+            let mut start = span.start.max(floor);
+            let mut end = marker;
+            let mut kind = *kind;
+            if self.content[start..marker].trim().is_empty() && i >= 2 {
+                let (previous, k) = &sections[i - 2];
+                if previous.end >= floor && self.content[previous.end..marker].trim().is_empty() {
+                    start = previous.start.max(floor);
+                    end = previous.end;
+                    kind = k;
+                }
+            } else if kind == "list" {
+                let (line, _) = self.index.line_col(marker);
+                start = start.max(self.index.line_start(line).unwrap_or(start));
+                kind = "list_item";
+            }
+            let text = self.content[start..end].trim_end();
+            result.blocks.push(turbovault_core::Block {
+                content: text.to_owned(),
+                block_id: Some(id.as_str().to_string()),
+                position: SourcePosition::from_offset_indexed(&self.index, start, text.len()),
+                type_: kind.into(),
+            });
+            floor = base + id.end();
+        }
     }
 
     /// Where a link or image that pulldown-cmark ends at `end` ends in the
@@ -941,13 +1145,7 @@ impl<'a> ParseEngine<'a> {
     /// looks like one, is what makes a marker on a later line the quote's
     /// text, a marker in a code block code, and a callout inside a callout
     /// a callout.
-    fn callout_at(
-        &self,
-        quote: &Range<usize>,
-        text_start: usize,
-        depth: usize,
-        full: bool,
-    ) -> Option<Callout> {
+    fn callout_at(&self, quote: &Range<usize>, text_start: usize, depth: usize) -> Option<Callout> {
         // The first line, not the first paragraph: a quote that opens with
         // an empty `>` line has its text further down.
         if self.content[quote.start..text_start].contains('\n') {
@@ -967,28 +1165,22 @@ impl<'a> ParseEngine<'a> {
             quote.start
         };
 
-        let content = if full {
-            // The quote's lines after the first, without their markers.
-            let mut lines: Vec<&str> = self.content[header_end..quote.end]
-                .lines()
-                .skip(1)
-                .map(|line| without_quote_markers(line, depth))
-                .collect();
-            while lines.last().is_some_and(|line| line.trim().is_empty()) {
-                lines.pop();
-            }
-            lines.join("\n")
-        } else {
-            String::new()
-        };
-
-        Some(Callout {
-            type_: parse_callout_type(header.type_),
-            title: (!header.title.is_empty()).then(|| header.title.to_string()),
-            content,
-            position: SourcePosition::from_offset_indexed(&self.index, start, header_end - start),
-            is_foldable: header.foldable,
-        })
+        let mut callout = Callout::new(
+            parse_callout_type(header.type_),
+            header.type_,
+            SourcePosition::from_offset_indexed(&self.index, start, header_end - start),
+        );
+        callout.title = (!header.title.is_empty()).then(|| header.title.to_string());
+        callout.body_position = SourcePosition::from_offset_indexed(
+            &self.index,
+            header_end,
+            quote.end.saturating_sub(header_end),
+        );
+        callout.quote_depth = depth;
+        callout.is_foldable = header.foldable;
+        callout.initially_expanded = header.expanded;
+        callout.metadata = header.metadata.map(str::to_owned);
+        Some(callout)
     }
 
     /// The task the list item at `item_start` is, when it opens with a
@@ -1009,6 +1201,7 @@ impl<'a> ParseEngine<'a> {
             text_start: item_start + checkbox_len,
             position: SourcePosition::from_offset_indexed(&self.index, start, length),
             text: String::new(),
+            literal_end: 0,
             reading: true,
         })
     }
@@ -1036,7 +1229,16 @@ impl<'a> ParseEngine<'a> {
             let global_start = body_offset + local_start;
 
             // Skip if in excluded range (code block, inline code, etc.)
-            if excluded.contains(global_start) {
+            // Masked comments can hide brackets and create a link that
+            // does not exist in the source. Never expose it to the writer.
+            if excluded.contains(global_start)
+                || crate::visibility::escaped(body, local_start)
+                || (matches!(self.content, Cow::Owned(_))
+                    && self
+                        .original
+                        .get(global_start..global_start + full_match.len())
+                        != Some(full_match.as_str()))
+            {
                 continue;
             }
 
@@ -1088,7 +1290,16 @@ impl<'a> ParseEngine<'a> {
             let global_start = body_offset + local_start;
 
             // Skip if in excluded range
-            if excluded.contains(global_start) {
+            // Masked comments can hide brackets and create a link that
+            // does not exist in the source. Never expose it to the writer.
+            if excluded.contains(global_start)
+                || crate::visibility::escaped(body, local_start)
+                || (matches!(self.content, Cow::Owned(_))
+                    && self
+                        .original
+                        .get(global_start..global_start + full_match.len())
+                        != Some(full_match.as_str()))
+            {
                 continue;
             }
 
@@ -1164,6 +1375,7 @@ impl<'a> ParseEngine<'a> {
                 continue;
             }
             let (target, display_text) = split_wikilink(raw_target);
+            let target = property_target(frontmatter_text, global_start, target);
             let link_type = classify_wikilink(&target);
 
             result.wikilinks.push(Link {
@@ -1191,6 +1403,7 @@ impl<'a> ParseEngine<'a> {
 
             let raw_target = caps.get(1).unwrap().as_str();
             let (target, display_text) = split_wikilink(raw_target);
+            let target = property_target(frontmatter_text, global_start, target);
 
             result.embeds.push(Link {
                 type_: LinkType::Embed,
@@ -1219,6 +1432,7 @@ impl<'a> ParseEngine<'a> {
         &self,
         frontmatter_text: &str,
         comments: &ExcludedRanges,
+        options: &ParseOptions,
         result: &mut ParseResult,
     ) {
         let source = self
@@ -1228,6 +1442,7 @@ impl<'a> ParseEngine<'a> {
 
         let mut links = Vec::new();
         let mut line_start = 0;
+        let mut label_budget = frontmatter_text.len().saturating_mul(8).max(256 * 1024);
         for line in frontmatter_text.split_inclusive('\n') {
             let value = line.trim_start();
             let value_start = line_start + (line.len() - value.len());
@@ -1236,32 +1451,63 @@ impl<'a> ParseEngine<'a> {
                 continue;
             }
 
-            let mut current: Option<(String, usize)> = None;
+            let mut current = Vec::new();
             let mut text = String::new();
             for (event, range) in Parser::new(value).into_offset_iter() {
                 match event {
-                    Event::Start(Tag::Link { dest_url, .. })
-                        if !comments.contains(value_start + range.start) =>
-                    {
-                        current = Some((dest_url.to_string(), range.start));
-                        text.clear();
+                    Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                        let active = !comments.contains(value_start + range.start)
+                            && !OPENS_WITH_WIKILINK.is_match(&value[range.clone()]);
+                        current.push(active.then(|| {
+                            (
+                                dest_url.to_string(),
+                                range.start,
+                                value[range.start..].starts_with('!'),
+                                text.len(),
+                            )
+                        }));
                     }
-                    Event::Text(t) | Event::Code(t) if current.is_some() => text.push_str(&t),
-                    Event::End(TagEnd::Link) => {
-                        if let Some((url, start)) = current.take() {
-                            links.push(Link {
-                                type_: classify_url(&url),
+                    Event::Text(t) | Event::Code(t) if !current.is_empty() => text.push_str(&t),
+                    Event::End(TagEnd::Link | TagEnd::Image) => {
+                        if let Some(Some((url, start, image, label_start))) = current.pop() {
+                            let position = SourcePosition::from_offset_indexed(
+                                &self.index,
+                                value_start + start,
+                                range.end - start,
+                            );
+                            let display_text = if image {
+                                bounded_label(
+                                    &text[label_start..],
+                                    position,
+                                    &mut label_budget,
+                                    result,
+                                )
+                            } else {
+                                Some(text[label_start..].trim().to_string())
+                            };
+                            let link = Link {
+                                type_: if image {
+                                    LinkType::Embed
+                                } else {
+                                    classify_url(&url)
+                                },
                                 source_file: source.clone(),
                                 target: markdown_link_target(&url),
-                                display_text: Some(text.trim().to_string()),
-                                position: SourcePosition::from_offset_indexed(
-                                    &self.index,
-                                    value_start + start,
-                                    range.end - start,
-                                ),
+                                display_text,
+                                position,
                                 resolved_target: None,
                                 is_valid: true,
-                            });
+                            };
+                            if image {
+                                if options.parse_wikilinks
+                                    && !url.is_empty()
+                                    && classify_url(&url) != LinkType::ExternalLink
+                                {
+                                    result.embeds.push(link);
+                                }
+                            } else if options.parse_markdown_links {
+                                links.push(link);
+                            }
                         }
                     }
                     _ => {}
@@ -1350,6 +1596,8 @@ struct CalloutHeader<'a> {
     type_: &'a str,
     /// Whether a `+` or `-` follows the type.
     foldable: bool,
+    expanded: Option<bool>,
+    metadata: Option<&'a str>,
     /// The text after that, without the space around it. Empty when the
     /// callout has no title.
     title: &'a str,
@@ -1370,6 +1618,10 @@ impl<'a> CalloutHeader<'a> {
         if type_.is_empty() || identifier.contains('[') {
             return None;
         }
+        let expanded = rest
+            .strip_prefix('+')
+            .map(|_| true)
+            .or_else(|| rest.strip_prefix('-').map(|_| false));
         let (foldable, rest) = match rest.strip_prefix(['+', '-']) {
             Some(rest) => (true, rest),
             None => (false, rest),
@@ -1377,9 +1629,33 @@ impl<'a> CalloutHeader<'a> {
         Some(Self {
             type_,
             foldable,
+            expanded,
+            metadata: identifier.split_once('|').map(|(_, data)| data),
             title: rest.trim(),
         })
     }
+}
+
+fn render_callout(source: &str, callout: &Callout) -> Option<String> {
+    let pos = callout.body_position;
+    let text = source.get(pos.offset..pos.offset.checked_add(pos.length)?)?;
+    let mut lines: Vec<_> = text
+        .lines()
+        .skip(1)
+        .map(|line| without_quote_markers(line, callout.quote_depth))
+        .collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    Some(lines.join("\n"))
+}
+
+/// Render one callout on demand against the same source as its header.
+/// This also works for a body omitted by the bulk expansion budget.
+pub fn callout_body(source: &str, callout: &Callout) -> Option<String> {
+    let source = lone_cr_to_lf(source);
+    let visible = crate::visibility::visible_source(&source, Document::of(&source).body_start);
+    render_callout(&visible, callout)
 }
 
 /// `line` without the `>` markers of the `depth` quotes it sits in, and the
@@ -1404,8 +1680,23 @@ struct OpenImage {
     written_as: CmLinkType,
     /// Its destination, as written.
     destination: String,
-    /// Its alt text so far.
-    alt: String,
+    /// Start in the shared alt text buffer.
+    alt_start: usize,
+}
+
+fn bounded_label(
+    text: &str,
+    position: SourcePosition,
+    budget: &mut usize,
+    result: &mut ParseResult,
+) -> Option<String> {
+    if text.len() > *budget {
+        result.omitted_label.get_or_insert(position);
+        return None;
+    }
+    *budget -= text.len();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// A task whose list item is still open.
@@ -1420,6 +1711,7 @@ struct OpenTask {
     position: SourcePosition,
     /// The task's text so far.
     text: String,
+    literal_end: usize,
     /// Whether the item's first block, which is the task's text, is still
     /// being read.
     reading: bool,
@@ -1427,13 +1719,19 @@ struct OpenTask {
 
 impl OpenTask {
     fn build(self) -> TaskItem {
-        TaskBuilder {
-            content: self.text.trim().to_string(),
+        let (literal, suffix) = self.text.split_at(self.literal_end);
+        let mut task = TaskBuilder {
+            content: suffix.trim().to_owned(),
             is_completed: crate::models::TaskStatus::from_marker(self.status).is_completed(),
             status: Some(self.status),
             position: self.position,
         }
-        .build()
+        .build();
+        if !literal.is_empty() {
+            let keep = suffix.len() - suffix.trim_start().len() + task.content.len();
+            task.content = self.text[..self.literal_end + keep].trim().to_string();
+        }
+        task
     }
 }
 
@@ -1475,6 +1773,24 @@ fn checkbox(item: &str) -> Option<(char, usize)> {
         .next()
         .is_none_or(char::is_whitespace)
         .then_some((status, item.len() - after.len()))
+}
+
+fn property_target(source: &str, start: usize, target: String) -> String {
+    if !target.contains(['\\', '\'']) {
+        return target;
+    }
+    let prefix = source[..start].trim_end_matches('!');
+    if prefix.ends_with('\'')
+        && source
+            .trim_start_matches(BYTE_ORDER_MARK)
+            .starts_with("---")
+    {
+        target.replace("''", "'")
+    } else if prefix.ends_with('"') {
+        target.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        target
+    }
 }
 
 /// Whether `inner` is two or more numbers with commas between them, the

@@ -25,6 +25,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::safe_fs::PROTECTED_FOLDERS;
 
 /// Where runtime vault registration may point. See the module docs.
 #[derive(Debug, Clone, Default)]
@@ -161,12 +162,6 @@ impl Places {
     }
 }
 
-/// Folders a vault keeps away from the note tools, because what is in them
-/// is run or trusted: Git hooks, Obsidian plugins, TurboVault's own audit
-/// trail, installed packages. Registered as a vault, each would be open to
-/// them.
-const PROTECTED_FOLDERS: [&str; 4] = [".git", ".obsidian", ".turbovault", "node_modules"];
-
 /// Why `path` (resolved) is never registrable at runtime, or `None`.
 fn refusal(path: &Path, places: &Places) -> Option<&'static str> {
     if path.parent().is_none() {
@@ -184,12 +179,14 @@ fn refusal(path: &Path, places: &Places) -> Option<&'static str> {
              which the note tools keep out of reach",
         );
     }
-    if let Some(temp) = &places.temp
-        && path.starts_with(temp)
-        && path != temp
-    {
-        return None;
-    }
+    // The temp folder is open for scratch vaults, but never as a way round
+    // the home directory: a home inside it (a disposable HOME, a CI runner)
+    // keeps every home rule. A temp folder inside the home directory
+    // (Windows keeps it under AppData) is still open.
+    let in_temp = places
+        .temp
+        .as_ref()
+        .is_some_and(|temp| path.starts_with(temp) && path != temp);
     if let Some(home) = &places.home {
         if path == home {
             return Some("it is the home directory");
@@ -197,11 +194,19 @@ fn refusal(path: &Path, places: &Places) -> Option<&'static str> {
         if home.starts_with(path) {
             return Some("it contains the home directory");
         }
-        if let Ok(rest) = path.strip_prefix(home)
+        let home_in_temp = places
+            .temp
+            .as_ref()
+            .is_some_and(|temp| home.starts_with(temp));
+        if (!in_temp || home_in_temp)
+            && let Ok(rest) = path.strip_prefix(home)
             && let Some(reason) = refusal_under_home(rest)
         {
             return Some(reason);
         }
+    }
+    if in_temp {
+        return None;
     }
     for dir in &places.system {
         if path.starts_with(dir) || dir.starts_with(path) {
@@ -400,6 +405,37 @@ mod tests {
             VaultRootPolicy::anywhere()
                 .check(&home.join(".ssh"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_home_directory_inside_the_temp_folder_keeps_its_rules() {
+        let temp = std::env::temp_dir();
+        let home = temp.join("disposable-home");
+        let places = Places {
+            home: Some(home.clone()),
+            temp: Some(temp.clone()),
+            system: Vec::new(),
+        };
+        assert_eq!(refusal(&home, &places), Some("it is the home directory"));
+        assert!(refusal(&home.join(".ssh"), &places).is_some());
+        assert_eq!(refusal(&home.join("Notes"), &places), None);
+        assert_eq!(refusal(&temp.join("scratch-vault"), &places), None);
+    }
+
+    #[test]
+    fn a_temp_folder_inside_the_home_directory_stays_open() {
+        let home = PathBuf::from("/home/someone");
+        let temp = home.join("AppData/Local/Temp");
+        let places = Places {
+            home: Some(home.clone()),
+            temp: Some(temp.clone()),
+            system: Vec::new(),
+        };
+        assert_eq!(refusal(&temp.join("vault"), &places), None);
+        assert_eq!(
+            refusal(&home.join("AppData/Roaming/vault"), &places),
+            Some("it is inside AppData, which holds application data")
         );
     }
 

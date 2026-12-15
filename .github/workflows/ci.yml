@@ -245,8 +245,7 @@ jobs:
       # vulnerable crate there needs its own check.
       - name: Run security audit
         run: |
-          cargo audit --deny warnings
-          cargo audit --deny warnings --file fuzz/Cargo.lock
+          bash scripts/check-advisories.sh
       - name: Run cargo-deny (advisories, licenses, bans, sources)
         run: cargo deny check
 

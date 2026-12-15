@@ -10,6 +10,10 @@
 all-features = true
 
 [advisories]
+# Exception review 2026-12-14. Recheck by 2027-03-14 or on upstream changes.
+# The release maintainer owns chrono, the SQL maintainer owns im,
+# sized-chunks and bitmaps, and the vector maintainer owns fxhash,
+# number_prefix and paste. Remove exceptions as the dependencies leave.
 # Report unmaintained and unsound crates anywhere in the graph, not only the
 # ones a workspace crate names directly: the transitive ones ship in the
 # release binaries all the same.

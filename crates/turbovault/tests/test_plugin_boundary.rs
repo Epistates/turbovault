@@ -597,6 +597,32 @@ async fn config_reads_are_limited_to_declared_paths() {
     );
 }
 
+/// A config file is a few lines of settings. One over the host's limit is
+/// refused rather than read into memory whole, and a normal one still reads.
+#[tokio::test]
+async fn config_reads_are_bounded() {
+    let declared = ".obsidian/plugins/example/data.json";
+    let harness = Harness::new(PluginCapabilities::none().with_config_read(declared)).await;
+    std::fs::create_dir_all(harness.path().join(".obsidian/plugins/example")).expect("config dir");
+
+    std::fs::write(harness.path().join(declared), vec![b' '; 1024 * 1024 + 1])
+        .expect("large config file");
+    let refused = harness
+        .call("probe_read_config", serde_json::json!({"path": declared}))
+        .await;
+    assert!(
+        is_error(&refused),
+        "a config file over the limit must be refused: {refused:?}"
+    );
+
+    std::fs::write(harness.path().join(declared), vec![b' '; 1024 * 1024])
+        .expect("config file at the limit");
+    harness
+        .call("probe_read_config", serde_json::json!({"path": declared}))
+        .await
+        .expect("a config file at the limit is read");
+}
+
 /// A plugin that declares an unnormalized or out-of-scope capability must stop
 /// the server from assembling, not fail confusingly at the first call.
 #[test]

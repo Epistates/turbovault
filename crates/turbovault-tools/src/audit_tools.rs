@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use turbovault_audit::{AuditEntry, AuditFilter, AuditLog, AuditStats};
 use turbovault_audit::{
-    RollbackEngine, RollbackPreview, RollbackResult, SnapshotStore, UndoStep, is_replaced_by_move,
+    DEFAULT_READ_LIMIT, RollbackEngine, RollbackPreview, RollbackResult, SnapshotStore, UndoStep,
+    is_replaced_by_move,
 };
 use turbovault_core::prelude::*;
 use turbovault_core::{Change, ChangePlan};
@@ -113,6 +114,7 @@ fn step_paths(step: &UndoStep) -> Vec<String> {
 pub struct AuditTools {
     audit_log: Arc<AuditLog>,
     snapshot_store: Arc<SnapshotStore>,
+    read_limit: u64,
 }
 
 impl AuditTools {
@@ -121,7 +123,16 @@ impl AuditTools {
         Self {
             audit_log,
             snapshot_store,
+            read_limit: DEFAULT_READ_LIMIT,
         }
+    }
+
+    /// The most bytes a note may have for [`Self::rollback_preview`] and
+    /// [`Self::rollback_execute`] to read it ([`DEFAULT_READ_LIMIT`] unless
+    /// set). The rollbacks that go through a manager use its own budget.
+    pub fn with_read_limit(mut self, limit: u64) -> Self {
+        self.read_limit = limit;
+        self
     }
 
     /// Query audit log with filters
@@ -140,7 +151,8 @@ impl AuditTools {
         operation_id: &str,
         vault_path: &std::path::Path,
     ) -> Result<RollbackPreview> {
-        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone());
+        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone())
+            .with_read_limit(self.read_limit);
         engine.preview(operation_id, vault_path).await
     }
 
@@ -150,7 +162,8 @@ impl AuditTools {
         operation_id: &str,
         vault_path: &std::path::Path,
     ) -> Result<RollbackResult> {
-        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone());
+        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone())
+            .with_read_limit(self.read_limit);
         engine.execute(operation_id, vault_path).await
     }
 
@@ -170,7 +183,8 @@ impl AuditTools {
         operation_id: &str,
         force: bool,
     ) -> Result<RollbackResult> {
-        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone());
+        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone())
+            .with_read_limit(manager.read_budget());
         let plan = engine
             .plan_undo(operation_id, manager.vault_path(), force)
             .await?;
@@ -252,7 +266,8 @@ impl AuditTools {
                 "no audit entries for transaction {transaction_id}. Use audit_log to find one"
             )));
         }
-        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone());
+        let engine = RollbackEngine::new(self.audit_log.clone(), self.snapshot_store.clone())
+            .with_read_limit(manager.read_budget());
         let undone: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
         let rollback_id = ChangePlan::new_transaction_id();
         let mut change = ChangePlan::new(format!("Roll back transaction {transaction_id}"))

@@ -55,7 +55,12 @@ impl BatchTools {
             executed: report.executed,
             total: report.total,
             failed_at: report.failed_at,
-            changes: report.changes,
+            changes: report
+                .records
+                .iter()
+                .filter(|record| record.status == OperationStatus::Applied)
+                .map(|record| record.operation.clone())
+                .collect(),
             errors: report.errors,
             records,
             transaction_id: report.transaction_id,
@@ -96,7 +101,13 @@ impl BatchTools {
             return Ok(ran.finished(started));
         }
 
-        self.manager.ensure_fresh_now().await;
+        let guarded = operations.iter().any(link_sensitive);
+        let revision = if guarded {
+            self.manager.verify_links().await?
+        } else {
+            self.manager.ensure_fresh_now().await;
+            self.manager.index_generation()
+        };
         let Planned {
             mut plan,
             spans,
@@ -108,6 +119,11 @@ impl BatchTools {
                 return Ok(ran.finished(started));
             }
         };
+        if guarded && self.manager.verify_links().await? != revision {
+            return Err(Error::concurrency_error(
+                "Vault changed during batch planning. Review links and retry.".to_string(),
+            ));
+        }
         plan.message = message.to_string();
         // Its entries carry the batch's id, which audit_log and rollback_note
         // take to show or undo the whole batch.
@@ -123,6 +139,8 @@ impl BatchTools {
             }
         };
 
+        ran.report.commit = outcome.commit.clone();
+        ran.report.recovery_pending = outcome.recovery_pending;
         // A direct apply that stopped partway comes back as `Ok` carrying
         // its error and the change that stopped it. The operations before
         // that one landed; the change index is turned into an operation one
@@ -264,6 +282,12 @@ impl BatchTools {
             seen_paths.extend(own);
         }
 
+        // A new linker and its target never collide by write path. Verify
+        // the combined plan before either backend can publish any of it.
+        if operations.len() > 1 && operations.iter().any(link_sensitive) {
+            self.validate_final_links(operations, &plan, &op_spans)
+                .await?;
+        }
         Ok(Planned {
             plan,
             spans: op_spans,
@@ -332,7 +356,7 @@ impl BatchTools {
         dest_expected_hash: Option<&str>,
         message: &str,
     ) -> Result<Vec<String>> {
-        self.manager.ensure_fresh_now().await;
+        let generation = self.manager.verify_links().await?;
         let mut moves = Vec::new();
         let request = MoveRequest {
             from,
@@ -346,6 +370,11 @@ impl BatchTools {
         // A best-effort direct apply that stopped mid-plan comes back as `Ok`
         // carrying its error (M5 S2), so re-raise it rather than reporting a
         // half-rewritten move as a success.
+        if self.manager.verify_links().await? != generation {
+            return Err(Error::concurrency_error(
+                "Vault changed during link planning. Review links and retry.".to_string(),
+            ));
+        }
         let outcome = self.manager.apply_changes_with_moves(&plan, &moves).await?;
         stopped_partway(outcome, &format!("move of {from} to {to}"))?;
         Ok(updated)
@@ -361,17 +390,141 @@ impl BatchTools {
         expected_hash: Option<&str>,
         message: &str,
     ) -> Result<Vec<String>> {
-        self.manager.ensure_fresh_now().await;
+        let generation = self.manager.verify_links().await?;
         let (plan, updated) = self
             .fold_delete_with_stale_links(ChangePlan::new(message.to_string()), path, expected_hash)
             .await?;
         // Same re-raise as `move_file_with_link_updates`.
+        if self.manager.verify_links().await? != generation {
+            return Err(Error::concurrency_error(
+                "Vault changed during link planning. Review links and retry.".to_string(),
+            ));
+        }
         let outcome = self.manager.apply_changes(&plan).await?;
         stopped_partway(outcome, &format!("delete of {path}"))?;
         Ok(updated)
     }
 
     // -------- internals (ported from git_file_tools.rs) --------
+
+    async fn validate_final_links(
+        &self,
+        operations: &[BatchOperation],
+        plan: &ChangePlan,
+        spans: &[Range<usize>],
+    ) -> std::result::Result<(), PlanFailure> {
+        let root = self.manager.vault_path();
+        let parser = turbovault_parser::Parser::new(root.clone());
+        let mut after = turbovault_graph::LinkGraph::with_root(root.clone());
+        let touched: std::collections::HashSet<_> = plan.touched_paths().into_iter().collect();
+        let mut removed = std::collections::HashMap::new();
+        let mut links = Vec::new();
+        let mut cards = Vec::new();
+        for file in self.manager.cached_notes().await {
+            if !touched.contains(&self.manager.relative_path(&file.path)) {
+                after
+                    .add_file(&file)
+                    .map_err(|error| PlanFailure { index: 0, error })?;
+            }
+        }
+        for (index, (op, span)) in operations.iter().zip(spans).enumerate() {
+            let failed = |error| PlanFailure { index, error };
+            if link_sensitive(op) {
+                let source = match op {
+                    BatchOperation::MoveNote { from, .. } => from,
+                    _ => op.target(),
+                };
+                let source = self
+                    .manager
+                    .resolve_path(Path::new(source))
+                    .map_err(failed)?;
+                removed.insert(source, index);
+            }
+            for change in &plan.changes[span.clone()] {
+                match change {
+                    Change::Upsert { path, content }
+                        if turbovault_core::is_note(Path::new(path)) =>
+                    {
+                        let text = std::str::from_utf8(content).map_err(|_| {
+                            failed(Error::validation_error("Invalid note text".to_string()))
+                        })?;
+                        let file = parser.parse_file(&root.join(path), text).map_err(failed)?;
+                        after.add_file(&file).map_err(failed)?;
+                        links.push((index, file.path, file.links));
+                    }
+                    Change::Upsert { path, content } if crate::canvas_tools::is_canvas(path) => {
+                        let text = std::str::from_utf8(content).map_err(|_| {
+                            failed(Error::validation_error("Invalid canvas text".to_owned()))
+                        })?;
+                        let canvas = turbovault_parser::parse_canvas(text)
+                            .map_err(|e| failed(Error::parse_error(e)))?;
+                        let mut outgoing = Vec::new();
+                        for reference in canvas.references() {
+                            match reference {
+                                turbovault_parser::CanvasReference::Background {
+                                    path: target,
+                                    ..
+                                }
+                                | turbovault_parser::CanvasReference::File {
+                                    path: target, ..
+                                } => cards.push((index, path, target)),
+                                turbovault_parser::CanvasReference::Text { link, .. } => {
+                                    outgoing.push(link)
+                                }
+                            }
+                        }
+                        links.push((index, root.join(path), outgoing));
+                    }
+                    Change::Rename { from, to } => {
+                        if let Some(note) = self.manager.cached_note(&root.join(from)).await {
+                            let mut file = (*note).clone();
+                            file.path = root.join(to);
+                            after.add_file(&file).map_err(failed)?;
+                            links.push((index, file.path, file.links));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let graph = self.manager.link_graph_flushed().await;
+        for (index, path, target) in cards {
+            if removed.iter().any(|(old, other)| {
+                *other != index
+                    && crate::canvas_tools::same_vault_path(
+                        &self.manager.relative_path(old),
+                        &target,
+                    )
+            }) {
+                return Err(PlanFailure {
+                    index,
+                    error: Error::validation_error(format!(
+                        "Batch link conflict: {path} references a moved or deleted file."
+                    )),
+                });
+            }
+        }
+        let before = graph.read().await;
+        for (index, source, outgoing) in links {
+            for link in outgoing {
+                if let Some(old) = before.resolve_from(&source, &link.target)
+                    && let Some(&other) = removed.get(old)
+                    && other != index
+                    && after.resolve_from(&source, &link.target) != Some(old)
+                {
+                    return Err(PlanFailure {
+                        index,
+                        error: Error::validation_error(format!(
+                            "Batch link conflict: {} links to {} moved or deleted by operation {other}. Split the batch and review links.",
+                            self.manager.relative_path(&source),
+                            self.manager.relative_path(old)
+                        )),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// Fold `op` onto `plan`. A move that copies its note to the new path
     /// and removes the old one is added to `moves` (see [`Planned::moves`]).
@@ -470,7 +623,7 @@ impl BatchTools {
                 // This was a text replace over the whole note, which also
                 // rewrote prose, headings, code and longer names.
                 let updated =
-                    crate::wikilink_rewriter::retarget_links(&current, old_target, new_target);
+                    crate::wikilink_rewriter::try_retarget_links(&current, old_target, new_target)?;
                 self.replace_what_was_read(plan, file, &current, updated, expected_hash.as_deref())?
             }
             BatchOperation::EditNote {
@@ -769,7 +922,7 @@ impl BatchTools {
                 new: to,
                 name_reaches_it: after.reaches_moved(full_src, &new_name),
             };
-            let rewritten = rewrite_links_to_moved(&rel_str, &src_content, &links, &moved);
+            let rewritten = rewrite_links_to_moved(&rel_str, &src_content, &links, &moved)?;
             if rewritten == src_content {
                 continue;
             }
@@ -806,7 +959,7 @@ impl BatchTools {
         let moved = if ends.same_file {
             None
         } else {
-            Some(self.with_own_links_moved(&ends, &content, &after).await)
+            Some(self.with_own_links_moved(&ends, &content, &after).await?)
         };
         // A move that changes no bytes, its own or another note's, is a
         // rename too: the note moves as it is, and the audit trail records
@@ -1046,7 +1199,11 @@ impl BatchTools {
         let mut notes = self.manager.cached_notes().await;
         notes.sort_by(|a, b| a.path.cmp(&b.path));
         for note in notes {
-            if !mentions(&note.content, &old_name) {
+            if !note
+                .links
+                .iter()
+                .any(|link| points_here(&note.path, &link.target))
+            {
                 continue;
             }
             let rel = self.manager.relative_path(&note.path);
@@ -1060,7 +1217,7 @@ impl BatchTools {
                 new: to,
                 name_reaches_it: name_reaches_it(&note.path),
             };
-            let rewritten = rewrite_links_to_moved(&rel, &content, &links, &moved);
+            let rewritten = rewrite_links_to_moved(&rel, &content, &links, &moved)?;
             if rewritten != content {
                 let hash = self.manager.hash_bytes(content.as_bytes())?;
                 link_updates.push((rel, rewritten, hash));
@@ -1138,7 +1295,7 @@ impl BatchTools {
         ends: &MoveEnds,
         content: &str,
         after: &AfterMove,
-    ) -> String {
+    ) -> Result<String> {
         use crate::wikilink_rewriter::{
             Moved, OwnLinks, folder_relative_candidates, rewrite_own_links,
         };
@@ -1410,26 +1567,6 @@ fn graph_of_files(files: impl Iterator<Item = PathBuf>) -> Result<turbovault_gra
     Ok(graph)
 }
 
-/// Whether `content` has `name` in it, as written or as a Markdown link
-/// escapes it, without regard to case. A note that doesn't can't link to the
-/// file of that name, and needn't be parsed to find out.
-fn mentions(content: &str, name: &str) -> bool {
-    let escaped = turbovault_parser::parsers::link_utils::markdown_link_path(name);
-    [name, escaped.as_str()].into_iter().any(|needle| {
-        if needle.is_empty() {
-            false
-        } else if needle.is_ascii() {
-            // Most names, and asked of every note in the vault: no copy.
-            content
-                .as_bytes()
-                .windows(needle.len())
-                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-        } else {
-            content.to_lowercase().contains(&needle.to_lowercase())
-        }
-    })
-}
-
 /// Fold the move in `ends` onto `plan` as one rename, with no guard on the
 /// destination: a rename by case replaces nothing, since the destination is
 /// the source's own file, and any other caller adds the guard it needs.
@@ -1531,6 +1668,16 @@ fn changed_paths(changes: &[Change]) -> Vec<String> {
         .collect()
 }
 
+fn link_sensitive(op: &BatchOperation) -> bool {
+    match op {
+        BatchOperation::DeleteNote { on_backlinks, .. } => on_backlinks.as_deref() != Some("force"),
+        BatchOperation::MoveNote {
+            update_backlinks, ..
+        } => update_backlinks.unwrap_or(true),
+        _ => false,
+    }
+}
+
 /// Why a batch couldn't be planned, and which operation it is about.
 struct PlanFailure {
     index: usize,
@@ -1546,35 +1693,24 @@ struct RanBatch {
 impl RanBatch {
     /// A batch of `operations` before any of them has run.
     fn new(operations: &[BatchOperation]) -> Self {
-        Self {
-            report: BatchReport {
+        let mut report = BatchReport::new(uuid::Uuid::new_v4().to_string(), operations.len());
+        report.records = operations
+            .iter()
+            .enumerate()
+            .map(|(index, operation)| OperationReport {
+                operation_index: index,
+                kind: operation.kind().to_string(),
+                operation: describe_op(operation),
+                path: operation.target().to_string(),
+                status: OperationStatus::NotApplied,
                 success: false,
-                executed: 0,
-                total: operations.len(),
-                failed_at: None,
-                partial: false,
-                changes: Vec::new(),
-                errors: Vec::new(),
-                records: operations
-                    .iter()
-                    .enumerate()
-                    .map(|(index, operation)| OperationReport {
-                        operation_index: index,
-                        kind: operation.kind().to_string(),
-                        operation: describe_op(operation),
-                        path: operation.target().to_string(),
-                        status: OperationStatus::NotApplied,
-                        success: false,
-                        hash: None,
-                        links_updated: Vec::new(),
-                        affected_files: Vec::new(),
-                        error: None,
-                    })
-                    .collect(),
-                transaction_id: uuid::Uuid::new_v4().to_string(),
-                duration_ms: 0,
-            },
-        }
+                hash: None,
+                links_updated: Vec::new(),
+                affected_files: Vec::new(),
+                error: None,
+            })
+            .collect();
+        Self { report }
     }
 
     /// Record that the batch stopped on `error`, at operation `index` when
@@ -1604,13 +1740,6 @@ impl RanBatch {
         self.report
             .records
             .retain(|record| record.status != OperationStatus::NotApplied);
-        self.report.changes = self
-            .report
-            .records
-            .iter()
-            .filter(|record| record.status == OperationStatus::Applied)
-            .map(|record| record.operation.clone())
-            .collect();
         self.report.duration_ms = started.elapsed().as_millis() as u64;
         self
     }

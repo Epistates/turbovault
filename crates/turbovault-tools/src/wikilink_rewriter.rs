@@ -34,28 +34,19 @@
 //! [`retarget_links`] picks the links written as one target and writes
 //! another in its place, which is the batch `UpdateLinks` operation.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use turbovault_core::okf::{escape_link_path, normalize_link_target, unescape_link_path};
-use turbovault_core::{Link, LinkType};
-use turbovault_parser::parsers::link_utils::{
-    link_destination_end, markdown_link_path, markdown_link_target,
-};
+use turbovault_core::{Error, Link, Result as VaultResult};
+use turbovault_parser::parsers::link_utils::markdown_link_path;
 
 /// Every wikilink, embed, internal Markdown link and Markdown image in
 /// `content`, with the spans the parser reports. Links inside code are not
 /// links and are not returned, and neither are external URLs or same-note
 /// anchors.
 pub fn links_in(content: &str) -> Vec<Link> {
-    let mut links = turbovault_parser::parse_wikilinks(content);
-    links.extend(turbovault_parser::parse_embeds(content));
-    links.extend(
-        turbovault_parser::parse_markdown_links(content)
-            .into_iter()
-            .filter(|link| !matches!(link.type_, LinkType::ExternalLink | LinkType::Anchor)),
-    );
-    links
+    turbovault_parser::internal_links(content)
 }
 
 /// Rewrite every wikilink in `content` that targets `old_vault_path`
@@ -93,6 +84,14 @@ pub fn wrap_wikilinks_as_stale(content: &str, deleted_vault_path: &str) -> Strin
 /// `.md` extension or to a leading `./`. A link keeps its form: its alias,
 /// fragment, embed marker, and `.md` extension if it had one.
 pub fn retarget_links(content: &str, old_target: &str, new_target: &str) -> String {
+    try_retarget_links(content, old_target, new_target).unwrap_or_else(|_| content.to_owned())
+}
+
+pub(crate) fn try_retarget_links(
+    content: &str,
+    old_target: &str,
+    new_target: &str,
+) -> VaultResult<String> {
     let old = written_key(old_target);
     let new_path = strip_md(new_target.trim());
     let links: Vec<Link> = links_in(content)
@@ -189,6 +188,7 @@ fn rewrite(
             })
         }
     }
+    .unwrap_or_else(|_| content.to_owned())
 }
 
 /// A move, as the rewriter is told of it.
@@ -212,7 +212,7 @@ pub(crate) fn rewrite_links_to_moved(
     content: &str,
     links: &[Link],
     moved: &Moved,
-) -> String {
+) -> VaultResult<String> {
     let old_parts = parts_of(moved.old);
     let new_path = strip_md(moved.new);
     let source_dir = folder_of(source_vault_path);
@@ -257,7 +257,7 @@ pub(crate) struct OwnLinks<'a> {
 ///
 /// Everything else is left as written: a name that is one note's alone, or
 /// a path from the vault root, means the same wherever the note is.
-pub(crate) fn rewrite_own_links(content: &str, own: &OwnLinks) -> String {
+pub(crate) fn rewrite_own_links(content: &str, own: &OwnLinks) -> VaultResult<String> {
     let old_parts = parts_of(own.moved.old);
     let new_path = strip_md(own.moved.new);
     let old_dir = folder_of(own.moved.old);
@@ -410,109 +410,160 @@ struct Written<'a> {
 /// A reference link, `[x][ref]`, holds no destination of its own; the
 /// definition it goes through, `[ref]: old.md`, does. Rewriting that
 /// definition re-points every link through it at once.
-fn repath(content: &str, links: &[Link], new_path: impl Fn(&Written) -> Option<String>) -> String {
-    let mut spans = link_spans(links);
-    let referenced: HashSet<&str> = links
-        .iter()
-        .filter(|link| is_reference_link(content, link))
-        .map(|link| link.target.as_str())
-        .collect();
-    if !referenced.is_empty() {
-        spans.extend(
-            turbovault_parser::parse_reference_definitions(content)
-                .into_iter()
-                .filter(|definition| referenced.contains(definition.target.as_str()))
-                .map(|definition| (definition.destination, Span::Destination)),
-        );
-    }
-
-    // A link in a property sits inside a YAML scalar, and the new path has
-    // to be written the way that scalar is quoted.
-    let properties = turbovault_parser::frontmatter_block(content)
-        .filter(|block| block.format == turbovault_parser::FrontmatterFormat::Yaml)
-        .map(|block| block.content);
-    let quoting_at = |start: usize| match &properties {
-        Some(yaml) if yaml.contains(&start) => {
-            Quoting::at(&content[yaml.clone()], start - yaml.start)
-        }
-        _ => Quoting::None,
+fn repath(
+    content: &str,
+    links: &[Link],
+    new_path: impl Fn(&Written) -> Option<String>,
+) -> VaultResult<String> {
+    use turbovault_parser::{FrontmatterFormat, frontmatter_block};
+    let unsafe_edit = || {
+        Error::validation_error(
+            "Cannot safely rewrite a link or property. No changes were applied.".to_owned(),
+        )
     };
-    let edit = |span: &str, start: usize, kind: Span| {
-        let quoting = quoting_at(start);
-        if kind == Span::Destination {
-            return repath_destination(span, quoting, &new_path);
-        }
-        let Some((open, inner)) = open_bracket(span) else {
-            let (start, end) = markdown_destination(span)?;
-            let destination = repath_destination(&span[start..end], quoting, &new_path)?;
-            return Some(format!("{}{destination}{}", &span[..start], &span[end..]));
+    let mut destinations = turbovault_parser::DestinationMap::new(content);
+    let block = frontmatter_block(content);
+    let mut edits = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    let mut property_edit = false;
+    let mut toml = None;
+    for link in links {
+        let path = link.target.split('#').next().unwrap_or_default();
+        let Some(mut replacement) = new_path(&Written {
+            path,
+            markdown: !is_wikilink(content, link),
+        }) else {
+            continue;
         };
-        let inner = inner.strip_suffix("]]")?;
-        let path_end = path_end(inner);
-        let path = new_path(&Written {
-            path: &inner[..path_end],
-            markdown: false,
-        })?;
-        Some(format!(
-            "{open}{}{}]]",
-            quoting.escape(path),
-            &inner[path_end..]
-        ))
-    };
-
-    let rewritten = splice(content, spans.clone(), edit);
-    // The quoting above is read off the text, not parsed. Should a rewrite
-    // ever leave properties that parsed unreadable, the links in them stay
-    // as they were: a stale link is one broken link, and broken YAML costs
-    // the note every property and tag it has.
-    let Some(yaml) = &properties else {
-        return rewritten;
-    };
-    let parses = |note: &str| {
-        turbovault_parser::frontmatter_block(note).is_none_or(|block| {
-            turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(&note[block.content])
-                .is_ok()
-        })
-    };
-    if parses(&rewritten) || !parses(content) {
-        return rewritten;
+        let dest = destinations.locate(link).ok_or_else(unsafe_edit)?;
+        let range = dest.path;
+        expected.insert(
+            range.start,
+            if dest.wiki {
+                replacement.clone()
+            } else {
+                escape_link_path(&replacement)
+            },
+        );
+        if dest.angled {
+            replacement = replacement
+                .replace('%', "%25")
+                .replace('<', "%3C")
+                .replace('>', "%3E")
+                .replace('#', "%23");
+        } else if !dest.wiki {
+            replacement = markdown_link_path(&replacement);
+        }
+        if let Some(b) = block.as_ref().filter(|b| b.content.contains(&range.start)) {
+            property_edit = true;
+            if b.format == FrontmatterFormat::Yaml {
+                replacement =
+                    Quoting::at(&content[b.content.clone()], range.start - b.content.start)
+                        .escape(replacement);
+            } else {
+                let scalars =
+                    toml.get_or_insert_with(|| turbovault_parser::toml_string_ranges(content));
+                let index = scalars.partition_point(|s| s.end <= range.start);
+                let scalar = scalars
+                    .get(index)
+                    .filter(|s| s.contains(&range.start) && s.end >= range.end)
+                    .ok_or_else(unsafe_edit)?;
+                let raw = &content[scalar.clone()];
+                if raw.starts_with('\'') {
+                    // TOML multiline literal strings can contain apostrophes.
+                    if replacement.contains('\'') && !raw.starts_with("'''") {
+                        for pos in [scalar.start, scalar.end - 1] {
+                            edits.insert(pos, (pos + 1, "'''".to_owned()));
+                        }
+                    }
+                } else {
+                    replacement = Quoting::Double.escape(replacement);
+                }
+            }
+        }
+        let edit = (range.end, replacement);
+        match edits.entry(range.start) {
+            std::collections::btree_map::Entry::Occupied(old) if *old.get() != edit => {
+                return Err(unsafe_edit());
+            }
+            slot => {
+                slot.or_insert(edit);
+            }
+        }
     }
-    spans.retain(|(span, _)| !yaml.contains(&span.start));
-    splice(content, spans, edit)
+    if edits.is_empty() {
+        return Ok(content.to_owned());
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0;
+    for (start, (end, replacement)) in edits {
+        out.push_str(content.get(cursor..start).ok_or_else(unsafe_edit)?);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(content.get(cursor..).ok_or_else(unsafe_edit)?);
+    if property_edit {
+        let properties = |source: &str| {
+            let b = frontmatter_block(source)?;
+            let text = &source[b.content];
+            match b.format {
+                FrontmatterFormat::Yaml => {
+                    turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(text).ok()
+                }
+                FrontmatterFormat::Toml => turbovault_parser::parse_frontmatter_toml(text)
+                    .ok()
+                    .map(serde_json::Value::Object),
+                _ => None,
+            }
+        };
+        let before = properties(content).ok_or_else(unsafe_edit)?;
+        let after = properties(&out).ok_or_else(unsafe_edit)?;
+        if !same_structure(&before, &after) {
+            return Err(unsafe_edit());
+        }
+    }
+    // A syntactically valid property can still change a link's meaning.
+    // Compare every occurrence, including all uses of a shared definition,
+    // against the original inventory with only the planned paths changed.
+    let before = links_in(content);
+    let after = links_in(&out);
+    if before.len() != after.len() {
+        return Err(unsafe_edit());
+    }
+    for (original, actual) in before.iter().zip(after) {
+        let planned = destinations
+            .locate(original)
+            .and_then(|dest| expected.get(&dest.path.start));
+        let (path, fragment) = original
+            .target
+            .split_at(original.target.find('#').unwrap_or(original.target.len()));
+        let (new_path, new_fragment) = actual
+            .target
+            .split_at(actual.target.find('#').unwrap_or(actual.target.len()));
+        if actual.type_ != original.type_
+            || new_path != planned.map_or(path, String::as_str)
+            || new_fragment != fragment
+        {
+            return Err(unsafe_edit());
+        }
+    }
+    Ok(out)
 }
 
-/// [`repath`] for a Markdown link destination as written: `old.md`,
-/// `My%20Old.md#Part` or `<My Old.md>`. The new path is escaped the way the
-/// old one was, and a fragment is kept as written.
-fn repath_destination(
-    destination: &str,
-    quoting: Quoting,
-    new_path: &impl Fn(&Written) -> Option<String>,
-) -> Option<String> {
-    let (angled, written) = match destination.strip_prefix('<') {
-        Some(inner) => (true, inner.strip_suffix('>')?),
-        None => (false, destination),
-    };
-    let path_len = written.find('#').unwrap_or(written.len());
-    let (written_path, fragment) = written.split_at(path_len);
-    let path = if angled {
-        written_path.to_string()
-    } else {
-        markdown_link_target(written_path)
-    };
-
-    let new_destination = new_path(&Written {
-        path: &path,
-        markdown: true,
-    })?;
-    Some(if angled {
-        format!("<{}{fragment}>", quoting.escape(new_destination))
-    } else {
-        format!(
-            "{}{fragment}",
-            quoting.escape(markdown_link_path(&new_destination))
-        )
-    })
+fn same_structure(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value::*;
+    match (a, b) {
+        (Object(a), Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| same_structure(v, w)))
+        }
+        (Array(a), Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_structure(v, w))
+        }
+        (String(_), String(_)) => true,
+        _ => a == b,
+    }
 }
 
 /// How the YAML scalar a link sits in is quoted, which decides how text
@@ -706,61 +757,10 @@ fn moved_path_between(
     })
 }
 
-/// Whether `link` is a reference link, `[x][ref]`, `[ref][]` or `[ref]`
-/// (or the same with a `!`, an embed), whose destination is in a definition
-/// rather than in its span.
-fn is_reference_link(content: &str, link: &Link) -> bool {
-    let end = link.position.offset + link.position.length;
-    content.get(link.position.offset..end).is_some_and(|span| {
-        is_markdown_link(span)
-            && open_bracket(span).is_none()
-            && markdown_destination(span).is_none()
-    })
-}
-
 /// Whether `span` is written as a Markdown link, `[text]...`, or as a
 /// Markdown-style embed, `![alt]...`.
 fn is_markdown_link(span: &str) -> bool {
     span.strip_prefix('!').unwrap_or(span).starts_with('[')
-}
-
-/// Byte range of the destination in a Markdown link span, angle brackets
-/// included: the `x.md` of `[text](x.md "title")`, or of the embed
-/// `![alt](x.md)`. `None` for a span with no inline destination, such as a
-/// reference link `[text][ref]`.
-fn markdown_destination(span: &str) -> Option<(usize, usize)> {
-    // An embed is a link with a `!` in front.
-    let embed = usize::from(span.starts_with('!'));
-    let bytes = span.as_bytes();
-    if bytes.get(embed) != Some(&b'[') {
-        return None;
-    }
-    // The link text's closing bracket, past any nested or escaped ones.
-    let mut depth = 0usize;
-    let mut i = embed;
-    let text_end = loop {
-        match bytes.get(i)? {
-            b'\\' => i += 1,
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break i;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    };
-    if bytes.get(text_end + 1) != Some(&b'(') {
-        return None;
-    }
-
-    let mut start = text_end + 2;
-    while matches!(bytes.get(start), Some(b' ' | b'\t' | b'\n')) {
-        start += 1;
-    }
-    Some((start, link_destination_end(span, start)?))
 }
 
 /// The note `path` names when read from the folder `dir`, as the lowercased,
@@ -794,11 +794,11 @@ fn relative_path(dir: &[&str], target: &str) -> String {
 /// reported them, in `~~ ~~`. A span already wrapped is left as it is.
 pub fn wrap_links_as_stale(content: &str, links: &[Link]) -> String {
     let mut spans = link_spans(links);
-    spans.retain(|(span, _)| {
+    spans.retain(|span| {
         content.get(span.clone()).is_some()
             && !(content[..span.start].ends_with("~~") && content[span.end..].starts_with("~~"))
     });
-    splice(content, spans, |span, _, _| {
+    splice(content, spans, |span| {
         // A wikilink, embed or Markdown link of any form starts with a
         // bracket, after the `!` of an embed; anything else is not a span
         // the parser reported as a link.
@@ -825,46 +825,37 @@ fn links_named(content: &str, vault_path: &str) -> Vec<Link> {
         .collect()
 }
 
-/// What a span handed to [`splice`] holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Span {
-    /// A whole link, as the parser reported it.
-    Link,
-    /// The destination of a reference definition, `old.md` in `[ref]: old.md`.
-    Destination,
-}
-
-fn link_spans(links: &[Link]) -> Vec<(Range<usize>, Span)> {
+fn link_spans(links: &[Link]) -> Vec<Range<usize>> {
     links
         .iter()
         .map(|link| {
             let start = link.position.offset;
-            (start..start + link.position.length, Span::Link)
+            start..start.saturating_add(link.position.length)
         })
         .collect()
 }
 
-/// Replace each span with `edit(text, start, kind)`, where it returns one
+/// Replace each span with `edit(text)`, where it returns one
 /// (`start` is the span's byte offset in `content`). Spans
 /// are applied back to front so earlier offsets stay valid; a span that is
 /// not text of `content`, or that overlaps one already edited, is skipped
 /// rather than trusted.
 fn splice(
     content: &str,
-    mut spans: Vec<(Range<usize>, Span)>,
-    edit: impl Fn(&str, usize, Span) -> Option<String>,
+    mut spans: Vec<Range<usize>>,
+    edit: impl Fn(&str) -> Option<String>,
 ) -> String {
-    spans.retain(|(span, _)| content.get(span.clone()).is_some());
-    spans.sort_unstable_by_key(|(span, kind)| (span.start, span.end, *kind));
+    spans.retain(|span| content.get(span.clone()).is_some());
+    spans.sort_unstable_by_key(|span| (span.start, span.end));
     spans.dedup();
 
     let mut out = content.to_string();
     let mut floor = usize::MAX;
-    for (span, kind) in spans.into_iter().rev() {
+    for span in spans.into_iter().rev() {
         if span.end > floor {
             continue;
         }
-        if let Some(replacement) = edit(&content[span.clone()], span.start, kind) {
+        if let Some(replacement) = edit(&content[span.clone()]) {
             floor = span.start;
             out.replace_range(span, &replacement);
         }
@@ -878,17 +869,6 @@ fn open_bracket(span: &str) -> Option<(&'static str, &str)> {
         Some(("![[", rest))
     } else {
         span.strip_prefix("[[").map(|rest| ("[[", rest))
-    }
-}
-
-/// Where the path ends inside a link's brackets: at a heading or block anchor
-/// (`#`), or at the display text (`|`, escaped `\|` inside a table).
-fn path_end(inner: &str) -> usize {
-    let end = inner.find(['#', '|']).unwrap_or(inner.len());
-    if inner[..end].ends_with('\\') {
-        end - 1
-    } else {
-        end
     }
 }
 
@@ -924,6 +904,17 @@ fn basename(p: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_move_verifies_the_decoded_destinations_before_publication() {
+        let text = "[![photo](Old.md)](Old.md#Part) [[Old|name]] [ref][]\r\n\r\n[ref]: <Old.md>\r\n[unused]: Old.md";
+        assert_eq!(
+            try_retarget_links(text, "Old", "My New").unwrap(),
+            "[![photo](My%20New.md)](My%20New.md#Part) [[My New|name]] [ref][]\r\n\r\n[ref]: <My New.md>\r\n[unused]: Old.md"
+        );
+        assert!(try_retarget_links(text, "Old", "New|accidental alias").is_err());
+        assert_eq!(retarget_links(text, "Old", "New|accidental alias"), text);
+    }
 
     #[test]
     fn rewrites_bare_basename() {
@@ -1199,11 +1190,11 @@ mod tests {
             name_reaches_it,
         };
         assert_eq!(
-            rewrite_links_to_moved("index.md", content, &links, &moved(true)),
+            rewrite_links_to_moved("index.md", content, &links, &moved(true)).unwrap(),
             "[[README]] [[README#Part|shown]] ![[README.md]] [n](README.md) [p](Projects/B/README.md) [[Projects/B/README]]"
         );
         assert_eq!(
-            rewrite_links_to_moved("index.md", content, &links, &moved(false)),
+            rewrite_links_to_moved("index.md", content, &links, &moved(false)).unwrap(),
             "[[Projects/B/README]] [[Projects/B/README#Part|shown]] ![[Projects/B/README.md]] [n](Projects/B/README.md) [p](Projects/B/README.md) [[Projects/B/README]]"
         );
     }
@@ -1251,6 +1242,7 @@ mod tests {
                 exists: &|path| notes.contains(&path),
             },
         )
+        .unwrap()
     }
 
     #[test]
@@ -1522,7 +1514,7 @@ cp Plan.md backup/
         let content = "[a](old.md) [b][r] [[old]]\n\n[r]: old.md\n[unused]: old.md\n";
         assert_eq!(
             move_from("index.md", content, "old.md", "new.md"),
-            "[a](new.md) [b][r] [[new]]\n\n[r]: new.md\n[unused]: new.md\n"
+            "[a](new.md) [b][r] [[new]]\n\n[r]: new.md\n[unused]: old.md\n"
         );
     }
 

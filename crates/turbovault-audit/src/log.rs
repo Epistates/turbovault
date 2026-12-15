@@ -3,6 +3,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use turbovault_core::Result;
 use turbovault_core::error::Error;
@@ -312,55 +313,19 @@ impl ChainVerification {
         self.status == ChainStatus::Intact
     }
 
-    /// This check, held against what `anchor` recorded about the log.
-    fn against(mut self, content: &str, anchor: &Anchor) -> Self {
-        let lines = content.lines().count();
-        let mismatch = if lines < anchor.entries {
-            Some((ChainStatus::Truncated, lines + 1))
-        } else if anchor.entries > 0
-            && content
-                .lines()
-                .nth(anchor.entries - 1)
-                .is_none_or(|line| line_hash(line.as_bytes()) != anchor.last_hash)
-        {
-            Some((ChainStatus::Replaced, anchor.entries))
-        } else {
-            None
-        };
-        if let Some((status, line)) = mismatch {
-            self.status = status;
-            self.broken_at = Some(self.broken_at.map_or(line, |broken| broken.min(line)));
-        }
-        self
-    }
-
-    fn of(content: &str) -> Self {
-        let mut verification = Self::default();
-        let mut previous = "";
-        let mut chained = false;
-        for (index, line) in content.lines().enumerate() {
-            verification.entries += 1;
-            let prev_hash = serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|value| value.get("prev_hash")?.as_str().map(str::to_string));
-            match prev_hash {
-                Some(hash) if hash == line_hash(previous.as_bytes()) => chained = true,
-                None if !chained => verification.unchained += 1,
-                _ => {
-                    verification.broken_at = Some(index + 1);
-                    break;
-                }
-            }
-            previous = line;
-        }
-        verification.status = if verification.broken_at.is_some() {
+    fn finish(mut self, mismatch: Option<(ChainStatus, usize)>) -> Self {
+        self.status = if self.broken_at.is_some() {
             ChainStatus::Broken
-        } else if verification.unchained > 0 {
+        } else if self.unchained > 0 {
             ChainStatus::Unverifiable
         } else {
             ChainStatus::Intact
         };
-        verification
+        if let Some((status, line)) = mismatch {
+            self.status = status;
+            self.broken_at = Some(self.broken_at.map_or(line, |n| n.min(line)));
+        }
+        self
     }
 }
 
@@ -384,15 +349,6 @@ struct Anchor {
 }
 
 impl Anchor {
-    /// The anchor for a log holding `content`.
-    fn of(vault: &Path, content: &str) -> Self {
-        Self {
-            vault: vault.to_path_buf(),
-            entries: content.lines().count(),
-            last_hash: line_hash(content.lines().last().unwrap_or("").as_bytes()),
-        }
-    }
-
     /// The anchor at `path`, or `None` when there is none. One that can't be
     /// read is reported and treated as none, so it is written afresh.
     fn read(path: &Path) -> Option<Self> {
@@ -470,7 +426,7 @@ fn advance_anchor(
     previous: &[u8],
     appended: &str,
 ) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
 
     let appended_hash = line_hash(appended.as_bytes());
     let entries = match Anchor::read(anchor_path) {
@@ -479,17 +435,19 @@ fn advance_anchor(
         // Read the log to see whether it only grew since (another server, or
         // another machine syncing the vault, appended to it), and count it.
         anchor => {
-            let mut content = String::new();
             file.seek(SeekFrom::Start(0)).map_err(Error::io)?;
-            file.read_to_string(&mut content).map_err(Error::io)?;
-            let lines: Vec<&str> = content.lines().collect();
-            let grew = anchor.is_none_or(|anchor| {
-                anchor.entries == 0
-                    || lines
-                        .get(anchor.entries - 1)
-                        .is_some_and(|line| line_hash(line.as_bytes()) == anchor.last_hash)
-            });
-            grew.then_some(lines.len())
+            let mut grew = anchor.as_ref().is_none_or(|a| a.entries == 0);
+            let mut count = 0;
+            for line in BufReader::new(file).lines() {
+                let line = line.map_err(Error::io)?;
+                count += 1;
+                if let Some(a) = &anchor
+                    && count == a.entries
+                {
+                    grew = line_hash(line.as_bytes()) == a.last_hash;
+                }
+            }
+            grew.then_some(count)
         }
     };
     if let Some(entries) = entries {
@@ -619,34 +577,109 @@ fn real_dir(dir: &Path, private: bool) -> std::io::Result<()> {
 /// Check the log at `log_file` ([`AuditLog::verify`]), holding a shared lock
 /// on it so no entry is appended meanwhile. This blocks.
 fn check_log(log_file: &Path, anchor: Option<&Path>, vault: &Path) -> Result<ChainVerification> {
-    use std::io::Read;
-
-    let mut content = String::new();
-    match turbovault_core::safe_fs::open_regular_file(log_file) {
-        Ok(mut file) => {
+    let file = match turbovault_core::safe_fs::open_regular_file(log_file) {
+        Ok(file) => {
             file.lock_shared().map_err(Error::io)?;
-            file.read_to_string(&mut content).map_err(Error::io)?;
+            Some(file)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(Error::io(error)),
-    }
-    let chain = ChainVerification::of(&content);
-    let Some(anchor_path) = anchor else {
-        return Ok(chain);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::io(e)),
     };
-    match Anchor::read(anchor_path) {
-        Some(recorded) => Ok(chain.against(&content, &recorded)),
-        None => {
-            if let Err(error) = Anchor::of(vault, &content).write(anchor_path) {
-                tracing::warn!(
-                    "Audit anchor {} not written: {error}",
-                    anchor_path.display()
-                );
+    let recorded = anchor.and_then(Anchor::read);
+    let mut chain = ChainVerification::default();
+    let mut last_hash = line_hash(b"");
+    let mut mismatch = None;
+    let mut count = 0;
+    if let Some(file) = file.as_ref() {
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(Error::io)?;
+            count += 1;
+            if chain.broken_at.is_none() {
+                chain.entries += 1;
+                let value = serde_json::from_str::<serde_json::Value>(&line).ok();
+                match value.as_ref().and_then(|v| v.get("prev_hash")?.as_str()) {
+                    Some(hash) if hash == last_hash => (),
+                    None if count == chain.unchained + 1 => chain.unchained += 1,
+                    _ => chain.broken_at = Some(count),
+                }
             }
-            Ok(chain)
+            last_hash = line_hash(line.as_bytes());
+            if let Some(a) = &recorded
+                && a.entries == count
+                && a.last_hash != last_hash
+            {
+                mismatch = Some((ChainStatus::Replaced, count));
+            }
         }
     }
+    if let Some(a) = recorded {
+        if count < a.entries {
+            mismatch = Some((ChainStatus::Truncated, count + 1));
+        }
+    } else if let Some(path) = anchor {
+        let initial = Anchor {
+            vault: vault.to_owned(),
+            entries: count,
+            last_hash,
+        };
+        if let Err(error) = initial.write(path) {
+            tracing::warn!("Audit anchor not written: {error}");
+        }
+    }
+    Ok(chain.finish(mismatch))
 }
+
+/// Visit whole lines newest first. Decode UTF-8 after joining split blocks.
+fn newest_first(path: &Path, mut visit: impl FnMut(AuditEntry) -> bool) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match turbovault_core::safe_fs::open_regular_file(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(e)),
+    };
+    let mut pos = file.metadata().map_err(Error::io)?.len();
+    let mut buf = vec![0; 32 * 1024];
+    let mut line = Vec::new();
+    let mut skipping = false;
+    let mut finish = |line: &mut Vec<u8>| {
+        line.reverse();
+        let stop = serde_json::from_slice(line).is_ok_and(&mut visit);
+        line.clear();
+        stop
+    };
+    while pos > 0 {
+        let size = pos.min(buf.len() as u64) as usize;
+        pos -= size as u64;
+        file.seek(SeekFrom::Start(pos)).map_err(Error::io)?;
+        file.read_exact(&mut buf[..size]).map_err(Error::io)?;
+        for &byte in buf[..size].iter().rev() {
+            if byte == b'\n' {
+                if skipping {
+                    skipping = false;
+                } else if finish(&mut line) {
+                    return Ok(());
+                }
+            } else if skipping {
+            } else if line.len() == MAX_AUDIT_LINE {
+                // No entry is this long. Skip the damaged line rather than
+                // hold all of it.
+                tracing::warn!("Skipped an audit line over {MAX_AUDIT_LINE} bytes");
+                line.clear();
+                skipping = true;
+            } else {
+                line.push(byte);
+            }
+        }
+    }
+    if !skipping {
+        finish(&mut line);
+    }
+    Ok(())
+}
+
+/// The longest line [`newest_first`] reads. Entries hold hashes, paths and
+/// caller metadata, never file content, so a real one is far shorter.
+const MAX_AUDIT_LINE: usize = 16 << 20;
 
 /// Audit log manager — append-only JSONL storage
 pub struct AuditLog {
@@ -775,148 +808,104 @@ impl AuditLog {
             .map_err(|e| Error::Other(format!("audit check task failed: {e}")))?
     }
 
-    /// The log's contents, or `None` if nothing has been recorded. Only a
-    /// regular file is read, never one a symlink at the log's path points to.
-    async fn read_log(&self) -> Result<Option<String>> {
-        let log_file = self.log_file.clone();
-        let read = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-            use std::io::Read;
-            let mut content = String::new();
-            turbovault_core::safe_fs::open_regular_file(&log_file)?.read_to_string(&mut content)?;
-            Ok(content)
+    async fn select(
+        &self,
+        limit: usize,
+        mut matches: impl FnMut(&AuditEntry) -> bool + Send + 'static,
+    ) -> Result<Vec<AuditEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let path = self.log_file.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::new();
+            newest_first(&path, |entry| {
+                if matches(&entry) {
+                    entries.push(entry);
+                }
+                entries.len() >= limit
+            })?;
+            Ok(entries)
         })
         .await
-        .map_err(|e| Error::Other(format!("audit read task failed: {e}")))?;
-        match read {
-            Ok(content) => Ok(Some(content)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(Error::io(error)),
-        }
+        .map_err(|e| Error::other(format!("Audit query interrupted: {e}")))?
     }
 
-    /// Query audit entries with optional filters
+    /// Query audit entries with optional filters, newest first.
     pub async fn query(&self, filter: &AuditFilter) -> Result<Vec<AuditEntry>> {
-        if filter.limit == 0 {
-            return Ok(vec![]);
-        }
-        let Some(content) = self.read_log().await? else {
-            return Ok(vec![]);
-        };
-
-        let mut entries: Vec<AuditEntry> = Vec::new();
-
-        for line in content.lines().rev() {
-            // Reverse order (newest first)
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            let entry: AuditEntry = match serde_json::from_str(line) {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!("Skipping malformed audit entry: {}", e);
-                    continue;
-                }
-            };
-
+        let filter = filter.clone();
+        self.select(filter.limit, move |entry| {
             // Apply filters
             if let Some(ref path_filter) = filter.path
                 && !entry.path.contains(path_filter)
             {
-                continue;
+                return false;
             }
 
             if let Some(ref op_filter) = filter.operation
                 && &entry.operation != op_filter
             {
-                continue;
+                return false;
             }
 
             if let Some(ref since) = filter.since
                 && let Ok(entry_time) = chrono::DateTime::parse_from_rfc3339(&entry.timestamp)
                 && entry_time < *since
             {
-                continue;
+                return false;
             }
 
             if let Some(ref until) = filter.until
                 && let Ok(entry_time) = chrono::DateTime::parse_from_rfc3339(&entry.timestamp)
                 && entry_time > *until
             {
-                continue;
+                return false;
             }
 
-            entries.push(entry);
-
-            if entries.len() >= filter.limit {
-                break;
-            }
-        }
-
-        Ok(entries)
+            true
+        })
+        .await
     }
 
-    /// The entries of one transaction, oldest first: what one plan
-    /// recorded ([`AuditEntry::transaction_id`]).
+    /// The entries of one transaction, oldest first.
     pub async fn transaction(&self, transaction_id: &str) -> Result<Vec<AuditEntry>> {
-        let mut entries: Vec<AuditEntry> = self
-            .query(&AuditFilter::new().with_limit(usize::MAX))
-            .await?
-            .into_iter()
-            .filter(|entry| entry.transaction_id.as_deref() == Some(transaction_id))
-            .collect();
+        let id = transaction_id.to_owned();
+        let mut entries = self
+            .select(usize::MAX, move |e| {
+                e.transaction_id.as_deref() == Some(&id)
+            })
+            .await?;
         entries.reverse();
         Ok(entries)
     }
 
-    /// Get a specific entry by ID
+    /// Get a specific entry by ID.
     pub async fn get_entry(&self, id: &str) -> Result<Option<AuditEntry>> {
-        let Some(content) = self.read_log().await? else {
-            return Ok(None);
-        };
-
-        for line in content.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<AuditEntry>(line)
-                && entry.id == id
-            {
-                return Ok(Some(entry));
-            }
-        }
-
-        Ok(None)
+        let id = id.to_owned();
+        Ok(self.select(1, move |e| e.id == id).await?.pop())
     }
 
-    /// Compute audit statistics
+    /// Compute audit statistics.
     pub async fn stats(&self) -> Result<AuditStats> {
-        let mut total_operations = 0usize;
-        let mut operations_by_type: HashMap<String, usize> = HashMap::new();
-        let mut oldest_entry: Option<String> = None;
-        let mut newest_entry: Option<String> = None;
-        let mut chain = ChainVerification::default();
-
-        if let Some(content) = self.read_log().await? {
-            chain = self.verify().await?;
-
-            for line in content.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
-                    total_operations += 1;
-                    *operations_by_type
-                        .entry(entry.operation.to_string())
-                        .or_insert(0) += 1;
-
-                    if oldest_entry.is_none() {
-                        oldest_entry = Some(entry.timestamp.clone());
-                    }
-                    newest_entry = Some(entry.timestamp);
-                }
-            }
-        }
+        let chain = self.verify().await?;
+        let path = self.log_file.clone();
+        let (total_operations, operations_by_type, oldest_entry, newest_entry) =
+            tokio::task::spawn_blocking(move || {
+                let mut counts = HashMap::new();
+                let mut total = 0;
+                let mut oldest = None;
+                let mut newest = None;
+                newest_first(&path, |entry| {
+                    total += 1;
+                    *counts.entry(entry.operation.to_string()).or_insert(0) += 1;
+                    newest.get_or_insert_with(|| entry.timestamp.clone());
+                    oldest = Some(entry.timestamp);
+                    false
+                })?;
+                Result::Ok((total, counts, oldest, newest))
+            })
+            .await
+            .map_err(|e| Error::other(format!("Audit statistics interrupted: {e}")))??;
 
         // Calculate snapshot storage size
         let total_snapshot_size_bytes = compute_dir_size(&self.snapshot_dir).await;
@@ -947,6 +936,27 @@ async fn compute_dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reverse_query_joins_unicode_across_blocks_and_filters_before_limit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let log = AuditLog::new(tmp.path()).await.unwrap();
+        for path in ["first", "second", "other"] {
+            let entry = AuditEntry::new(OperationType::Create, path)
+                .with_metadata(serde_json::json!({"label":"📘".repeat(17000)}))
+                .with_transaction_id(if path == "other" { "b" } else { "a" });
+            log.record(&entry).await.unwrap();
+        }
+        let entries = log.transaction("a").await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "first");
+        assert_eq!(entries[1].path, "second");
+        assert_eq!(
+            log.get_entry(&entries[1].id).await.unwrap().unwrap().path,
+            "second"
+        );
+        assert!(log.verify().await.unwrap().is_intact());
+    }
 
     #[tokio::test]
     async fn test_audit_log_record_and_query() {

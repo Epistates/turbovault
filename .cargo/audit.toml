@@ -20,6 +20,10 @@
 #   RUSTSEC-2024-0436  paste via tokenizers (vector plugin, default-off)
 
 [advisories]
+# Exception review 2026-12-14. Recheck by 2027-03-14 or on upstream changes.
+# The release maintainer owns chrono, the SQL maintainer owns im,
+# sized-chunks and bitmaps, and the vector maintainer owns fxhash,
+# number_prefix and paste. Remove exceptions as the dependencies leave.
 ignore = [
     "RUSTSEC-2026-0543",
     "RUSTSEC-2023-0126",

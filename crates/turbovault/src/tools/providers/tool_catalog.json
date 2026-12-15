@@ -2822,7 +2822,7 @@
       "readOnlyHint": true,
       "title": "Query Frontmatter with SQL"
     },
-    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Only SELECT runs; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
+    "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Each call runs one SELECT, or SHOW COLUMNS FROM a table; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -4142,7 +4142,7 @@
       "readOnlyHint": false,
       "title": "Batch Execute"
     },
-    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. The top-level changes list is deprecated and goes in 5.0: read records instead. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
+    "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
     "inputSchema": {
       "$defs": {
         "BatchOperation": {
@@ -4498,12 +4498,11 @@
       "$defs": {
         "BatchReport": {
           "properties": {
-            "changes": {
-              "deprecated": true,
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "duration_ms": {
               "type": "integer"
@@ -4532,6 +4531,9 @@
               },
               "type": "array"
             },
+            "recovery_pending": {
+              "type": "boolean"
+            },
             "success": {
               "type": "boolean"
             },
@@ -4547,7 +4549,6 @@
             "executed",
             "total",
             "partial",
-            "changes",
             "errors",
             "records",
             "transaction_id",
@@ -7768,13 +7769,13 @@
       "readOnlyHint": true,
       "title": "Find Stale Notes"
     },
-    "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note. Each note also carries its quality score fields (overall_score, readability, structure, completeness, staleness, recommendations), which are deprecated and go in 5.0; pass compact: true to leave them out.",
+    "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "compact": {
-          "description": "Return only each note's path, last modified time and ages, without the deprecated quality score fields. Default false.",
+          "description": "Ignored, kept so 4.x calls still work: every note now carries only its path, last modified time and ages.",
           "type": [
             "boolean",
             "null"
@@ -7817,46 +7818,6 @@
     "name": "find_stale_notes",
     "outputSchema": {
       "$defs": {
-        "CompletenessScore": {
-          "properties": {
-            "frontmatter_keys": {
-              "type": "integer"
-            },
-            "has_frontmatter": {
-              "type": "boolean"
-            },
-            "has_incoming_links": {
-              "type": "boolean"
-            },
-            "has_outgoing_links": {
-              "type": "boolean"
-            },
-            "has_tags": {
-              "type": "boolean"
-            },
-            "link_density": {
-              "type": "number"
-            },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "word_count": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "score",
-            "word_count",
-            "link_density",
-            "has_tags",
-            "has_frontmatter",
-            "frontmatter_keys",
-            "has_outgoing_links",
-            "has_incoming_links"
-          ],
-          "type": "object"
-        },
         "Page": {
           "properties": {
             "limit": {
@@ -7904,47 +7865,8 @@
           ],
           "type": "object"
         },
-        "ReadabilityScore": {
+        "StaleNote": {
           "properties": {
-            "avg_sentence_length": {
-              "type": "number"
-            },
-            "avg_word_length": {
-              "type": "number"
-            },
-            "flesch_kincaid_grade": {
-              "type": "number"
-            },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "vocabulary_diversity": {
-              "type": "number"
-            }
-          },
-          "required": [
-            "score",
-            "flesch_kincaid_grade",
-            "avg_sentence_length",
-            "avg_word_length",
-            "vocabulary_diversity"
-          ],
-          "type": "object"
-        },
-        "StaleNoteRecord": {
-          "properties": {
-            "completeness": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/CompletenessScore"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "deprecated": true
-            },
             "days_since_created": {
               "type": "integer"
             },
@@ -7954,59 +7876,8 @@
             "modified": {
               "type": "string"
             },
-            "overall_score": {
-              "deprecated": true,
-              "maximum": 255,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
             "path": {
               "type": "string"
-            },
-            "readability": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ReadabilityScore"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "deprecated": true
-            },
-            "recommendations": {
-              "deprecated": true,
-              "items": {
-                "type": "string"
-              },
-              "type": [
-                "array",
-                "null"
-              ]
-            },
-            "staleness": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/StalenessScore"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "deprecated": true
-            },
-            "structure": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/StructureScore"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "deprecated": true
             }
           },
           "required": [
@@ -8014,70 +7885,6 @@
             "modified",
             "days_since_modified",
             "days_since_created"
-          ],
-          "type": "object"
-        },
-        "StalenessScore": {
-          "properties": {
-            "days_since_created": {
-              "type": "integer"
-            },
-            "days_since_modified": {
-              "type": "integer"
-            },
-            "linked_notes_newer": {
-              "type": "integer"
-            },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "score",
-            "days_since_modified",
-            "days_since_created",
-            "linked_notes_newer"
-          ],
-          "type": "object"
-        },
-        "StructureScore": {
-          "properties": {
-            "has_frontmatter": {
-              "type": "boolean"
-            },
-            "has_links": {
-              "type": "boolean"
-            },
-            "has_title": {
-              "type": "boolean"
-            },
-            "heading_count": {
-              "type": "integer"
-            },
-            "heading_hierarchy_valid": {
-              "type": "boolean"
-            },
-            "link_count": {
-              "type": "integer"
-            },
-            "score": {
-              "maximum": 255,
-              "type": "integer"
-            },
-            "tag_count": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "score",
-            "has_title",
-            "heading_count",
-            "has_frontmatter",
-            "tag_count",
-            "has_links",
-            "link_count",
-            "heading_hierarchy_valid"
           ],
           "type": "object"
         }
@@ -8091,7 +7898,7 @@
         },
         "data": {
           "items": {
-            "$ref": "#/$defs/StaleNoteRecord"
+            "$ref": "#/$defs/StaleNote"
           },
           "type": "array"
         },

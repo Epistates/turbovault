@@ -551,7 +551,14 @@ pub struct OperationReport {
 
 /// What a batch did, one compact [`OperationReport`] per operation.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[non_exhaustive]
 pub struct BatchReport {
+    /// Commit containing the operations, when written through Git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// A write landed but checkout or audit finalization needs recovery. Do not replay the batch.
+    #[serde(default)]
+    pub recovery_pending: bool,
     /// Whether every operation landed.
     pub success: bool,
     /// How many operations landed.
@@ -565,10 +572,6 @@ pub struct BatchReport {
     /// plain-folder vault does that: it applies operations in order and
     /// rolls nothing back. A Git-backed vault's batch is all or nothing.
     pub partial: bool,
-    /// Each operation that landed, in a line. Deprecated: read `records`,
-    /// whose `operation` holds the same line. Removed in 5.0.
-    #[schemars(extend("deprecated" = true))]
-    pub changes: Vec<String>,
     /// What went wrong, each naming the operation and path it is about.
     pub errors: Vec<String>,
     /// The operations that ran, in order: those that landed and the one
@@ -579,6 +582,26 @@ pub struct BatchReport {
     pub transaction_id: String,
     /// Execution duration in milliseconds.
     pub duration_ms: u64,
+}
+
+impl BatchReport {
+    /// The report of a batch of `total` operations before any has run:
+    /// nothing executed, no records, errors or commit yet.
+    pub fn new(transaction_id: impl Into<String>, total: usize) -> Self {
+        Self {
+            commit: None,
+            recovery_pending: false,
+            success: false,
+            executed: 0,
+            total,
+            failed_at: None,
+            partial: false,
+            errors: Vec::new(),
+            records: Vec::new(),
+            transaction_id: transaction_id.into(),
+            duration_ms: 0,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -75,6 +75,10 @@ impl Parser {
 
         // Transfer results to VaultFile
         vault_file.frontmatter = result.frontmatter;
+        if result.property_error {
+            vault_file.parse_error =
+                Some("Invalid or over-limit frontmatter. Body parsed independently.".into());
+        }
 
         // The note's content is its body: what follows a byte order mark and
         // the front matter block.
@@ -88,6 +92,7 @@ impl Parser {
         vault_file.links.extend(result.markdown_links);
 
         // Other elements
+        vault_file.blocks = result.blocks;
         vault_file.tags.extend(result.tags);
         vault_file.tasks.extend(result.tasks);
         vault_file.callouts.extend(result.callouts);

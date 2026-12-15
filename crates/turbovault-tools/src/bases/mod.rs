@@ -345,6 +345,23 @@ pub async fn query_base(
     view_name: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<BaseResult> {
+    Ok(
+        query_base_page(manager, base_path, view_name, now, 0, usize::MAX)
+            .await?
+            .0,
+    )
+}
+
+/// Filter and order the view before projecting the requested rows. The
+/// total includes the view's own limit and excludes the caller's page limit.
+pub async fn query_base_page(
+    manager: &Arc<VaultManager>,
+    base_path: &str,
+    view_name: Option<&str>,
+    now: NaiveDateTime,
+    offset: usize,
+    limit: usize,
+) -> Result<(BaseResult, usize)> {
     if !Path::new(base_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -443,8 +460,6 @@ pub async fn query_base(
         /// Where the row's group stands in `groupOrder`.
         group_rank: usize,
         keys: Vec<eval::Value>,
-        values: serde_json::Map<String, Json>,
-        group: Option<Json>,
     }
     // The query's work is bounded as a whole, not per row: once it is
     // spent, every row after would only fail.
@@ -498,21 +513,10 @@ pub async fn query_base(
             }
             _ => 0,
         };
-        let mut values = serde_json::Map::new();
-        for (id, expr) in &columns {
-            let value = row.eval(expr).unwrap_or_else(|error| {
-                warn(&mut warnings, &path, error);
-                eval::Value::Null
-            });
-            values.insert(id.clone(), to_json(&value, &env));
-        }
-        let group = view.group_by.as_ref().map(|_| to_json(&keys[0], &env));
         pending.push(Pending {
             index,
             group_rank,
             keys,
-            values,
-            group,
         });
     }
     if env.budget_spent() {
@@ -552,14 +556,32 @@ pub async fn query_base(
         pending.truncate(limit);
     }
 
-    let rows = pending
-        .into_iter()
-        .map(|p| BaseRow {
-            path: env.files[p.index].path.clone(),
-            values: p.values,
-            group: p.group,
-        })
-        .collect();
+    let total = pending.len();
+    let mut rows = Vec::new();
+    for selected in pending.into_iter().skip(offset).take(limit) {
+        let path = env.files[selected.index].path.clone();
+        let mut row = Row::new(&env, selected.index);
+        let mut values = serde_json::Map::new();
+        for (id, expr) in &columns {
+            let value = row.eval(expr).unwrap_or_else(|error| {
+                warn(&mut warnings, &path, error);
+                eval::Value::Null
+            });
+            values.insert(id.clone(), to_json(&value, &env));
+        }
+        if env.budget_spent() {
+            return Err(over_budget());
+        }
+        let group = view
+            .group_by
+            .as_ref()
+            .map(|_| to_json(&selected.keys[0], &env));
+        rows.push(BaseRow {
+            path,
+            values,
+            group,
+        });
+    }
     let display = |id: &str| {
         base.display_names
             .get(id)
@@ -571,22 +593,25 @@ pub async fn query_base(
             .cloned()
             .unwrap_or_else(|| id.strip_prefix("note.").unwrap_or(id).to_string())
     };
-    Ok(BaseResult {
-        base: base_path.to_string(),
-        view: view.name.clone(),
-        view_type: view.kind.clone(),
-        views: view_names,
-        columns: columns
-            .iter()
-            .map(|(id, _)| BaseColumn {
-                id: id.clone(),
-                name: display(id),
-            })
-            .collect(),
-        rows,
-        group_by: view.group_by.as_ref().map(|key| key.property.clone()),
-        warnings,
-    })
+    Ok((
+        BaseResult {
+            base: base_path.to_string(),
+            view: view.name.clone(),
+            view_type: view.kind.clone(),
+            views: view_names,
+            columns: columns
+                .iter()
+                .map(|(id, _)| BaseColumn {
+                    id: id.clone(),
+                    name: display(id),
+                })
+                .collect(),
+            rows,
+            group_by: view.group_by.as_ref().map(|key| key.property.clone()),
+            warnings,
+        },
+        total,
+    ))
 }
 
 fn matches(row: &mut Row<'_, '_>, filter: &Filter) -> std::result::Result<bool, String> {
@@ -794,6 +819,12 @@ views:
         .await
         .unwrap();
         assert_eq!(paths(&result), ["Books/Dune.md", "Books/Foundation.md"]);
+        let (page, total) = query_base_page(&manager, "Library.base", Some("Shelf"), now(), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(paths(&page), ["Books/Foundation.md"]);
+        assert_eq!(page.rows[0].values, result.rows[1].values);
         assert_eq!(result.view.as_deref(), Some("Shelf"));
         assert_eq!(result.columns[1].name, "Author");
         let dune = &result.rows[0].values;

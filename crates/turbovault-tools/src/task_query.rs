@@ -152,6 +152,18 @@ pub struct TaskMatch {
 /// Every task in the vault that matches `query`, ordered by due date
 /// (undated last), then priority (highest first), then path and line.
 pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Result<Vec<TaskMatch>> {
+    Ok(query_task_page(manager, query, 0, usize::MAX).await?.0)
+}
+
+/// Return one page and the total matching count. Keep lightweight sort
+/// keys until the page is known, so tags, dates and text are materialized
+/// only for the requested tasks.
+pub async fn query_task_page(
+    manager: &Arc<VaultManager>,
+    query: &TaskQuery,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<TaskMatch>, usize)> {
     let statuses: HashSet<TaskState> = query.status.iter().copied().collect();
     let priorities: HashSet<Priority> = query.priority.iter().copied().collect();
     let tag = query
@@ -166,7 +178,11 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
         .filter(|path| !path.is_empty());
 
     let mut matches = Vec::new();
-    for file in manager.notes_validated().await {
+    let notes = manager.notes_validated().await;
+    for (index, file) in notes.iter().enumerate() {
+        if file.tasks.is_empty() {
+            continue;
+        }
         let path = manager.relative_path(&file.path);
         if let Some(scope) = &scope
             && path != *scope
@@ -174,8 +190,7 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
         {
             continue;
         }
-        for task in &file.tasks {
-            let tags = task_tags(&file, task);
+        for (task_index, task) in file.tasks.iter().enumerate() {
             let state = TaskState::of(task);
             let priority = Priority::from(task.priority);
             if !statuses.is_empty() && !statuses.contains(&state) {
@@ -194,7 +209,7 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
                 continue;
             }
             if let Some(tag) = &tag
-                && !tags.iter().any(|t| {
+                && !task_tags(file, task).iter().any(|t| {
                     let t = t.trim_start_matches('#').to_lowercase();
                     t == *tag || t.starts_with(&format!("{tag}/"))
                 })
@@ -206,42 +221,57 @@ pub async fn query_tasks(manager: &Arc<VaultManager>, query: &TaskQuery) -> Resu
             {
                 continue;
             }
-            matches.push(TaskMatch {
-                path: path.clone(),
-                line: task.position.line,
-                status: state,
-                status_char: task.status.to_string(),
-                text: task.content.clone(),
-                priority,
-                due: task.due_date.map(iso),
-                scheduled: task.scheduled_date.map(iso),
-                start: task.start_date.map(iso),
-                done: task.done_date.map(iso),
-                cancelled: task.cancelled_date.map(iso),
-                created: task.created_date.map(iso),
-                tags,
-                recurrence: task.recurrence.clone(),
-                block_ref: task.block_ref.clone(),
-            });
+            matches.push((
+                task.due_date.is_none(),
+                task.due_date,
+                std::cmp::Reverse(priority),
+                path.clone(),
+                task.position.line,
+                index,
+                task_index,
+            ));
         }
     }
-    matches.sort_by(|a, b| {
-        (
-            a.due.is_none(),
-            &a.due,
-            std::cmp::Reverse(a.priority),
-            &a.path,
-            a.line,
-        )
-            .cmp(&(
-                b.due.is_none(),
-                &b.due,
-                std::cmp::Reverse(b.priority),
-                &b.path,
-                b.line,
-            ))
-    });
-    Ok(matches)
+    let total = matches.len();
+    let end = offset.saturating_add(limit).min(total);
+    if offset >= end {
+        return Ok((Vec::new(), total));
+    }
+    if end < total {
+        matches.select_nth_unstable(end);
+    }
+    let leading = &mut matches[..end];
+    if offset > 0 {
+        leading.select_nth_unstable(offset);
+    }
+    leading[offset..].sort_unstable();
+    let mut page = Vec::with_capacity(end - offset);
+    for (_, _, std::cmp::Reverse(priority), path, _, index, task_index) in
+        matches.into_iter().skip(offset).take(limit)
+    {
+        let file = &notes[index];
+        let task = &file.tasks[task_index];
+        let state = TaskState::of(task);
+        let tags = task_tags(file, task);
+        page.push(TaskMatch {
+            path,
+            line: task.position.line,
+            status: state,
+            status_char: task.status.to_string(),
+            text: task.content.clone(),
+            priority,
+            due: task.due_date.map(iso),
+            scheduled: task.scheduled_date.map(iso),
+            start: task.start_date.map(iso),
+            done: task.done_date.map(iso),
+            cancelled: task.cancelled_date.map(iso),
+            created: task.created_date.map(iso),
+            tags,
+            recurrence: task.recurrence.clone(),
+            block_ref: task.block_ref.clone(),
+        });
+    }
+    Ok((page, total))
 }
 
 /// Every tag on `task`'s line, in the order written: the note's inline
@@ -323,6 +353,16 @@ mod tests {
                 "Someday",
             ]
         );
+        for offset in 0..=all.len() + 1 {
+            let (page, total) = query_task_page(&manager, &TaskQuery::default(), offset, 2)
+                .await
+                .unwrap();
+            assert_eq!(total, all.len());
+            assert_eq!(
+                texts(&page),
+                texts(&all[offset.min(total)..(offset + 2).min(total)])
+            );
+        }
         let review = &all[0];
         assert_eq!(review.status, TaskState::InProgress);
         assert_eq!(review.due.as_deref(), Some("2026-10-18"));

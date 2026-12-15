@@ -93,3 +93,39 @@ async fn an_integer_no_longer_equals_a_float_it_would_truncate_to() {
         .unwrap();
     assert_eq!(result["result"]["rows"], serde_json::json!([]), "{result}");
 }
+
+#[tokio::test]
+async fn explicit_nulls_and_missing_keys_are_nullable_and_one_statement_is_the_limit() {
+    let (_tmp, db) = engine(&[
+        ("a.md", "---\nstatus: null\nrank: 1\n---\n"),
+        ("b.md", "---\nstatus: draft\n---\n"),
+    ])
+    .await;
+    let schema = db.inspect().await.unwrap();
+    for key in ["status", "rank"] {
+        assert_eq!(schema["schema"][key]["nullable"], true);
+    }
+    assert_eq!(schema["schema"]["path"]["nullable"], false);
+    let result = db
+        .query("SELECT path FROM files WHERE status IS NULL")
+        .await
+        .unwrap();
+    assert!(result["result"].to_string().contains("a.md"));
+    assert!(!result["result"].to_string().contains("b.md"));
+    assert!(db.query("SELECT 1; SELECT 2").await.is_err());
+}
+
+#[tokio::test]
+async fn show_columns_lists_the_columns_it_is_allowed_to_ask_for() {
+    let (_tmp, db) = engine(&[("a.md", "---\nstatus: draft\n---\n")]).await;
+    let result = db.query("SHOW COLUMNS FROM tags").await.unwrap();
+    let rows = &result["result"]["rows"];
+    let fields: Vec<_> = rows
+        .as_array()
+        .unwrap_or_else(|| panic!("no column rows: {result}"))
+        .iter()
+        .map(|row| row["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["path", "tag"], "{result}");
+    assert_eq!(result["result"]["count"], 2);
+}
