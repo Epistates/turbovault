@@ -1245,7 +1245,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2859,7 +2859,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3316,7 +3316,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.12.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3419,7 +3419,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3824,7 +3824,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3882,7 +3882,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4658,7 +4658,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5197,7 +5197,7 @@ dependencies = [
 [[package]]
 name = "turbomcp"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "async-trait",
  "schemars",
@@ -5221,7 +5221,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-auth"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "futures",
  "ipnet",
@@ -5241,7 +5241,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-client"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "async-trait",
  "futures",
@@ -5265,7 +5265,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-core"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "bytes",
  "serde",
@@ -5276,7 +5276,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-ext-events"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -5294,7 +5294,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-macros"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5306,7 +5306,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-protocol"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "serde",
  "serde_json",
@@ -5316,7 +5316,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-proxy"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "async-trait",
  "futures",
@@ -5345,7 +5345,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-server"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5380,7 +5380,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-service"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -5399,7 +5399,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-telemetry"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "getrandom 0.4.4",
  "hmac",
@@ -5426,7 +5426,7 @@ dependencies = [
 [[package]]
 name = "turbomcp-transport-http"
 version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=22d8f800#22d8f80048600da401d96a937f9eaeab7e9070ea"
+source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
 dependencies = [
  "async-trait",
  "axum",
@@ -6105,7 +6105,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
