@@ -56,6 +56,9 @@ allow = [
     "Zlib",
     "MPL-2.0",
     "CC0-1.0",
+    # MIT without the attribution clause. borrow-or-share, via turbomcp's
+    # schema validation (jsonschema, then fluent-uri).
+    "MIT-0",
     # webpki-root-certs ships Mozilla's CA bundle under this data license.
     "CDLA-Permissive-2.0",
 ]
