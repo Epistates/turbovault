@@ -2,7 +2,7 @@
 name = "turbovault-plugin-vector"
 # Versioned on its own, matching turbovault-vector: still settling. Published
 # only because turbovault's default-off `vector-search` feature depends on it.
-version = "0.2.1"
+version = "0.3.0-rc.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
