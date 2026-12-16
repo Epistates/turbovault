@@ -678,5 +678,7 @@ jobs:
             final-release/SHA256SUMS
           generate_release_notes: true
           draft: false
-          prerelease: false
+          # A version with a pre-release part (6.0.0-rc.1) is a pre-release,
+          # so it never becomes the repository's latest release.
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           fail_on_unmatched_files: true
