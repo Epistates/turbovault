@@ -4,18 +4,20 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments.clone(), &RequestContext::new())
+        .call(name, arguments.clone())
         .await
         .unwrap_or_else(|error| panic!("{name} {arguments}: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "{name} {arguments} returned an error: {}",
-        result.first_text().unwrap_or_default()
+        result.text_content().unwrap_or_default()
     );
     result.structured_content.expect("structured content")
 }
@@ -23,21 +25,16 @@ async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value
 /// A failed call's error kind and text.
 async fn failure(server: &ObsidianMcpServer, name: &str, arguments: Value) -> (Value, String) {
     let result = server
-        .call_tool(name, arguments.clone(), &RequestContext::new())
+        .call(name, arguments.clone())
         .await
         .unwrap_or_else(|error| panic!("{name} should fail inside its result, got {error}"));
-    assert!(
-        result.is_error(),
-        "{name} {arguments} unexpectedly succeeded"
-    );
+    assert!(result.is_error, "{name} {arguments} unexpectedly succeeded");
     let kind = result
         .meta
-        .clone()
-        .unwrap_or_default()
         .get("io.turbomcp/errorKind")
         .cloned()
         .unwrap_or(Value::Null);
-    (kind, result.first_text().unwrap_or_default().to_string())
+    (kind, result.text_content().unwrap_or_default())
 }
 
 async fn vault(notes: &[(String, String)]) -> (TempDir, ObsidianMcpServer) {

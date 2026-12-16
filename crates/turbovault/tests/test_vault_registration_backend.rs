@@ -16,10 +16,12 @@
 //! from the other side — what happens when the caller does *not* choose.
 
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, WriteBackend};
 use turbovault_tools::{VaultRepo, direct_over_git_repo_warning};
+
+mod mcp_session;
+use mcp_session::Direct;
 
 /// Call a tool through the real handler dispatch, panicking loudly on error.
 async fn call(
@@ -28,15 +30,15 @@ async fn call(
     arguments: serde_json::Value,
 ) -> serde_json::Value {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("tool {name:?} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "tool {name:?} returned an error: {}",
         result
-            .first_text()
-            .unwrap_or("tool returned an error without text")
+            .text_content()
+            .unwrap_or_else(|| "tool returned an error without text".to_string())
     );
     result
         .structured_content
@@ -45,14 +47,11 @@ async fn call(
 
 /// Call a tool expecting failure, returning the message the caller would see.
 async fn call_err(server: &ObsidianMcpServer, name: &str, arguments: serde_json::Value) -> String {
-    match server
-        .call_tool(name, arguments, &RequestContext::new())
-        .await
-    {
+    match server.call(name, arguments).await {
         Err(error) => error.to_string(),
-        Ok(result) if result.is_error() => result
-            .first_text()
-            .unwrap_or("tool returned an error without text")
+        Ok(result) if result.is_error => result
+            .text_content()
+            .unwrap_or_else(|| "tool returned an error without text".to_string())
             .to_string(),
         Ok(_) => panic!("tool {name:?} unexpectedly succeeded"),
     }

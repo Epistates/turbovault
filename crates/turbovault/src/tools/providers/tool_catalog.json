@@ -1,7 +1,7 @@
 [
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read"
       ]
     },
@@ -9,8 +9,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Get Vault Context"
+      "readOnlyHint": true
     },
     "description": "Start here. In one call: the active vault and every registered vault; for the vault the call is about (the one named in `vault`, else the active one), its note and link counts and health score, its conventions note (how its owner wants it organized and written: the note its .turbovault.yaml names, or its AGENTS.md when it has a .turbovault.yaml), and the folders it keeps immutable; the markdown dialect, and the tools grouped by task. If no vault is active, it says how to add one.",
     "inputSchema": {
@@ -472,7 +471,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read"
       ]
     },
@@ -480,8 +479,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Read Note"
+      "readOnlyHint": true
     },
     "description": "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Those tools return the note's new `hash` in turn, so a note doesn't have to be read again between changes. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
     "inputSchema": {
@@ -714,7 +712,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write"
       ]
     },
@@ -722,8 +720,7 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Write Note"
+      "readOnlyHint": false
     },
     "description": "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. A blind replace (expected_hash `blind`) of an existing note asks the user to confirm when the client supports it. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
     "inputSchema": {
@@ -853,7 +850,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write"
       ]
     },
@@ -861,8 +858,7 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Edit Note"
+      "readOnlyHint": false
     },
     "description": "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed, and its `hash` is the note's new hash for your next change to it.",
     "inputSchema": {
@@ -1008,7 +1004,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "delete"
       ]
@@ -1017,8 +1013,7 @@
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Delete Note"
+      "readOnlyHint": false
     },
     "description": "Delete a note. When other notes or canvases link to it, it refuses unless on_backlinks is `rewrite-stale-callout` (strike those links through as part of the delete) or `force` (leave them broken), on every kind of vault. get_links shows what links to it. A client that supports elicitation asks the user to confirm first, saying how many notes link to it. A note that is not there answers not found, so if a retried delete answers not found, the note is already gone.",
     "inputSchema": {
@@ -1150,7 +1145,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write"
       ]
     },
@@ -1158,8 +1153,7 @@
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Move Note"
+      "readOnlyHint": false
     },
     "description": "Move or rename a note. By default the links to it in other notes and canvases (wikilinks, embeds, Markdown links and file cards) are rewritten to follow it, on every kind of vault, and on a Git-backed vault the move and the rewrites are one commit; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. Only notes: for attachments, canvases and other files, use move_file.",
     "inputSchema": {
@@ -1297,7 +1291,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "graph"
       ]
@@ -1306,8 +1300,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Get Links"
+      "readOnlyHint": true
     },
     "description": "List a note's links as vault-relative paths. `incoming` (the default) is its backlinks: the notes and canvases that link to it; check them before renaming or deleting a note. `outgoing` is the notes it links to; broken links are not included (graph_report with kind `broken_links` lists those).",
     "inputSchema": {
@@ -1480,7 +1473,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "graph"
       ]
@@ -1489,8 +1482,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Get Related Notes"
+      "readOnlyHint": true
     },
     "description": "List the notes within a number of link hops of a note, following links in either direction. Use it to gather a note's neighborhood; search with `related_to` finds notes with similar content instead.",
     "inputSchema": {
@@ -1644,7 +1636,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "graph"
       ]
@@ -1653,16 +1645,13 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Graph Report"
+      "readOnlyHint": true
     },
     "description": "List one thing about the vault's link graph, chosen by `kind`. `hubs`: notes ranked by link count, a good place to start reading. `centrality`: notes ranked by how central they are, with each note's betweenness (how often it lies between other notes), closeness (how few links it is from the rest) and eigenvector centrality (how well linked its neighbors are); in a vault of more than 2,000 notes the first two are estimates from a sample, and `sampled_notes` says so. `dead_ends`: notes that are linked to but link nowhere. `isolated_clusters`: groups of notes linked only among themselves. `cycles`: chains of notes linking back to where they started. `broken_links`: links to notes or files that don't exist, with the linking note, the target as written, its line and similarly named notes. vault_health gives the counts behind all of these.",
     "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "description": "Which list: `hubs`, `centrality`, `dead_ends`, `isolated_clusters`, `cycles` or `broken_links`.",
+      "$defs": {
+        "GraphReportKind": {
+          "description": "Which report `graph_report` builds.",
           "enum": [
             "hubs",
             "centrality",
@@ -1672,6 +1661,14 @@
             "broken_links"
           ],
           "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GraphReportKind",
+          "description": "Which list: `hubs`, `centrality`, `dead_ends`, `isolated_clusters`, `cycles` or `broken_links`."
         },
         "limit": {
           "description": "Most items to return. Default 10 for `hubs`, 50 otherwise; maximum 500.",
@@ -1949,7 +1946,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "health"
       ]
@@ -1958,8 +1955,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Vault Health"
+      "readOnlyHint": true
     },
     "description": "Score the vault's link health from 0 to 100, with counts of notes, links, broken links, orphans and dead ends. The score and verdict are the same at every depth; `depth: full` adds the hub count. Start here; graph_report lists the notes behind each count.",
     "inputSchema": {
@@ -2099,7 +2095,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read"
       ]
     },
@@ -2107,8 +2103,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Explain Vault"
+      "readOnlyHint": true
     },
     "description": "One-call overview of the vault: note and link counts, health score, folders with note counts, top hubs and dead ends, and suggested next actions. Use it to orient in an unfamiliar vault; get_vault_context is lighter.",
     "inputSchema": {
@@ -2340,7 +2335,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "search"
       ]
@@ -2349,8 +2344,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Search Notes"
+      "readOnlyHint": true
     },
     "description": "Find notes, best match first (BM25). `query` words are matched in each note's names (title, file name, aliases), text, tags and property values, in any letter case and whatever their endings (`plans` finds `plan`), and the note named for them ranks first. Narrow with `tags`, `paths`, `exclude_paths` and `frontmatter_filters`, or give only filters to list every note they match, in path order. With `related_to` instead, find the notes that share the most distinctive words with that note. Each result has the passage that matched (`snippet`), the `line` it starts on and the `heading` it is under; `meta.pagination.total` counts every match. A plain query that matches nothing is retried with words one typo away, and a warning names them. For conditions or aggregates over frontmatter use query_frontmatter_sql; to rank notes by shared wording, find_similar.",
     "inputSchema": {
@@ -2654,7 +2648,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "frontmatter"
       ]
@@ -2663,8 +2657,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Inspect Frontmatter"
+      "readOnlyHint": true
     },
     "description": "Describe the frontmatter across all notes as SQL columns: each key's name, type, how many notes have it, and whether it can be empty. Call it before query_frontmatter_sql to learn what columns exist.",
     "inputSchema": {
@@ -2809,7 +2802,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "frontmatter",
         "sql"
@@ -2819,8 +2812,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Query Frontmatter with SQL"
+      "readOnlyHint": true
     },
     "description": "Run a read-only SQL SELECT against a 'files' table built from all vault note frontmatter, plus 'tags' (path, tag) and 'links' (source, target, link_type, is_valid; broken links have is_valid false). Each note becomes a row with 'path' + all frontmatter keys as columns. Supports WHERE, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, and aggregations. Each call runs one SELECT, or SHOW COLUMNS FROM a table; results stop at 1000 rows (marked truncated), a query has 10 seconds, SERIES makes at most 1000 rows, and REPEAT, LPAD and RPAD build at most 10,000 characters",
     "inputSchema": {
@@ -2918,7 +2910,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "template"
       ]
@@ -2927,8 +2919,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "List Templates"
+      "readOnlyHint": true
     },
     "description": "List the note templates create_from_template can use, each with its id, name, fields (which are required, their types and defaults) and the note it produces. Give template_id to get just that one.",
     "inputSchema": {
@@ -3132,7 +3123,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "template"
       ]
@@ -3141,8 +3132,7 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Create Note from Template"
+      "readOnlyHint": false
     },
     "description": "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. A field left out takes its default, and a field the body has no place for is written as a property. Refuses to replace an existing note unless expected_hash says so.",
     "inputSchema": {
@@ -3266,7 +3256,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "template"
       ]
@@ -3275,8 +3265,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Find Notes from Template"
+      "readOnlyHint": true
     },
     "description": "List the notes created from a template, found by the template id create_from_template records in their frontmatter, as sorted vault-relative paths.",
     "inputSchema": {
@@ -3354,7 +3343,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "admin"
       ]
@@ -3363,8 +3352,7 @@
       "destructiveHint": false,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Add Vault"
+      "readOnlyHint": false
     },
     "description": "Register a vault folder with the server and index it so it's ready to use. With `create: true`, create the folder first, optionally from a starter `template`. Optional write_backend selects the write path: 'direct' (default) or 'git'. Optional backend_opts holds that backend's settings; 'direct' has none, 'git' accepts branch, author {name, email}, merge_strategy ('merge-commit' or 'fast-forward'), include_ignored, require_commit_message. Passing backend_opts with write_backend 'direct' is an error. The server may only allow vaults inside certain folders (allowed_vault_roots), and asks the user to confirm when the client supports it.",
     "inputSchema": {
@@ -3647,7 +3635,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "admin"
       ]
@@ -3656,8 +3644,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Remove Vault"
+      "readOnlyHint": false
     },
     "description": "Unregister a vault from the server. Its files are left untouched. Removing the active vault makes another registered vault active, and the result says which.",
     "inputSchema": {
@@ -3747,7 +3734,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "admin"
       ]
@@ -3756,8 +3743,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "List Vaults"
+      "readOnlyHint": true
     },
     "description": "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Any vault-scoped tool takes `vault` to run against one of these without changing the active vault, so concurrent sessions can each work on their own. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
     "inputSchema": {
@@ -4036,7 +4022,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "admin"
       ]
@@ -4045,8 +4031,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Set Active Vault"
+      "readOnlyHint": false
     },
     "description": "Make a registered vault the active one: the vault every tool works on when a call names no `vault`.",
     "inputSchema": {
@@ -4130,7 +4115,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "batch"
       ]
@@ -4139,8 +4124,7 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Batch Execute"
+      "readOnlyHint": false
     },
     "description": "Run several note operations (create, write, edit, delete, move, frontmatter and tag changes) in one call. With write_backend=git, the batch is one atomic commit: every operation applies or none do. On a plain-folder vault they apply in order, and one that fails leaves the earlier ones applied; the result says which. Each operation's record gives its type, path, status and the note's new hash, to pass as expected_hash later. A batch that deletes or replaces notes asks the user to confirm first when the client supports it.",
     "inputSchema": {
@@ -4681,7 +4665,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "git"
       ]
@@ -4690,22 +4674,27 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Fanout"
+      "readOnlyHint": false
     },
     "description": "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it; if the merge can't land (a conflict, a base vault with uncommitted changes in the way, or `fast-forward` after the base moved), the fanout stays open with its work, to retry or abandon. `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
     "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "properties": {
-        "action": {
-          "description": "`begin`, `commit` or `abandon`.",
+      "$defs": {
+        "FanoutAction": {
+          "description": "What `fanout` does.",
           "enum": [
             "begin",
             "commit",
             "abandon"
           ],
           "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/FanoutAction",
+          "description": "`begin`, `commit` or `abandon`."
         },
         "commit_message": {
           "description": "With `commit`: message for the merge commit. A message naming the fanout is used when omitted.",
@@ -4865,7 +4854,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "git"
       ]
@@ -4874,8 +4863,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "List Orphan Fanouts"
+      "readOnlyHint": true
     },
     "description": "List fanout worktrees left behind by a server session that ended before committing or abandoning them. Their work is kept on the `wip/<id>` branch each one names; a person can merge it with `git merge`, or remove it with `git worktree remove` and `git branch -D`.",
     "inputSchema": {
@@ -4989,7 +4977,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "export"
       ]
@@ -4998,20 +4986,13 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Export Report"
+      "readOnlyHint": true
     },
     "description": "One report about the vault as a single JSON or CSV document in `content`, to save or hand to another tool. `health`: link-health score, counts, broken links and orphans. `broken_links`: every broken link. `stats`: note, link, orphan and word counts and averages. `analysis`: health, statistics, links and clusters together, the largest. To act on findings, vault_health and graph_report return them as data.",
     "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "properties": {
-        "format": {
-          "description": "`json` or `csv`.",
-          "type": "string"
-        },
-        "report": {
-          "description": "Which report: `health`, `broken_links`, `stats` or `analysis`.",
+      "$defs": {
+        "ExportReport": {
+          "description": "Which report `export` writes out.",
           "oneOf": [
             {
               "const": "health",
@@ -5034,6 +5015,18 @@
               "type": "string"
             }
           ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "description": "`json` or `csv`.",
+          "type": "string"
+        },
+        "report": {
+          "$ref": "#/$defs/ExportReport",
+          "description": "Which report: `health`, `broken_links`, `stats` or `analysis`."
         },
         "vault": {
           "description": "Registered vault to run against (see list_vaults). Default: the active vault.",
@@ -5117,7 +5110,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "frontmatter"
       ]
@@ -5126,8 +5119,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Query Metadata"
+      "readOnlyHint": true
     },
     "description": "Find notes whose frontmatter matches one simple condition, with each match's frontmatter. For several conditions, joins or sorting use query_frontmatter_sql; to find notes by keyword, tag or a field's text, use search.",
     "inputSchema": {
@@ -5307,7 +5299,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "frontmatter"
       ]
@@ -5316,8 +5308,7 @@
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Update Frontmatter"
+      "readOnlyHint": false
     },
     "description": "Change a note's YAML frontmatter and leave its body untouched. By default the given keys are merged into the existing frontmatter, and a key set to null is removed; set merge to false to replace the frontmatter entirely. Only the keys that change are rewritten: every other key keeps its text, comments and formatting. For tags, manage_tags adds or removes single tags.",
     "inputSchema": {
@@ -5458,7 +5449,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "frontmatter"
       ]
@@ -5467,8 +5458,7 @@
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Manage Tags"
+      "readOnlyHint": false
     },
     "description": "Add or remove tags in a note's frontmatter `tags` list, creating the list if needed. Only the `tags` entry is rewritten; the rest of the frontmatter and inline #tags in the body are left alone. Adding a tag the note has, or removing one it lacks, writes nothing and answers `unchanged`. To see a note's tags, use get_notes_info with include_tags.",
     "inputSchema": {
@@ -5602,7 +5592,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read"
       ]
     },
@@ -5610,8 +5600,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Get Notes Info"
+      "readOnlyHint": true
     },
     "description": "Check several notes at once without reading them: whether each exists, its size, when it was modified and whether it has frontmatter. Optionally also chosen frontmatter values (`frontmatter_keys`), the note's tags (`include_tags`) and its `hash` for a write's expected_hash (`include_hash`). Use read_note for a note's full content and frontmatter.",
     "inputSchema": {
@@ -5802,7 +5791,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write"
       ]
     },
@@ -5810,8 +5799,7 @@
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Move File"
+      "readOnlyHint": false
     },
     "description": "Move or rename any file in the vault, such as an image, a PDF or a canvas, byte for byte. Links and embeds that point at it, in notes and in canvases, are rewritten to follow it unless update_backlinks is false. A file already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. To move a note, use move_note.",
     "inputSchema": {
@@ -5959,7 +5947,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "graph"
       ]
@@ -5968,8 +5956,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Suggest Links"
+      "readOnlyHint": true
     },
     "description": "Suggest notes that a note could link to, ranked by how many other notes link to both, each with its reasons. Use it when filling in a note's connections; search with `related_to` matches on content instead.",
     "inputSchema": {
@@ -6150,7 +6137,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read"
       ]
     },
@@ -6158,8 +6145,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "OFM Guide"
+      "readOnlyHint": true
     },
     "description": "A guide to Obsidian Flavored Markdown as TurboVault reads it. `quick_ref` (default): a one-page cheat sheet of wikilinks, formatting, tasks, callouts, tables, embeds, frontmatter and block references; read it before writing notes. `syntax`: the full guide, long. `example`: a note using every feature, to copy patterns from. The same texts are the resources obsidian://syntax/quick-ref, obsidian://syntax/complete-guide and obsidian://examples/sample-note.",
     "inputSchema": {
@@ -6257,7 +6243,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read"
       ]
     },
@@ -6265,8 +6251,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Diff Notes"
+      "readOnlyHint": true
     },
     "description": "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. On a Git-backed vault the operation is a commit id from audit_log. compare_notes gives a similarity verdict without the diff.",
     "inputSchema": {
@@ -6455,7 +6440,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "health"
       ]
@@ -6464,8 +6449,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Note Quality"
+      "readOnlyHint": true
     },
     "description": "Score note quality from 0 to 100 on readability, structure, completeness and staleness, with a weighted overall score and suggestions. With `path`, one note. Without it, every note: the average and distribution, per-dimension averages, the lowest- and highest-scoring notes and recommendations; slow on a large vault.",
     "inputSchema": {
@@ -6826,7 +6810,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "quality",
         "okf"
@@ -6836,8 +6820,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Analyze Grounding"
+      "readOnlyHint": true
     },
     "description": "Extract what a judge needs to check notes for hallucination, contradiction or redundancy. With `path`: that note's factual claims, its declared citations (a `# Citations` section), structural signals (Schema and Examples sections) and an `uncited` flag. Without it: the notes that make claims but cite nothing, most claims first, paged. TurboVault doesn't score grounding itself.",
     "inputSchema": {
@@ -7060,7 +7043,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "okf",
         "frontmatter"
@@ -7070,8 +7053,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Validate OKF Bundle"
+      "readOnlyHint": true
     },
     "description": "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and per-document detail: type, title, description, resource, when it last changed and how many sources it cites. `success` is false when any document doesn't conform, so it works as a gate in CI. Every document is detailed unless `limit` or `offset` asks for a page; on a large vault, ask for one. validate_vault is the tool for what needs fixing.",
     "inputSchema": {
@@ -7299,7 +7281,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "okf"
       ]
@@ -7308,8 +7290,7 @@
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Generate OKF Index"
+      "readOnlyHint": false
     },
     "description": "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true, and then asks the user to confirm first when the client supports it. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
     "inputSchema": {
@@ -7479,7 +7460,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "okf"
       ]
@@ -7488,8 +7469,7 @@
       "destructiveHint": false,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Append OKF Log Entry"
+      "readOnlyHint": false
     },
     "description": "Add an entry to a folder's OKF log.md history (OKF spec section 7), under a `## YYYY-MM-DD` heading with the newest date first: a new date becomes the top section, an existing date gains another bullet. Creates log.md if there isn't one.",
     "inputSchema": {
@@ -7617,7 +7597,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "export",
         "okf"
@@ -7627,8 +7607,7 @@
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Visualize Vault"
+      "readOnlyHint": false
     },
     "description": "Write the vault's link graph as one self-contained HTML page: an interactive graph of every note, a panel showing each note's rendered text and backlinks, and filtering and search. It opens in any browser with no server; the graph and markdown libraries load from a CDN. By default the page goes under TurboVault's cache folder, outside the vault; give `output` to put it in the vault instead.",
     "inputSchema": {
@@ -7757,7 +7736,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "health"
       ]
@@ -7766,8 +7745,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Find Stale Notes"
+      "readOnlyHint": true
     },
     "description": "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note.",
     "inputSchema": {
@@ -7944,7 +7922,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "search",
         "semantic"
@@ -7954,8 +7932,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Find Similar"
+      "readOnlyHint": true
     },
     "description": "Find the notes that share the most distinctive words with a topic (`query`) or with a given note (`path`), ranked by TF-IDF cosine similarity, each with the words it shares. It compares words as written, so it finds the same vocabulary, not the same meaning: a synonym or another form of a word doesn't count. Give exactly one of `query` and `path`. Use search to find notes by keyword, phrase, tag or property, and find_duplicates to scan the vault for near copies.",
     "inputSchema": {
@@ -8137,7 +8114,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "search",
         "semantic"
@@ -8147,8 +8124,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Find Duplicates"
+      "readOnlyHint": true
     },
     "description": "Scan the whole vault for pairs of notes with nearly the same text: every pair whose TF-IDF cosine similarity is at least `threshold`, each with that score, most alike first. A note with no text of its own, such as one holding only properties, is in no pair. Slow on a large vault; compare_notes checks one pair.",
     "inputSchema": {
@@ -8279,7 +8255,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "semantic"
       ]
@@ -8288,8 +8264,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Compare Notes"
+      "readOnlyHint": true
     },
     "description": "Compare two notes: how alike their content is (a TF-IDF similarity score from 0.0, no word in common, to 1.0, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
     "inputSchema": {
@@ -8474,7 +8449,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "health"
       ]
@@ -8483,8 +8458,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Validate Vault"
+      "readOnlyHint": true
     },
     "description": "Find what in the vault is broken or needs upkeep, most serious first, in one call. It checks frontmatter (a block that can't be read, or `tags`, `aliases` and `cssclasses` written the way Obsidian 1.9 dropped), links (to notes, headings or blocks that don't exist; each missing page is listed once with the notes that want it), pages past their `stale_after` or older than a source they cite, sources that are missing or that no page cites yet, links to deprecated pages and pages changed since they were verified, notes missing from their folder's index.md, notes nothing links to, and notes named in plain text without a link. Each issue has its severity, note, line where there is one, a suggested fix and the other notes involved. With `path`, one note. A note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on) is always listed.",
     "inputSchema": {
@@ -8747,7 +8721,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "audit"
       ]
@@ -8756,8 +8730,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Audit Log"
+      "readOnlyHint": true
     },
     "description": "List the changes made to the vault, newest first, to find one to inspect or undo. On a plain-folder vault: TurboVault's operations, each with its id, type, path, time and content hashes. On a Git-backed vault: the commits on its branch, each with its id, message, author, time and the files it changed. Use an id with diff_notes (operation_id), rollback_preview or rollback_note. With `summary: true`, return statistics instead: on a plain-folder vault, operations of each type, snapshot storage used, the time span covered and whether the entries' hash chain is intact; on a Git vault, how many commits and the span they cover.",
     "inputSchema": {
@@ -9162,7 +9135,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "audit"
       ]
@@ -9171,8 +9144,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Preview Rollback"
+      "readOnlyHint": true
     },
     "description": "Show what rollback_note would do for an operation, without doing it: the diff between each note now and the content it would be restored to, and any warnings. On a Git-backed vault the operation is a commit, and the preview covers every file it changed.",
     "inputSchema": {
@@ -9387,7 +9359,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "audit"
       ]
@@ -9396,8 +9368,7 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Roll Back Note"
+      "readOnlyHint": false
     },
     "description": "Undo one operation from the audit trail: restore the note to its content before it, move a moved note back, or remove a note it created. With `transaction_id` instead, undo a whole batch, or every change one write made (a move and the links it rewrote), in one step. On a Git-backed vault the operation is a commit, undone as a new commit that puts back every file it changed. Refuses if a note changed since, since the later change would be lost; check rollback_preview, then pass force to roll back anyway. A forced rollback, and one that deletes a note the operation created, ask the user to confirm when the client supports it. A rollback is itself recorded, so it can be rolled back.",
     "inputSchema": {
@@ -9591,7 +9562,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "canvas"
       ]
@@ -9600,8 +9571,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Read Canvas"
+      "readOnlyHint": true
     },
     "description": "Read an Obsidian canvas (.canvas, JSON Canvas 1.0): its nodes (text, file, link, group), edges, and the notes it points at. A read that returns every node also returns the `hash` write_canvas takes as expected_hash. Large canvases come back a page of nodes at a time.",
     "inputSchema": {
@@ -9950,7 +9920,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "canvas"
       ]
@@ -9959,8 +9929,7 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Write Canvas"
+      "readOnlyHint": false
     },
     "description": "Create or replace an Obsidian canvas (.canvas) with a whole JSON Canvas 1.0 document, validated first: unique ids, the fields each node type needs, integer positions and sizes, edges between existing nodes. Replacing an existing canvas needs the expected_hash from a read_canvas that returned every node. Written the way Obsidian writes canvases.",
     "inputSchema": {
@@ -9968,9 +9937,6 @@
       "additionalProperties": false,
       "properties": {
         "canvas": {
-          "allOf": [
-            true
-          ],
           "description": "The whole canvas: `{\"nodes\": [...], \"edges\": [...]}`. A node has id, type (text, file, link or group), integer x, y, width and height, optional color (\"1\" to \"6\" or a hex color), and text (text nodes), file and optional subpath starting with # (file nodes), url (link nodes) or optional label, background and backgroundStyle (groups). An edge has id, fromNode, toNode, and optional fromSide/toSide (top, right, bottom, left), fromEnd/toEnd (none, arrow), color and label."
         },
         "commit_message": {
@@ -10085,7 +10051,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "bases"
       ]
@@ -10094,8 +10060,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Query Base"
+      "readOnlyHint": true
     },
     "description": "Run an Obsidian base (.base file): its filters, formulas, sort, grouping (with groupOrder) and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, ISO date properties as dates, file.hasTag, file.inFolder, file.hasLink, if, date and duration arithmetic, list literals, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
     "inputSchema": {
@@ -10330,7 +10295,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "read",
         "tasks"
       ]
@@ -10339,8 +10304,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": true,
-      "title": "Query Tasks"
+      "readOnlyHint": true
     },
     "description": "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
     "inputSchema": {
@@ -10667,7 +10631,7 @@
   },
   {
     "_meta": {
-      "tags": [
+      "io.turbomcp/tags": [
         "write",
         "periodic"
       ]
@@ -10676,8 +10640,7 @@
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false,
-      "title": "Get Periodic Note"
+      "readOnlyHint": false
     },
     "description": "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its variables filled the way the plugin that owns the note fills them ({{date}}, {{title}}, {{time}}, and under Periodic Notes date offsets such as {{date+1d:YYYY-MM-DD}} and weekday variables such as {{monday:YYYY-MM-DD}}); an existing note is never replaced. Locale week names (gggg-[W]ww) follow the Calendar plugin's locale and week start when the vault sets them, otherwise US weeks.",
     "inputSchema": {

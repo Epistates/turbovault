@@ -51,8 +51,6 @@ body:
         - stdio (Claude Desktop, Claude Code and most clients)
         - HTTP
         - WebSocket
-        - TCP
-        - Unix socket
     validations:
       required: true
   - type: input

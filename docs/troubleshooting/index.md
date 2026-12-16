@@ -20,8 +20,9 @@ The message names the rule that refused it:
 
 ## The server won't start on a network transport
 
-- **"refusing to listen ... without authentication"**: HTTP beyond loopback needs `--auth-mode bearer` or `jwt`. Inside Docker, `--host 0.0.0.0` counts as beyond loopback.
-- **"the websocket transport has no authentication, so it only listens on loopback"** (or tcp): those transports can't authenticate; use HTTP for network access.
+- **"refusing to listen ... without authentication"**: HTTP and WebSocket beyond loopback need `--auth-mode bearer` or `jwt`. Inside Docker, `--host 0.0.0.0` counts as beyond loopback.
+- **"The tcp transport was removed in TurboVault 6.0"** (or unix): use stdio for a local client, or http for a network one.
+- **A browser client gets 403**: the page's origin isn't in `--allowed-origins`. Pages served from localhost need listing too.
 - **Bearer tokens refused at startup**: each token must be at least 32 characters.
 
 `--allow-unauthenticated-network` lifts these refusals for a deployment that authenticates in a proxy in front of TurboVault.

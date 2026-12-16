@@ -28,14 +28,12 @@
 //! reindex since bite 3a).
 
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, VaultGitConfig, WriteBackend};
 use turbovault_tools::VaultRepo;
 
-fn ctx() -> RequestContext {
-    RequestContext::new()
-}
+mod mcp_session;
+use mcp_session::Direct;
 
 /// Call a tool in-process through the real `#[tool]` handler dispatch and
 /// return its structured `StandardResponse` JSON. Panics loudly on any
@@ -46,15 +44,15 @@ async fn call(
     arguments: serde_json::Value,
 ) -> serde_json::Value {
     let result = server
-        .call_tool(name, arguments, &ctx())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("tool {name:?} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "tool {name:?} returned an error: {}",
         result
-            .first_text()
-            .unwrap_or("tool returned an error without text")
+            .text_content()
+            .unwrap_or_else(|| "tool returned an error without text".to_string())
     );
     result
         .structured_content

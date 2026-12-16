@@ -17,12 +17,15 @@
 
 use std::sync::Arc;
 
-use turbomcp::prelude::*;
+use turbomcp::neutral::CallToolResult;
 use turbovault::ObsidianMcpServer;
 use turbovault_core::VaultConfig;
 use turbovault_plugin_vector::VectorSearchPlugin;
 use turbovault_vector::EmbeddingEngine;
 use turbovault_vector::embedding::testing::DeterministicEmbedder;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 const DIMS: usize = 32;
 
@@ -32,7 +35,7 @@ fn fake_plugin() -> VectorSearchPlugin {
     })
 }
 
-fn structured(result: ToolResult) -> serde_json::Value {
+fn structured(result: CallToolResult) -> serde_json::Value {
     result
         .structured_content
         .expect("tool result should contain structured content")
@@ -61,9 +64,7 @@ async fn harness() -> (tempfile::TempDir, ObsidianMcpServer) {
 #[tokio::test]
 async fn vector_search_tools_are_namespaced_and_searchable() {
     let (_temp, server) = harness().await;
-    let ctx = RequestContext::new();
-
-    let advertised = server.list_tools();
+    let advertised = server.catalog();
     for name in [
         "vector_search_search",
         "vector_search_reindex",
@@ -76,28 +77,19 @@ async fn vector_search_tools_are_namespaced_and_searchable() {
     }
 
     server
-        .call_tool(
-            "write_note",
-            serde_json::json!({"path": "alpha.md", "content": "# Alpha\n\nA unique sentence about kangaroos."}),
-            &ctx,
-        )
+        .call("write_note", serde_json::json!({"path": "alpha.md", "content": "# Alpha\n\nA unique sentence about kangaroos."}))
         .await
         .expect("write alpha");
     server
-        .call_tool(
-            "write_note",
-            serde_json::json!({"path": "beta.md", "content": "# Beta\n\nAn unrelated note about the weather."}),
-            &ctx,
-        )
+        .call("write_note", serde_json::json!({"path": "beta.md", "content": "# Beta\n\nAn unrelated note about the weather."}))
         .await
         .expect("write beta");
 
     let result = structured(
         server
-            .call_tool(
+            .call(
                 "vector_search_search",
                 serde_json::json!({"query": "kangaroos", "limit": 5}),
-                &ctx,
             )
             .await
             .expect("search"),
@@ -114,11 +106,9 @@ async fn vector_search_tools_are_namespaced_and_searchable() {
 #[tokio::test]
 async fn vector_search_status_reflects_index_growth_without_forcing_a_build() {
     let (_temp, server) = harness().await;
-    let ctx = RequestContext::new();
-
     let before = structured(
         server
-            .call_tool("vector_search_status", serde_json::json!({}), &ctx)
+            .call("vector_search_status", serde_json::json!({}))
             .await
             .expect("status before anything is indexed"),
     );
@@ -131,27 +121,25 @@ async fn vector_search_status_reflects_index_growth_without_forcing_a_build() {
     assert_eq!(before["configured"], false);
 
     server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "note.md", "content": "Some searchable content."}),
-            &ctx,
         )
         .await
         .expect("write");
     // vector_search_search reconciles before answering, so this alone builds
     // and populates the engine; no explicit reindex needed.
     server
-        .call_tool(
+        .call(
             "vector_search_search",
             serde_json::json!({"query": "content"}),
-            &ctx,
         )
         .await
         .expect("search triggers reconcile");
 
     let after = structured(
         server
-            .call_tool("vector_search_status", serde_json::json!({}), &ctx)
+            .call("vector_search_status", serde_json::json!({}))
             .await
             .expect("status after indexing"),
     );
@@ -162,28 +150,24 @@ async fn vector_search_status_reflects_index_growth_without_forcing_a_build() {
 #[tokio::test]
 async fn vector_search_reindex_forces_a_full_rebuild() {
     let (_temp, server) = harness().await;
-    let ctx = RequestContext::new();
-
     server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "note.md", "content": "Stable content."}),
-            &ctx,
         )
         .await
         .expect("write");
     server
-        .call_tool(
+        .call(
             "vector_search_search",
             serde_json::json!({"query": "content"}),
-            &ctx,
         )
         .await
         .expect("initial index");
 
     let reindexed = structured(
         server
-            .call_tool("vector_search_reindex", serde_json::json!({}), &ctx)
+            .call("vector_search_reindex", serde_json::json!({}))
             .await
             .expect("reindex"),
     );
@@ -191,7 +175,7 @@ async fn vector_search_reindex_forces_a_full_rebuild() {
 
     let status = structured(
         server
-            .call_tool("vector_search_status", serde_json::json!({}), &ctx)
+            .call("vector_search_status", serde_json::json!({}))
             .await
             .expect("status"),
     );
@@ -205,15 +189,10 @@ async fn vector_search_reacts_to_writes_made_through_a_different_tool() {
     // index via the shared hook bus, with no caller ever invoking a
     // vector_search tool to make it happen.
     let (_temp, server) = harness().await;
-    let ctx = RequestContext::new();
     server.start_plugins().await.expect("start plugins");
 
     server
-        .call_tool(
-            "write_note",
-            serde_json::json!({"path": "external.md", "content": "Indexed via the change feed, not a direct call."}),
-            &ctx,
-        )
+        .call("write_note", serde_json::json!({"path": "external.md", "content": "Indexed via the change feed, not a direct call."}))
         .await
         .expect("write");
 
@@ -221,7 +200,7 @@ async fn vector_search_reacts_to_writes_made_through_a_different_tool() {
     loop {
         let status = structured(
             server
-                .call_tool("vector_search_status", serde_json::json!({}), &ctx)
+                .call("vector_search_status", serde_json::json!({}))
                 .await
                 .expect("status"),
         );
@@ -250,7 +229,8 @@ async fn compiling_in_the_feature_does_not_by_itself_advertise_the_tools() {
     let server = ObsidianMcpServer::new().expect("provider composition");
     assert!(
         !server
-            .list_tools()
+            .tools()
+            .await
             .iter()
             .any(|tool| tool.name.starts_with("vector_search_"))
     );

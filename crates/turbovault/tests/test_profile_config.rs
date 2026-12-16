@@ -4,10 +4,12 @@
 //! nothing `--profile` chose could reach a vault (#88). The server now builds
 //! them from the config it was constructed with.
 
-use turbomcp::prelude::*;
 use turbovault::ObsidianMcpServer;
 use turbovault_core::ServerConfig;
 use turbovault_core::config::VaultConfig;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 #[tokio::test]
 async fn vault_managers_start_from_the_server_config() {
@@ -32,14 +34,10 @@ async fn vault_managers_start_from_the_server_config() {
         .expect("select");
 
     let result = server
-        .call_tool(
-            "read_note",
-            serde_json::json!({"path": "big.md"}),
-            &RequestContext::new(),
-        )
+        .call("read_note", serde_json::json!({"path": "big.md"}))
         .await;
     let refused = match &result {
-        Ok(tool_result) => tool_result.is_error.unwrap_or(false),
+        Ok(tool_result) => tool_result.is_error,
         Err(_) => true,
     };
     assert!(

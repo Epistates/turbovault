@@ -32,17 +32,15 @@ include = [
 default = []
 
 # Individual transports - add what you need (STDIO is always built in)
-http = ["turbomcp/http", "turbomcp/auth"]    # Add HTTP server support, with bearer/JWT authorization
-websocket = ["turbomcp/websocket"]           # Add WebSocket support (~200 KB)
-tcp = ["turbomcp/tcp", "tokio/net"]          # Add TCP server support (~100 KB)
-unix = ["turbomcp/unix"]                     # Add Unix socket support (~100 KB) [Unix-only]
+http = ["turbomcp/http", "turbomcp/auth-jwks", "dep:ipnet", "dep:subtle", "dep:url"]  # Add HTTP server support, with bearer/JWT authorization
+websocket = ["http", "turbomcp/websocket"]   # Add WebSocket support: a /ws route on the HTTP endpoint
 
 # SQL frontmatter queries (GlueSQL)
 sql = ["turbovault-tools/sql"]
 
 # Stable compiled-in plugin boundary. Individual plugin features added under
 # crates/plugins/ must include this feature and remain default-off.
-plugin-api = ["dep:async-trait", "dep:turbomcp-protocol", "dep:turbovault-plugin-api"]
+plugin-api = ["dep:async-trait", "dep:turbovault-plugin-api"]
 
 # Hybrid dense+lexical semantic search (see crates/turbovault-vector and
 # crates/plugins/turbovault-plugin-vector), mounted as the `vector_search`
@@ -52,15 +50,12 @@ vector-search = ["plugin-api", "dep:turbovault-plugin-vector"]
 
 # Convenience bundles
 http-full = ["http", "websocket"]            # HTTP + WebSocket
-# Note: unix is excluded from all-transports on Windows (not supported)
-all-transports-unix = ["http", "websocket", "tcp", "unix"]  # Everything (Unix-only)
-all-transports = ["http", "websocket", "tcp"]  # Everything (cross-platform)
+all-transports = ["http", "websocket"]       # Every network transport
 full = ["all-transports"]                    # Alias for all-transports
 
 # What the prebuilt release binaries are built with: every cross-platform
 # transport, SQL, and every plugin. A compiled-in plugin stays off until
 # `--plugins` names it, so this behaves like the default build unless asked.
-# Unix targets add `unix`.
 release = ["full", "sql", "vector-search"]
 
 [[bin]]
@@ -79,11 +74,7 @@ turbovault-plugin-api = { workspace = true, optional = true }
 turbovault-plugin-vector = { workspace = true, optional = true }
 
 # MCP server framework (features passed through from turbovault)
-turbomcp = { workspace = true, features = ["stdio", "telemetry"] }
-turbomcp-core = { workspace = true }
-turbomcp-protocol = { workspace = true, optional = true }
-turbomcp-server = { workspace = true }
-turbomcp-types = { workspace = true }
+turbomcp = { workspace = true, features = ["server", "schema-validation", "telemetry", "otlp-grpc"] }
 
 schemars = { workspace = true }
 chrono = { workspace = true }
@@ -100,6 +91,13 @@ async-trait = { workspace = true, optional = true }
 futures = { workspace = true }
 percent-encoding = { workspace = true }
 strsim = { workspace = true }
+# The tool-call metrics --metrics-port has always served (see src/metrics.rs).
+metrics = "0.25.1"
+metrics-exporter-prometheus = "0.19"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+ipnet = { version = "2.12", optional = true }
+subtle = { version = "2.6", optional = true }
+url = { version = "2.5", optional = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
@@ -119,10 +117,7 @@ serial_test = "4"
 # the JSON-RPC layer the in-process 6fo.18 suite skips and asserting derived
 # graph/search state via MCP tool responses (the real flush-on-query path,
 # no `flush_*_test` backdoor).
-turbomcp-client = { workspace = true, features = ["http", "tcp", "websocket"] }
-turbomcp-transport = { workspace = true, features = ["websocket"] }
-# Also a plugin-api-gated runtime dependency; tests need it unconditionally.
-turbomcp-protocol = { workspace = true }
+turbomcp = { workspace = true, features = ["client", "http-client", "websocket-client"] }
 # vector-search-gated at runtime, but the e2e plugin-boundary test needs it
 # unconditionally, built with the fake, network-free embedder its test-util
 # feature exposes (never the real model2vec-rs loader).

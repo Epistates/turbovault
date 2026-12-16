@@ -307,12 +307,10 @@ jobs:
           tool: cargo-auditable@0.7.7
 
       # Prebuilt binaries carry every feature (see `release` in
-      # crates/turbovault/Cargo.toml); the unix socket transport exists only
-      # off Windows.
+      # crates/turbovault/Cargo.toml), the same on every platform.
       - name: Build
         run: |
           FEATURES=release
-          if [ "${{ runner.os }}" != "Windows" ]; then FEATURES=release,unix; fi
           if [ "${{ matrix.use_cross }}" = "true" ]; then
             cross build --release --locked --target ${{ matrix.target }} -p turbovault --features "$FEATURES"
           else
@@ -634,12 +632,12 @@ jobs:
           done
         shell: bash
 
-      # One CycloneDX SBOM for the binary as released: the `release` and
-      # `unix` features, dependencies for every target platform.
+      # One CycloneDX SBOM for the binary as released: the `release`
+      # feature, dependencies for every target platform.
       - name: Generate SBOM
         run: |
           cargo cyclonedx --manifest-path crates/turbovault/Cargo.toml \
-            --format json --spec-version 1.5 --features release,unix --target all \
+            --format json --spec-version 1.5 --features release --target all \
             --override-filename turbovault.cdx -q
           cp crates/turbovault/turbovault.cdx.json "final-release/turbovault-${RELEASE_TAG}.cdx.json"
         shell: bash
@@ -680,5 +678,7 @@ jobs:
             final-release/SHA256SUMS
           generate_release_notes: true
           draft: false
-          prerelease: false
+          # A version with a pre-release part (6.0.0-rc.1) is a pre-release,
+          # so it never becomes the repository's latest release.
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           fail_on_unmatched_files: true

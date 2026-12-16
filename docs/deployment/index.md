@@ -6,10 +6,9 @@
 |---|---|---|
 | `stdio` (default) | A local client that starts the server: Claude Desktop, Claude Code, IDEs | No network exposure. See [Claude Desktop and Claude Code](claude-desktop.md) |
 | `http` | Remote clients and shared team servers | Streamable HTTP at `/mcp`. Needs `--auth-mode` to listen beyond loopback |
-| `unix` | Local services on the same machine | Socket in a private (0700) directory by default |
-| `websocket`, `tcp` | Local integrations | Loopback only: TurboMCP has no authentication for them |
+| `websocket` | Clients that want one long-lived socket | A `/ws` route on the same HTTP endpoint, which still serves `/mcp`. Same authentication and limits as `http` |
 
-Network transports need the binary built with them (`http`, `websocket`, `tcp`, `unix`; the prebuilt binaries and the Docker image have all of them).
+Network transports need the binary built with them (`http`, `websocket`; the prebuilt binaries and the Docker image have both).
 
 ## A shared HTTP server
 

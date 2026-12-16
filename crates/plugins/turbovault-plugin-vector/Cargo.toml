@@ -2,7 +2,7 @@
 name = "turbovault-plugin-vector"
 # Versioned on its own, matching turbovault-vector: still settling. Published
 # only because turbovault's default-off `vector-search` feature depends on it.
-version = "0.2.1"
+version = "0.3.0-rc.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -24,9 +24,6 @@ test-util = ["turbovault-vector/test-util"]
 [dependencies]
 turbovault-plugin-api = { workspace = true }
 turbovault-vector = { workspace = true }
-# turbovault-plugin-api re-exports Tool/ToolResult/etc from turbomcp-types but
-# not ToolInputSchema, which a plugin needs to attach a JSON Schema to a tool.
-turbomcp-types = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

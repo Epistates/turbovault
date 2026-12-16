@@ -31,7 +31,7 @@ cargo install turbovault                       # stdio only, all you need for Cl
 cargo install turbovault --features release    # what the prebuilt binaries have
 ```
 
-Other features: `http`, `websocket`, `tcp`, `full` (all cross-platform transports), `unix`, `sql` (SQL over frontmatter) and `vector-search` (the vector search plugin).
+Other features: `http`, `websocket` (a `/ws` route on the HTTP endpoint), `full` (both), `sql` (SQL over frontmatter) and `vector-search` (the vector search plugin).
 
 **Docker:** `ghcr.io/epistates/turbovault:<version>` (amd64 and arm64). Mount the vault at `/var/obsidian-vault`:
 
@@ -159,7 +159,7 @@ Every change is recorded: in a hash-chained audit trail under `.turbovault/` on 
 
 - **Vault registration is confined.** `add_vault` never accepts a filesystem root, the home directory, hidden or application-data directories under it, or system directories. `--allowed-vault-roots` limits it to chosen directories; on network transports it's off unless roots are set.
 - **Protected folders.** `.obsidian`, `.git`, `node_modules` and TurboVault's own `.turbovault` are unreachable through the note tools on both backends. A vault can protect more folders, never fewer.
-- **Network transports.** HTTP takes bearer tokens or OAuth JWTs (`--auth-mode`), with per-client rate limiting, and won't listen beyond loopback without authentication. WebSocket and TCP stay on loopback. The Unix socket lives in a private directory.
+- **Network transports.** HTTP and WebSocket take bearer tokens or OAuth JWTs (`--auth-mode`), with per-client rate limiting, and won't listen beyond loopback without authentication. A browser page is admitted only from an origin in `--allowed-origins`, localhost included.
 - **Read-only.** `--profile read-only` refuses every mutating tool; `allowed_operations: read` makes one vault read-only.
 - **Bounds.** The default per-file limit is 10 MiB. CLI SQL allows one read-only statement with a 10 second deadline and up to 1,000 rows.
 - The CLI SQL worker uses private pipes to a separate instance of the same executable. It invokes no shell.

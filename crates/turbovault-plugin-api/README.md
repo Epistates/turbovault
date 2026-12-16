@@ -83,16 +83,19 @@ namespace — it names local identifiers and the host publishes them:
 # impl PluginProvider for P {
 #     fn tools(&self) -> Vec<Tool> { Vec::new() }
 #     async fn call_tool(&self, _n: &str, _a: serde_json::Value, _c: PluginRequestContext)
-#         -> PluginResult<ToolResult> { unimplemented!() }
+#         -> PluginResult<CallToolResult> { unimplemented!() }
 fn resources(&self) -> Vec<Resource> {
     vec![Resource::new("index/stats.json", "Index statistics")]
 }
 
 async fn read_resource(&self, uri: &str, _context: PluginRequestContext)
-    -> PluginResult<ResourceResult> {
+    -> PluginResult<ReadResourceResult> {
     match uri {
-        "index/stats.json" => ResourceResult::json(uri, &serde_json::json!({"notes": 1}))
-            .map_err(|error| PluginError::internal(error.to_string())),
+        "index/stats.json" => Ok(ReadResourceResult::text(
+            uri,
+            serde_json::json!({"notes": 1}).to_string(),
+        )
+        .with_default_mime_type("application/json")),
         other => Err(PluginError::not_found(format!("unknown resource {other:?}"))),
     }
 }
@@ -106,10 +109,12 @@ renders are bounded and panic-isolated exactly like tool calls.
 
 ### Resource templates, not a changing list
 
-TurboVault deliberately advertises `listChanged: false` for tools, resources,
-and prompts, and sends no `notifications/*/list_changed`: the catalog is fixed
-when the server is assembled. So do not model a URI space that tracks the vault
-as an enumerated list — a list a client cached at startup would go stale in
+A plugin's tools, prompts and listed resources are taken once, when the
+server is assembled, and never change afterwards. TurboVault advertises
+`listChanged: false` for tools and prompts, and the
+`notifications/resources/list_changed` it sends is about the vault's notes,
+never a plugin's resources. So do not model a URI space that tracks the vault
+as an enumerated list: a list a client cached at startup would go stale in
 silence.
 
 Publish that space as a template instead. The host routes a plugin's *entire*
@@ -123,7 +128,7 @@ not anything listed it, and the template itself never changes:
 # impl PluginProvider for P {
 #     fn tools(&self) -> Vec<Tool> { Vec::new() }
 #     async fn call_tool(&self, _n: &str, _a: serde_json::Value, _c: PluginRequestContext)
-#         -> PluginResult<ToolResult> { unimplemented!() }
+#         -> PluginResult<CallToolResult> { unimplemented!() }
 fn resource_templates(&self) -> Vec<ResourceTemplate> {
     vec![ResourceTemplate::new("note/{path}", "Indexed note")]
 }
@@ -149,7 +154,7 @@ expressions and prompt arguments alike:
 # impl PluginProvider for P {
 #     fn tools(&self) -> Vec<Tool> { Vec::new() }
 #     async fn call_tool(&self, _n: &str, _a: serde_json::Value, _c: PluginRequestContext)
-#         -> PluginResult<ToolResult> { unimplemented!() }
+#         -> PluginResult<CallToolResult> { unimplemented!() }
 async fn complete(&self, request: CompletionRequest, _context: PluginRequestContext)
     -> PluginResult<Completion> {
     match &request.target {

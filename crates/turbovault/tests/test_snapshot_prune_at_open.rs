@@ -4,9 +4,11 @@
 
 use serde_json::json;
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::{ServerConfig, SnapshotRetention, VaultConfig};
+
+mod mcp_session;
+use mcp_session::Direct;
 
 #[tokio::test]
 async fn a_fresh_process_prunes_snapshots_when_it_opens_the_vault() {
@@ -38,10 +40,10 @@ async fn a_fresh_process_prunes_snapshots_when_it_opens_the_vault() {
 
     // Opening the vault is all it takes; no snapshot is written.
     let read = server
-        .call_tool("read_note", json!({"path": "a.md"}), &RequestContext::new())
+        .call("read_note", json!({"path": "a.md"}))
         .await
         .unwrap();
-    assert!(!read.is_error());
+    assert!(!read.is_error);
 
     // The pass runs in the background, so the vault opens without waiting.
     let count = || std::fs::read_dir(&snapshots).unwrap().count();

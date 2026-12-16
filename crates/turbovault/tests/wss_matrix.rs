@@ -12,6 +12,8 @@
 
 #[path = "write_safety_suite/harness/mod.rs"]
 mod harness;
+#[path = "mcp_session/mod.rs"]
+mod mcp_session;
 
 #[path = "write_safety_suite/adapters/mod.rs"]
 mod adapters;

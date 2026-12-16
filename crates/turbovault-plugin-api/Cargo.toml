@@ -3,7 +3,7 @@ name = "turbovault-plugin-api"
 # Not `version.workspace`: the plugin contract is versioned on its own so it can
 # change shape without forcing a major on crates that do not depend on it. It
 # joins the workspace version once there is an external plugin to break.
-version = "0.1.1"
+version = "0.2.0-rc.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -22,7 +22,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-turbomcp-types = { workspace = true }
+turbomcp-protocol = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

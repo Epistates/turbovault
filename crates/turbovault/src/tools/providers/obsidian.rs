@@ -111,7 +111,7 @@ impl ObsidianProvider {
     #[tool(
         description = "Read an Obsidian canvas (.canvas, JSON Canvas 1.0): its nodes (text, file, link, group), edges, and the notes it points at. A read that returns every node also returns the `hash` write_canvas takes as expected_hash. Large canvases come back a page of nodes at a time.",
         title = "Read Canvas",
-        tags = ["read", "canvas"],
+        tags("read", "canvas"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -129,7 +129,7 @@ impl ObsidianProvider {
             "How many nodes to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let (canvas, hash) = CanvasTools::new(manager.clone())
             .read(&path)
@@ -223,14 +223,14 @@ impl ObsidianProvider {
         .with_page(page)
         .with_observation_warning(&manager)
         .with_next_step("write_canvas")
-        .to_json()
+        .to_output()
     }
 
     /// Write a canvas
     #[tool(
         description = "Create or replace an Obsidian canvas (.canvas) with a whole JSON Canvas 1.0 document, validated first: unique ids, the fields each node type needs, integer positions and sizes, edges between existing nodes. Replacing an existing canvas needs the expected_hash from a read_canvas that returned every node. Written the way Obsidian writes canvases.",
         title = "Write Canvas",
-        tags = ["write", "canvas"],
+        tags("write", "canvas"),
         read_only = false,
         destructive = true,
         idempotent = false,
@@ -255,7 +255,7 @@ impl ObsidianProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let canvas: Canvas = serde_json::from_value(canvas).map_err(|error| {
             McpError::invalid_params(format!("canvas is not a JSON Canvas document: {error}"))
         })?;
@@ -297,14 +297,14 @@ impl ObsidianProvider {
             },
         )
         .with_next_step("read_canvas")
-        .to_json()
+        .to_output()
     }
 
     /// Evaluate a base
     #[tool(
         description = "Run an Obsidian base (.base file): its filters, formulas, sort, grouping (with groupOrder) and limit over the vault's notes, returning the chosen view's rows and columns. Evaluates the Bases expression language (note and file properties, ISO date properties as dates, file.hasTag, file.inFolder, file.hasLink, if, date and duration arithmetic, list literals, string, number, list and date methods); a function it doesn't evaluate is refused by name. For ad hoc frontmatter queries without a .base file, use query_frontmatter_sql.",
         title = "Query Base",
-        tags = ["read", "bases"],
+        tags("read", "bases"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -324,7 +324,7 @@ impl ObsidianProvider {
             "How many rows to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let request = PageRequest::new(offset, limit, DEFAULT_PAGE_SIZE, MAX_REPORT_ITEMS);
         let (result, total) = query_base_page(
@@ -340,14 +340,14 @@ impl ObsidianProvider {
         let page = request.page_of(result.rows.len(), total);
         StandardResponse::new(vault_name, "query_base", result)
             .with_page(page)
-            .to_json()
+            .to_output()
     }
 
     /// Query tasks
     #[tool(
         description = "Find tasks (Markdown checkboxes) across the vault by status, due and scheduled dates, tag, folder, priority and text, reading Tasks plugin emoji (📅, 📆 or 🗓 due, ⏳ or ⌛ scheduled, 🛫 start, ✅ done, 🔺⏫🔼🔽⏬ priority) and Dataview fields ([due:: 2026-10-20]). Sorted by due date (undated last), then priority, then note and line. Every filter given must match.",
         title = "Query Tasks",
-        tags = ["read", "tasks"],
+        tags("read", "tasks"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -390,7 +390,7 @@ impl ObsidianProvider {
             "How many tasks to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let query = TaskQuery {
             status: parse_list(
                 "status",
@@ -436,14 +436,14 @@ impl ObsidianProvider {
         StandardResponse::new(vault_name, "query_tasks", tasks)
             .with_page(page)
             .with_next_step("edit_note")
-            .to_json()
+            .to_output()
     }
 
     /// Get or create a periodic note
     #[tool(
         description = "Find the daily, weekly, monthly, quarterly or yearly note for a date, named and placed by the vault's own Daily notes or Periodic Notes settings, and return its markdown and hash. With create, a missing note is made from the configured template, its variables filled the way the plugin that owns the note fills them ({{date}}, {{title}}, {{time}}, and under Periodic Notes date offsets such as {{date+1d:YYYY-MM-DD}} and weekday variables such as {{monday:YYYY-MM-DD}}); an existing note is never replaced. Locale week names (gggg-[W]ww) follow the Calendar plugin's locale and week start when the vault sets them, otherwise US weeks.",
         title = "Get Periodic Note",
-        tags = ["write", "periodic"],
+        tags("write", "periodic"),
         read_only = false,
         destructive = false,
         idempotent = true,
@@ -463,7 +463,7 @@ impl ObsidianProvider {
             "Commit message on a Git-backed vault when creating. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let period = match period.trim().to_lowercase().as_str() {
             "daily" => Period::Daily,
             "weekly" => Period::Weekly,
@@ -507,6 +507,6 @@ impl ObsidianProvider {
         }
         StandardResponse::new(vault_name, "get_periodic_note", note)
             .with_next_step("edit_note")
-            .to_json()
+            .to_output()
     }
 }

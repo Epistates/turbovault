@@ -13,10 +13,12 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 
 use output_schema::assert_matches_output_schema;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 /// Calls tools and records which ones returned a result that matched.
 struct Checked<'a> {
@@ -28,13 +30,13 @@ impl Checked<'_> {
     async fn call(&mut self, name: &str, arguments: Value) -> Value {
         let result = self
             .server
-            .call_tool(name, arguments, &RequestContext::new())
+            .call(name, arguments)
             .await
             .unwrap_or_else(|error| panic!("{name} failed: {error}"));
         assert!(
-            !result.is_error(),
+            !result.is_error,
             "{name} returned an error: {}",
-            result.first_text().unwrap_or_default()
+            result.text_content().unwrap_or_default()
         );
         let structured = result
             .structured_content
@@ -43,13 +45,13 @@ impl Checked<'_> {
         assert_matches_output_schema(self.server, name, &structured);
 
         // The text block is the same result, compact.
-        let text = result.first_text().expect("a text block");
+        let text = result.text_content().expect("a text block");
         assert!(
             !text.contains("\n  "),
             "{name}: the text block is pretty-printed"
         );
         assert_eq!(
-            serde_json::from_str::<Value>(text).expect("the text block is JSON"),
+            serde_json::from_str::<Value>(&text).expect("the text block is JSON"),
             structured,
             "{name}: the text block and structuredContent differ"
         );
@@ -78,7 +80,7 @@ fn git_repo(path: &std::path::Path) {
 #[test]
 fn every_tool_advertises_an_object_output_schema() {
     let server = ObsidianMcpServer::new().expect("provider composition");
-    for tool in server.list_tools() {
+    for tool in server.catalog() {
         let schema = tool
             .output_schema
             .unwrap_or_else(|| panic!("{} advertises no outputSchema", tool.name));
@@ -517,7 +519,7 @@ async fn every_tool_result_matches_its_output_schema() {
 
     // Every tool was called and matched.
     let mut missing: Vec<String> = server
-        .list_tools()
+        .catalog()
         .into_iter()
         .map(|tool| tool.name)
         .filter(|name| !checked.seen.contains(name))

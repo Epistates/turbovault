@@ -1,11 +1,15 @@
 //! Which tools a client sees and may call: the `tool_visibility` config
-//! section, its CLI and environment overrides, and the TurboMCP visibility
-//! layer they build.
+//! section, its CLI and environment overrides, and how they are installed on
+//! the server: a visibility policy for what may be called, and a `tools/list`
+//! filter for what is listed.
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use turbomcp::{McpHandler, VisibilityConfig, VisibilityLayer};
+use std::sync::Arc;
+use turbomcp::neutral::Tool;
+use turbomcp::{ComponentKind, IntoServerBuilder, ServerBuilder, VisibleComponent};
 use turbovault_core::VaultConfig;
 
 /// User-facing tool visibility settings loaded from TurboVault config.
@@ -21,10 +25,6 @@ pub struct ToolVisibilitySettings {
     /// Disable ALL tools carrying any of these tags (e.g. `["delete", "admin"]`).
     pub disabled_tags: Vec<String>,
     /// Hide tools with these tags from `tools/list` (still callable by name).
-    ///
-    /// NOTE: tag-based hiding requires `VisibilityLayer::hide_tags()` which is not
-    /// yet available in turbomcp. This field is parsed and stored for forward
-    /// compatibility; a warning is logged at startup if it is non-empty.
     pub hidden_tags: Vec<String>,
     /// Hide tools that are not annotated read-only by TurboMCP.
     pub require_read_only: bool,
@@ -75,7 +75,7 @@ pub struct ToolVisibilityOverrides {
     pub disabled: Vec<String>,
     /// Disable every tool carrying any of these tags.
     pub disabled_tags: Vec<String>,
-    /// Hide tools with these tags; not yet supported by TurboMCP, so only warned about.
+    /// Tools with these tags are left out of `tools/list`, still callable by name.
     pub hidden_tags: Vec<String>,
     /// Hide every tool that isn't annotated read-only.
     pub require_read_only: bool,
@@ -142,85 +142,60 @@ impl ToolVisibilitySettings {
         self.show_advanced_tools |= overrides.show_advanced_tools;
     }
 
-    /// Apply all visibility rules (name-based and tag-based) to a `VisibilityLayer`.
-    ///
-    /// Prefer this over `into_visibility_config` in application code; it handles
-    /// both the `VisibilityConfig` (name rules) and `disable_tags` (tag rules).
-    pub fn apply_to_layer<H: McpHandler>(self, layer: VisibilityLayer<H>) -> VisibilityLayer<H> {
-        if !self.hidden_tags.is_empty() {
-            tracing::warn!(
-                "tool_visibility.hidden_tags is set but tag-based hiding is not yet supported \
-                 by turbomcp (hide_tags() API pending). The setting will be ignored. \
-                 Use disabled_tags to fully block tagged tools instead."
-            );
-        }
-        let disabled_tags = self.disabled_tags.clone();
-        let layer = layer.with_visibility_config(self.into_visibility_config());
-        if !disabled_tags.is_empty() {
-            layer.disable_tags(disabled_tags)
-        } else {
-            layer
-        }
-    }
-
-    /// Wrap `server` in a visibility layer with these rules, as
-    /// [`Self::apply_to_layer`] does, and stop serving notes as resources
-    /// when the rules keep clients from calling `read_note`: a resource read
-    /// is the same read by another name.
-    pub fn apply_to_server(
-        self,
-        server: crate::ObsidianMcpServer,
-    ) -> VisibilityLayer<crate::ObsidianMcpServer> {
-        let reads_notes = server
-            .list_tools()
+    /// What these rules decide for `tools`: which may be called, and which
+    /// of those are listed.
+    pub fn resolve(&self, tools: &[Tool]) -> ResolvedToolVisibility {
+        let callable: HashSet<String> = tools
             .iter()
-            .find(|tool| tool.name == "read_note")
-            .is_some_and(|tool| self.permits_call(tool));
-        server.set_serve_note_resources(reads_notes);
-        self.apply_to_layer(VisibilityLayer::new(server))
+            .filter(|tool| self.permits_call(tool))
+            .map(|tool| tool.name.clone())
+            .collect();
+        let listed = tools
+            .iter()
+            .filter(|tool| callable.contains(&tool.name) && self.lists(tool))
+            .map(|tool| tool.name.clone())
+            .collect();
+        ResolvedToolVisibility {
+            every_tool_callable: callable.len() == tools.len(),
+            callable: Arc::new(callable),
+            listed: Arc::new(listed),
+        }
     }
 
-    /// Convert name-based settings to TurboMCP's `VisibilityConfig`.
-    ///
-    /// Tag rules are not represented in `VisibilityConfig`; use `apply_to_layer`
-    /// to apply the full set of rules including tag-based ones.
-    pub fn into_visibility_config(mut self) -> VisibilityConfig {
-        let mut config = VisibilityConfig::new();
-
-        // An `allowed` list says exactly what to list, advanced or not.
-        if !self.show_advanced_tools && self.allowed.is_empty() {
-            for name in ADVANCED_TOOLS {
-                if !self.hidden.iter().any(|hidden| hidden == name) {
-                    self.hidden.push((*name).to_string());
-                }
-            }
-        }
-
-        if !self.allowed.is_empty() {
-            config = config.with_allowed_tools(self.allowed);
-        }
-
-        if !self.disabled.is_empty() {
-            config = config.with_disabled_tools(self.disabled);
-        }
-
-        if !self.hidden.is_empty() {
-            config = config.with_hidden_tools(self.hidden);
-        }
-
-        if self.require_read_only {
-            config = config.require_read_only_tools();
-        }
-
-        config
+    /// Build `server` with these rules installed, and tell it which tools
+    /// are listed, so results only point at those. It also stops serving
+    /// notes as resources when the rules keep clients from calling
+    /// `read_note`: a resource read is the same read by another name.
+    pub fn apply_to_server(
+        &self,
+        server: &crate::ObsidianMcpServer,
+    ) -> ServerBuilder<crate::ObsidianMcpServer> {
+        let visibility = self.resolve(&server.catalog());
+        server.set_serve_note_resources(visibility.is_callable("read_note"));
+        server.set_listed_tools(visibility.listed.iter().cloned());
+        visibility.install(server.clone().into_server())
     }
 
-    /// Whether a client may call `tool` under these rules, as the visibility
-    /// layer decides it: it is in `allowed` when that is set, not in
+    /// Whether a callable `tool` is also listed: not named in `hidden`,
+    /// carrying none of `hidden_tags`, and not one of the [`ADVANCED_TOOLS`]
+    /// unless those are shown. An `allowed` list lists everything it names.
+    fn lists(&self, tool: &Tool) -> bool {
+        if self.hidden.contains(&tool.name) {
+            return false;
+        }
+        if turbomcp::tags::of(&tool.meta).any(|tag| self.hidden_tags.iter().any(|t| t == tag)) {
+            return false;
+        }
+        self.show_advanced_tools
+            || !self.allowed.is_empty()
+            || !ADVANCED_TOOLS.contains(&tool.name.as_str())
+    }
+
+    /// Whether a client may call `tool` under these rules: it is in `allowed` when that is set, not in
     /// `disabled`, carries none of `disabled_tags`, and with
     /// `require_read_only` is annotated read-only and not destructive. A
     /// hidden tool is still callable.
-    pub fn permits_call(&self, tool: &turbomcp::Tool) -> bool {
+    pub fn permits_call(&self, tool: &Tool) -> bool {
         if !self.allowed.is_empty() && !self.allowed.contains(&tool.name) {
             return false;
         }
@@ -235,15 +210,8 @@ impl ToolVisibilitySettings {
         {
             return false;
         }
-        let tags = tool
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("tags"))
-            .and_then(serde_json::Value::as_array);
-        !tags.into_iter().flatten().any(|tag| {
-            tag.as_str()
-                .is_some_and(|tag| self.disabled_tags.iter().any(|disabled| disabled == tag))
-        })
+        !turbomcp::tags::of(&tool.meta)
+            .any(|tag| self.disabled_tags.iter().any(|disabled| disabled == tag))
     }
 
     /// Whether an allow, hide, disable, tag or read-only rule is set; `show_advanced_tools` doesn't count.
@@ -254,6 +222,56 @@ impl ToolVisibilitySettings {
             || !self.disabled_tags.is_empty()
             || !self.hidden_tags.is_empty()
             || self.require_read_only
+    }
+}
+
+/// The tools a server's clients may call and see, as
+/// [`ToolVisibilitySettings::resolve`] decided them.
+#[derive(Debug, Clone)]
+pub struct ResolvedToolVisibility {
+    callable: Arc<HashSet<String>>,
+    listed: Arc<HashSet<String>>,
+    every_tool_callable: bool,
+}
+
+impl ResolvedToolVisibility {
+    /// Whether a client may call the tool `name`.
+    pub fn is_callable(&self, name: &str) -> bool {
+        self.callable.contains(name)
+    }
+
+    /// Whether `tools/list` shows the tool `name`.
+    pub fn is_listed(&self, name: &str) -> bool {
+        self.listed.contains(name)
+    }
+
+    /// Install these decisions on `builder`. A tool that may not be called
+    /// is refused exactly as an unknown one is, and left out of every list;
+    /// one that is callable but not listed is only left out of `tools/list`.
+    pub fn install<S: turbomcp::McpServerCore>(
+        self,
+        mut builder: ServerBuilder<S>,
+    ) -> ServerBuilder<S> {
+        if !self.every_tool_callable {
+            let callable = Arc::clone(&self.callable);
+            builder = builder.with_visibility(Arc::new(move |component: &VisibleComponent<'_>| {
+                component.kind != ComponentKind::Tool || callable.contains(component.id)
+            }));
+        }
+        if self.listed.len() < self.callable.len() {
+            let listed = self.listed;
+            builder = builder.with_interceptor(turbomcp::intercept::on_list_tools(
+                move |ctx, params, next| {
+                    let listed = Arc::clone(&listed);
+                    async move {
+                        let mut result = next.run(ctx, params).await?;
+                        result.tools.retain(|tool| listed.contains(&tool.name));
+                        Ok(result)
+                    }
+                },
+            ));
+        }
+        builder
     }
 }
 
@@ -283,6 +301,46 @@ fn extend_clean(target: &mut Vec<String>, values: Vec<String>) {
 mod tests {
     use super::*;
 
+    /// A few tools shaped like the server's: read-only reads, a destructive
+    /// write, and an advanced tool.
+    fn catalog() -> Vec<Tool> {
+        use turbomcp::neutral::ToolAnnotations;
+        let tool = |name: &str, read_only: bool| {
+            Tool::new(name, serde_json::json!({"type": "object"})).with_annotations(
+                ToolAnnotations::new()
+                    .with_read_only(read_only)
+                    .with_destructive(!read_only),
+            )
+        };
+        vec![
+            tool("read_note", true),
+            tool("search_notes_by_tag", true),
+            tool("full_health_analysis", true),
+            tool("query_frontmatter_sql", true),
+            tool("audit_log", true),
+            tool("write_note", false),
+            tool("delete_note", false),
+        ]
+    }
+
+    #[test]
+    fn hidden_tags_leave_tools_callable_but_unlisted() {
+        let tagged = |name: &str, tag: &str| {
+            Tool::new(name, serde_json::json!({"type": "object"}))
+                .with_meta_entry(turbomcp::meta::keys::TAGS, serde_json::json!([tag]))
+        };
+        let tools = vec![tagged("delete_note", "delete"), tagged("graph", "analysis")];
+        let settings = ToolVisibilitySettings {
+            hidden_tags: vec!["analysis".to_string()],
+            disabled_tags: vec!["delete".to_string()],
+            ..ToolVisibilitySettings::default()
+        };
+        let resolved = settings.resolve(&tools);
+        assert!(resolved.is_callable("graph"));
+        assert!(!resolved.is_listed("graph"));
+        assert!(!resolved.is_callable("delete_note"));
+    }
+
     #[test]
     fn parses_tool_visibility_from_yaml() {
         let yaml = r#"
@@ -299,23 +357,28 @@ tool_visibility:
 "#;
 
         let settings = ToolVisibilitySettings::from_yaml_str(yaml).unwrap();
-        let config = settings.into_visibility_config();
+        assert!(settings.require_read_only);
+        let resolved = settings.resolve(&catalog());
 
-        assert!(config.tools.is_listed("read_note"));
-        assert!(!config.tools.is_listed("full_health_analysis"));
-        assert!(config.tools.is_enabled("full_health_analysis"));
-        assert!(!config.tools.is_enabled("delete_note"));
-        assert!(config.require_read_only_tools);
+        assert!(resolved.is_listed("read_note"));
+        assert!(!resolved.is_listed("full_health_analysis"));
+        assert!(resolved.is_callable("full_health_analysis"));
+        assert!(!resolved.is_callable("delete_note"));
+        // Not in `allowed`, so neither listed nor callable.
+        assert!(!resolved.is_callable("search_notes_by_tag"));
     }
 
     #[test]
     fn empty_config_keeps_all_tools_visible_and_callable() {
         let settings = ToolVisibilitySettings::from_yaml_str("{}").unwrap();
-        let config = settings.into_visibility_config();
+        let resolved = settings.resolve(&catalog());
 
-        assert!(config.tools.is_listed("read_note"));
-        assert!(config.tools.is_enabled("delete_note"));
-        assert!(!config.require_read_only_tools);
+        assert!(resolved.is_listed("read_note"));
+        assert!(resolved.is_listed("delete_note"));
+        assert!(resolved.is_callable("delete_note"));
+        // Advanced tools are callable but left out of the list by default.
+        assert!(resolved.is_callable("audit_log"));
+        assert!(!resolved.is_listed("audit_log"));
     }
 
     #[test]
@@ -339,14 +402,20 @@ tool_visibility:
             show_advanced_tools: false,
         });
 
-        let config = settings.into_visibility_config();
+        assert!(settings.require_read_only);
+        assert_eq!(settings.allowed, ["read_note"]);
+        assert_eq!(settings.disabled, ["delete_note", "write_note"]);
+        assert_eq!(
+            settings.hidden,
+            ["full_health_analysis", "query_frontmatter_sql"]
+        );
+        let resolved = settings.resolve(&catalog());
 
-        assert!(config.tools.is_listed("read_note"));
-        assert!(!config.tools.is_enabled("delete_note"));
-        assert!(!config.tools.is_enabled("write_note"));
-        assert!(!config.tools.is_listed("full_health_analysis"));
-        assert!(!config.tools.is_listed("query_frontmatter_sql"));
-        assert!(config.require_read_only_tools);
+        assert!(resolved.is_listed("read_note"));
+        assert!(!resolved.is_callable("delete_note"));
+        assert!(!resolved.is_callable("write_note"));
+        assert!(!resolved.is_listed("full_health_analysis"));
+        assert!(!resolved.is_listed("query_frontmatter_sql"));
     }
 
     #[test]

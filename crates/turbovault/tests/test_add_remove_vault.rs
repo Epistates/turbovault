@@ -2,52 +2,12 @@
 //! user is only ever asked about a registration that can go ahead, and
 //! `remove_vault` says which vault is active after it removes the active one.
 
-use std::sync::{Arc, Mutex};
-
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
-use turbomcp_core::session::{McpSession, SessionFuture};
-use turbomcp_types::{ClientCapabilities, ElicitationCapabilities};
 use turbovault::ObsidianMcpServer;
 
-/// A client whose user confirms every question, and which records them.
-#[derive(Default)]
-struct ConfirmingSession {
-    asked: Mutex<Vec<String>>,
-}
-
-impl std::fmt::Debug for ConfirmingSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConfirmingSession").finish_non_exhaustive()
-    }
-}
-
-impl McpSession for ConfirmingSession {
-    fn client_capabilities<'a>(&'a self) -> SessionFuture<'a, Option<ClientCapabilities>> {
-        Box::pin(async move {
-            Ok(Some(ClientCapabilities {
-                elicitation: Some(ElicitationCapabilities::default()),
-                ..ClientCapabilities::default()
-            }))
-        })
-    }
-
-    fn call<'a>(&'a self, method: &'a str, params: Value) -> SessionFuture<'a, Value> {
-        Box::pin(async move {
-            assert_eq!(method, "elicitation/create");
-            self.asked
-                .lock()
-                .unwrap()
-                .push(params["message"].as_str().unwrap_or_default().to_string());
-            Ok(json!({"action": "accept", "content": {"confirm": true}}))
-        })
-    }
-
-    fn notify<'a>(&'a self, _method: &'a str, _params: Value) -> SessionFuture<'a, ()> {
-        Box::pin(async move { Ok(()) })
-    }
-}
+mod mcp_session;
+use mcp_session::{Direct, RecordingSession};
 
 /// Call `name` through a session that confirms, and return the result's
 /// text, whether it's an error, and how many questions the user was asked.
@@ -56,29 +16,31 @@ async fn call_asking(
     name: &str,
     arguments: Value,
 ) -> (String, bool, usize) {
-    let session = Arc::new(ConfirmingSession::default());
-    let ctx = RequestContext::new().with_session(session.clone() as Arc<dyn McpSession>);
-    let result = server
-        .call_tool(name, arguments, &ctx)
+    let session =
+        RecordingSession::eliciting(json!({"action": "accept", "content": {"confirm": true}}));
+    let client = session.connect(server).await;
+    let result = client
+        .call_tool(name)
+        .arguments(arguments)
         .await
         .unwrap_or_else(|error| panic!("{name} failed: {error}"));
-    let asked = session.asked.lock().unwrap().len();
+    let asked = session.asked().len();
     (
-        result.first_text().unwrap_or_default().to_string(),
-        result.is_error(),
+        result.text_content().unwrap_or_default(),
+        result.is_error,
         asked,
     )
 }
 
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments.clone(), &RequestContext::new())
+        .call(name, arguments.clone())
         .await
         .unwrap_or_else(|error| panic!("{name} {arguments} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "{name} returned an error: {}",
-        result.first_text().unwrap_or_default()
+        result.text_content().unwrap_or_default()
     );
     result.structured_content.expect("structured content")
 }
