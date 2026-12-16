@@ -1245,7 +1245,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2859,7 +2859,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3316,7 +3316,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3419,7 +3419,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3824,7 +3824,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3882,7 +3882,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4658,7 +4658,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5196,8 +5196,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cee203833c0266d4d1173b01ec997f456a08dae347759385758377f0bfcb4128"
 dependencies = [
  "async-trait",
  "schemars",
@@ -5220,8 +5221,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-auth"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62c23df72f922f0897047104c122889029f5b27cf320d81f8ad31eb6e5a43fdd"
 dependencies = [
  "futures",
  "ipnet",
@@ -5240,8 +5242,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-client"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d06b016e1b84d7945872bae02bb91ae82c9926fefd31f12864e3c9c1c636cb54"
 dependencies = [
  "async-trait",
  "futures",
@@ -5264,8 +5267,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-core"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4785f4c6996c133560c4fb64786f86f7ebcde492306d1887608f0e16f5b954f"
 dependencies = [
  "bytes",
  "serde",
@@ -5275,8 +5279,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-ext-events"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6566c61e701fe3a870e1b93c98f6f01d1581cdac955e401913de239e728dc797"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -5293,8 +5298,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-macros"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9e4976cc4bcf8fd1b5d325af37d7402cff924f6160daec63fb9d6ffbd7dd3e7"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5305,8 +5311,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1febda4288a875c03357a4241015790e12abd6e47bc0a4c04ff395f9c8441679"
 dependencies = [
  "serde",
  "serde_json",
@@ -5315,8 +5322,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-proxy"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28b1b2d260d75438f72923b61b6007c18ac3a7296bfb90d3632185e9da3eb867"
 dependencies = [
  "async-trait",
  "futures",
@@ -5344,8 +5352,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-server"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33aaf25348beee630f021b3ac404ea1e0002e6a705ce2da178e63b691259f64e"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5379,8 +5388,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-service"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "487e672c7728b02f9fc5b76b64ed1611665355a4dab4b1edcaaeef4131c3051d"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -5398,8 +5408,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-telemetry"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fec75855f00c498f289cd97c7cff552b2bcdce93b98c844ee6f38213c902e5f"
 dependencies = [
  "getrandom 0.4.4",
  "hmac",
@@ -5425,8 +5436,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-transport-http"
-version = "4.0.0-rc.1"
-source = "git+https://github.com/Epistates/turbomcp?rev=99b710c2#99b710c29cd4827fc809a3417f50c7aca2d57372"
+version = "4.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f986d0ee7126c137a2c102637adb04726c8c514e1473a97463202dd01affef59"
 dependencies = [
  "async-trait",
  "axum",
@@ -6105,7 +6117,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

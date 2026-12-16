@@ -92,9 +92,10 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # MCP server framework. Everything TurboVault uses comes through the facade;
 # the plugin crates take turbomcp-protocol alone for the neutral types, so a
-# plugin doesn't pull the server runtime in.
-turbomcp = { version = "4.0.0-rc.1", default-features = false }
-turbomcp-protocol = "4.0.0-rc.1"
+# plugin doesn't pull the server runtime in. Pinned exactly while turbomcp 4
+# is a release candidate, since one rc may change what the next one offers.
+turbomcp = { version = "=4.0.0-rc.2", default-features = false }
+turbomcp-protocol = "=4.0.0-rc.2"
 
 # SQL query engine (optional, for frontmatter SQL queries)
 gluesql = { version = "0.21", default-features = false, features = ["gluesql_memory_storage"] }
@@ -177,19 +178,3 @@ debug = true  # turbovault-qxl: enabled for cargo-flamegraph / perf
 [profile.dev]
 opt-level = 0
 debug = true
-
-# turbomcp 4.0 fixes TurboVault needs (tool errors with _meta, the request id,
-# ClientHandle::can_elicit, McpError::with_message) are on turbomcp main but
-# not yet in a release. Pinned here until the next rc is on crates.io; remove
-# this section then.
-[patch.crates-io]
-turbomcp = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-protocol = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-core = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-server = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-macros = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-service = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-transport-http = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-telemetry = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-auth = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
-turbomcp-client = { git = "https://github.com/Epistates/turbomcp", rev = "99b710c2" }
