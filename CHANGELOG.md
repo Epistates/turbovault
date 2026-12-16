@@ -5,7 +5,7 @@ All notable changes to TurboVault will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [6.0.0-rc.1] - 2026-12-16
 
 6.0 moves TurboVault to TurboMCP 4, which speaks the stateless MCP 2026-07-28 revision as well as 2025-11-25 and 2025-06-18. The TCP and Unix socket transports are removed, since almost nobody used them; WebSocket now runs on the HTTP endpoint and gets its authentication. The Rust API of `turbovault` and `turbovault-plugin-api` follows TurboMCP 4's types; Removed and Changed list each break with how to update. Every crate moves to 6.0.0-rc.1 with the workspace, turbovault-plugin-api moves to 0.2.0-rc.1, and turbovault-plugin-vector moves to 0.3.0-rc.1 because its plugin builds on the new plugin API. turbovault-vector is unchanged.
 
