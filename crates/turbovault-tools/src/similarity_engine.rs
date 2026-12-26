@@ -775,6 +775,53 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
+/// The most pairs `similar_pairs` keeps, the closest ones.
+pub(crate) const MAX_SIMILAR_PAIRS: usize = 20_000;
+
+/// A pair and its score, ordered so the least alike is the heap's top.
+struct ByScore((usize, usize, f64));
+
+impl PartialEq for ByScore {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for ByScore {}
+impl PartialOrd for ByScore {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ByScore {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reversed, so a max-heap keeps the least alike on top to drop.
+        other
+            .0
+            .2
+            .total_cmp(&self.0.2)
+            .then_with(|| (self.0.0, self.0.1).cmp(&(other.0.0, other.0.1)))
+    }
+}
+
+/// At most [`MAX_SIMILAR_PAIRS`] pairs, the most alike.
+#[derive(Default)]
+struct ClosestPairs(std::collections::BinaryHeap<ByScore>);
+
+impl ClosestPairs {
+    fn push(&mut self, pair: (usize, usize, f64)) {
+        let pair = ByScore(pair);
+        if self.0.len() >= MAX_SIMILAR_PAIRS {
+            // Full: a pair no closer than the least alike kept one is
+            // dropped without touching the heap.
+            if self.0.peek().is_some_and(|least| pair >= *least) {
+                return;
+            }
+            self.0.pop();
+        }
+        self.0.push(pair);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,52 +1184,5 @@ mod tests {
                 path,
             );
         }
-    }
-}
-
-/// The most pairs `similar_pairs` keeps, the closest ones.
-pub(crate) const MAX_SIMILAR_PAIRS: usize = 20_000;
-
-/// A pair and its score, ordered so the least alike is the heap's top.
-struct ByScore((usize, usize, f64));
-
-impl PartialEq for ByScore {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-impl Eq for ByScore {}
-impl PartialOrd for ByScore {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ByScore {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reversed, so a max-heap keeps the least alike on top to drop.
-        other
-            .0
-            .2
-            .total_cmp(&self.0.2)
-            .then_with(|| (self.0.0, self.0.1).cmp(&(other.0.0, other.0.1)))
-    }
-}
-
-/// At most [`MAX_SIMILAR_PAIRS`] pairs, the most alike.
-#[derive(Default)]
-struct ClosestPairs(std::collections::BinaryHeap<ByScore>);
-
-impl ClosestPairs {
-    fn push(&mut self, pair: (usize, usize, f64)) {
-        let pair = ByScore(pair);
-        if self.0.len() >= MAX_SIMILAR_PAIRS {
-            // Full: a pair no closer than the least alike kept one is
-            // dropped without touching the heap.
-            if self.0.peek().is_some_and(|least| pair >= *least) {
-                return;
-            }
-            self.0.pop();
-        }
-        self.0.push(pair);
     }
 }
