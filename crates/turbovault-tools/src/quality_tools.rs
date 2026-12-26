@@ -278,7 +278,7 @@ fn score_note(vault_file: &VaultFile, rel_path: &str, facts: LinkFacts, now: f64
 
     let readability = compute_readability(&plain_content);
     let structure = compute_structure(vault_file);
-    let completeness = compute_completeness(vault_file, facts.has_incoming);
+    let completeness = compute_completeness(vault_file, &plain_content, facts.has_incoming);
     let staleness = compute_staleness(vault_file, facts.newer_links, now);
 
     let overall = weighted_score(
@@ -737,8 +737,12 @@ fn check_heading_hierarchy(headings: &[turbovault_core::Heading]) -> bool {
     true
 }
 
-fn compute_completeness(vault_file: &VaultFile, has_incoming_links: bool) -> CompletenessScore {
-    let word_count = count_words(&vault_file.content);
+fn compute_completeness(
+    vault_file: &VaultFile,
+    plain_content: &str,
+    has_incoming_links: bool,
+) -> CompletenessScore {
+    let word_count = count_words(plain_content);
     let link_count = vault_file.links.len();
     let link_density = if word_count > 0 {
         (link_count as f64 / word_count as f64) * 100.0

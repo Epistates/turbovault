@@ -4,7 +4,7 @@
 
 ```
 MCP client (Claude Desktop, Claude Code, an HTTP client)
-        │  stdio, HTTP, WebSocket, TCP or Unix socket (TurboMCP)
+        │  stdio, HTTP or WebSocket (TurboMCP)
         ▼
 turbovault (binary)
   cli.rs, security.rs        transports, auth, vault root policy

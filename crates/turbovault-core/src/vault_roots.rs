@@ -183,6 +183,9 @@ fn refusal(path: &Path, places: &Places) -> Option<&'static str> {
     // the home directory: a home inside it (a disposable HOME, a CI runner)
     // keeps every home rule. A temp folder inside the home directory
     // (Windows keeps it under AppData) is still open.
+    if places.temp.as_ref().is_some_and(|temp| path == temp) {
+        return Some("it is the temporary directory itself");
+    }
     let in_temp = places
         .temp
         .as_ref()
@@ -231,8 +234,16 @@ fn refusal_under_home(rest: &Path) -> Option<&'static str> {
     match names.as_slice() {
         // Vaults sync through iCloud and the cloud storage providers here;
         // the rest of ~/Library is application data and keychains.
-        ["Library", "Mobile Documents" | "CloudStorage", ..] => None,
-        ["Library", ..] => Some("it is inside ~/Library, which holds application data"),
+        [first, second, ..]
+            if first.eq_ignore_ascii_case("Library")
+                && (second.eq_ignore_ascii_case("Mobile Documents")
+                    || second.eq_ignore_ascii_case("CloudStorage")) =>
+        {
+            None
+        }
+        [first, ..] if first.eq_ignore_ascii_case("Library") => {
+            Some("it is inside ~/Library, which holds application data")
+        }
         [first, ..] if first.eq_ignore_ascii_case("AppData") => {
             Some("it is inside AppData, which holds application data")
         }

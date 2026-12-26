@@ -78,11 +78,36 @@ pub(crate) fn glue_to_json(val: GlueValue) -> Value {
         GlueValue::Str(s) => Value::String(s),
         GlueValue::Null => Value::Null,
         GlueValue::List(items) => Value::Array(items.into_iter().map(glue_to_json).collect()),
+        GlueValue::Decimal(d) => Value::String(d.to_string()),
+        GlueValue::Date(d) => Value::String(d.to_string()),
+        GlueValue::Time(t) => Value::String(t.to_string()),
+        GlueValue::Timestamp(ts) => Value::String(ts.to_string()),
+        GlueValue::Uuid(u) => {
+            let bytes = u.to_be_bytes();
+            Value::String(format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                bytes[5],
+                bytes[6],
+                bytes[7],
+                bytes[8],
+                bytes[9],
+                bytes[10],
+                bytes[11],
+                bytes[12],
+                bytes[13],
+                bytes[14],
+                bytes[15]
+            ))
+        }
+        GlueValue::Inet(ip) => Value::String(ip.to_string()),
         GlueValue::Map(map) => {
-            let obj: serde_json::Map<String, Value> = map
-                .into_iter()
-                .map(|(k, v)| (format!("{k:?}"), glue_to_json(v)))
-                .collect();
+            let obj: serde_json::Map<String, Value> =
+                map.into_iter().map(|(k, v)| (k, glue_to_json(v))).collect();
             Value::Object(obj)
         }
         other => Value::String(format!("{other:?}")),

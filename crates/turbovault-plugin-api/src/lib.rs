@@ -41,6 +41,7 @@ mod error;
 mod hooks;
 mod lifecycle;
 mod provider;
+mod result;
 mod storage;
 mod vault;
 
@@ -56,9 +57,11 @@ pub use provider::{
     PluginProvider, PluginRequestContext, namespaced_prompt_name, namespaced_resource_template,
     namespaced_resource_uri, namespaced_tool_name, validate_mcp_tool_name, validate_plugin_id,
 };
+pub use result::json_result;
 pub use storage::{PluginStorage, PluginStore};
-pub use turbomcp_types::{
-    Prompt, PromptResult, Resource, ResourceResult, ResourceTemplate, Tool, ToolResult,
+pub use turbomcp_protocol::neutral::{
+    CallToolResult, Content, GetPromptResult, Prompt, PromptArgument, PromptMessage,
+    ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Tool,
 };
 pub use vault::{
     NoteListing, NoteSnapshot, PluginIdentity, VaultApi, VaultDescriptor, VaultHost,

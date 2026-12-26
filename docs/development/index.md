@@ -34,7 +34,7 @@ CI also checks every feature on its own, builds the release feature set on Linux
 ## Tests
 
 - **Unit tests** sit next to the code; **integration tests** are in each crate's `tests/`.
-- **Protocol tests**: `crates/turbovault/tests/test_mcp_wire_e2e.rs` and `test_mcp_surface_wire.rs` run the real binary over stdio; `test_network_transports.rs` covers HTTP, WebSocket and TCP.
+- **Protocol tests**: `crates/turbovault/tests/test_mcp_wire_e2e.rs` and `test_mcp_surface_wire.rs` run the real binary over stdio; `test_network_transports.rs` covers HTTP and WebSocket, and `test_transport_origins.rs` the browser origin rules.
 - **Tool contract tests**: `test_tool_output_schemas.rs` calls every tool and validates its result against its `outputSchema`; `test_tool_catalog_quality.rs` requires descriptions on every parameter and complete annotations.
 - **Write safety**: `wss_matrix.rs` and `write_safety_suite.rs`; see the [write-safety suite](../write-safety-suite/README.md).
 - **Property tests**: `turbovault-parser/tests/proptest_parser.rs`, `turbovault-tools/tests/proptest_rewriter.rs`, `turbovault-vault/tests/proptest_edit.rs`. Raise the case count with `PROPTEST_CASES=4096`.

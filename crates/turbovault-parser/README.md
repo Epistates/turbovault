@@ -12,7 +12,10 @@ The parser uses pulldown-cmark to identify code, links and structure. It exclude
 
 - **Wikilinks and embeds**: `[[Note]]`, `[[Note|alias]]`, `[[Note#Heading]]`, `[[Note#^block]]`, `![[image.png]]`, and the table-escaped `[[Note\|alias]]`. A Markdown-style embed of a file in the vault, `![alt](Note.md)`, is an embed too.
 - **Markdown links**: inline (`[x](My%20Note.md)`, `[x](<My Note.md>)`), reference-style (`[x][ref]`, `[ref][]`, `[ref]` with `[ref]: target`), with destinations percent-decoded. Footnotes are footnotes, not links, and an email autolink is external.
-- **Frontmatter** as YAML between `---` lines, or TOML between `+++` lines, at the start of the document only, bounded in size and depth; wikilinks and Markdown links in property values count as links, and those in comments do not. `frontmatter_block` reports where the block is.
+- **Frontmatter** as YAML between `---` lines, TOML between `+++` lines, or JSON between `;;;` lines, at the start of the document only, bounded in size and depth; wikilinks and Markdown links in property values count as links, and those in comments do not. `frontmatter_block` reports where the block is and its `FrontmatterFormat`.
+- **Multi-flavor dialects**: `MarkdownDialect` (`CommonMark`, `Gfm`, `Obsidian`, `Pandoc`, `Extended`, `Custom(DialectFeatures)`) selects exact syntax extensions via `ParseReport::parse_with_dialect`.
+- **HTML `<img>` elements**: extracted with `src`, `alt`, `width`, and `height` attributes as images and internal embeds.
+- **Extended syntax**: first-class AST nodes for inline and display math (`$...$`, `$$...$$`), highlights (`==text==`), footnotes (`[^id]`, `[^id]: ...`) and inline footnotes (`^[note]`), definition lists, superscript/subscript (`^sup^`, `~sub~`), callouts (Obsidian `> [!type]`, MkDocs `!!!`, container `:::`), and hard breaks.
 - **Tags** in any script (`#tag`, `#parent/child`, `#café`, `#日本語`, `#🔥`; a number such as `#1984` is not a tag).
 - **Tasks**: every list item that opens with a checkbox, with any character as its status (`[ ]`, `[x]`, `[/]`, `[-]`, `[?]`), in bulleted and numbered lists, quotes and callouts, each nested task on its own, with Tasks-plugin emoji and Dataview fields.
 - **Callouts**: a quote whose first line is `[!type]`, with Obsidian's types and aliases, custom types, fold markers and callouts nested in callouts.

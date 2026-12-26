@@ -304,7 +304,7 @@ mod tests {
     fn open_unborn() -> (TempDir, VaultRepo) {
         let tmp = TempDir::new().unwrap();
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         Repository::init_opts(tmp.path(), &opts).unwrap();
         let vr = VaultRepo::open(tmp.path()).unwrap();
         (tmp, vr)
@@ -971,7 +971,7 @@ mod tests {
     fn open_unborn_with_hook(hook: crate::CommitHook) -> (TempDir, crate::VaultRepo) {
         let tmp = TempDir::new().unwrap();
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         Repository::init_opts(tmp.path(), &opts).unwrap();
         let vr = crate::VaultRepo::open_with_locks_and_hook(
             tmp.path(),

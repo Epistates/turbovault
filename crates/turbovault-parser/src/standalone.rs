@@ -175,6 +175,11 @@ impl ParsedContent {
         Self::parse_with_options(content, ParseOptions::all())
     }
 
+    /// Parse markdown content with a specific [`crate::MarkdownDialect`].
+    pub fn parse_with_dialect(content: &str, dialect: crate::MarkdownDialect) -> Self {
+        Self::parse_with_options_and_dialect(content, ParseOptions::all(), dialect)
+    }
+
     /// Parse markdown content with custom options.
     ///
     /// Use this for better performance when you only need specific elements.
@@ -190,6 +195,15 @@ impl ParsedContent {
     /// assert!(parsed.headings.is_empty());
     /// ```
     pub fn parse_with_options(content: &str, opts: ParseOptions) -> Self {
+        Self::parse_with_options_and_dialect(content, opts, crate::MarkdownDialect::Obsidian)
+    }
+
+    /// Parse markdown content with custom options and a specific [`crate::MarkdownDialect`].
+    pub fn parse_with_options_and_dialect(
+        content: &str,
+        opts: ParseOptions,
+        dialect: crate::MarkdownDialect,
+    ) -> Self {
         if !opts.parse_wikilinks
             && !opts.parse_markdown_links
             && !opts.parse_tags
@@ -200,7 +214,7 @@ impl ParsedContent {
         {
             return Self::default();
         }
-        let engine = ParseEngine::new(content);
+        let engine = ParseEngine::with_dialect(content, dialect);
         let result = engine.parse(&opts);
 
         Self {

@@ -273,9 +273,11 @@ impl VaultManager {
                 return Err(e);
             }
         };
-        state.record(started.elapsed());
-        if verify || state.last_verified.is_none() {
-            state.last_verified = Some(Instant::now());
+        if complete {
+            state.record(started.elapsed());
+            if verify || state.last_verified.is_none() {
+                state.last_verified = Some(Instant::now());
+            }
         }
         self.fire_change_listener(with_origin(changed, CommitOrigin::External))
             .await;
@@ -446,7 +448,14 @@ impl VaultManager {
             }
             Ok(_) => Ok(Some(true)),
             Err(e) if e.error.kind() == std::io::ErrorKind::NotFound => Ok(Some(false)),
-            Err(e) if e.error.kind() == std::io::ErrorKind::InvalidData => Ok(Some(true)),
+            Err(e)
+                if matches!(
+                    e.error.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::FileTooLarge
+                ) =>
+            {
+                Ok(Some(true))
+            }
             Err(e) => Err(Error::io_at(self.relative_path(path), e.error)),
         }
     }

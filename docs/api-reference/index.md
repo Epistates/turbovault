@@ -49,7 +49,7 @@ Every note is a resource:
 - `resources/templates/list` advertises `obsidian://note/{vault}/{+path}`.
 - `resources/list` lists every note of every vault in use, paged.
 - `resources/read` returns the note as `text/markdown`, with the same protections as `read_note`.
-- `resources/subscribe` on a note's URI sends `notifications/resources/updated` whenever it changes, whether TurboVault or another editor changed it. Clients that list resources also get `notifications/resources/list_changed` when notes come or go.
+- Subscribing to a note's URI (`resources/subscribe` on 2025-11-25, a `subscriptions/listen` filter naming it on 2026-07-28) sends `notifications/resources/updated` whenever it changes, whether TurboVault or another editor changed it. A subscription to a URI the server doesn't serve, or a client may not read, is accepted and never hears anything, so the answer says nothing about what exists. Clients that list resources also get `notifications/resources/list_changed` when notes come or go.
 
 `search` and `find_similar` return a `resource_link` for each note they find. The Obsidian Flavored Markdown guides are resources too: `obsidian://syntax/quick-ref`, `obsidian://syntax/complete-guide` and `obsidian://examples/sample-note` (see [OFM](ofm.md)).
 

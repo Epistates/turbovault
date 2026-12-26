@@ -9,17 +9,24 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use turbomcp::prelude::*;
+use turbomcp::neutral::{
+    self, CallToolResult, CompleteParams, CompletionArgument, CompletionReference, Content,
+    GetPromptResult, ReadResourceResult, ResourceContents,
+};
+use turbomcp::{CallToolContext, McpResult, WithTools};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::VaultConfig;
 use turbovault_plugin_api::{
     Completion, CompletionRequest, CompletionTarget, EventAttribution, EventCursor, HookBus,
     HookEvent, HookRecvError, HookSubscription, Plugin, PluginCapabilities, PluginContext,
     PluginDescriptor, PluginError, PluginProvider, PluginRequestContext, PluginResult,
-    PluginStorage, Prompt, PromptResult, Resource, ResourceResult, ResourceTemplate,
-    ShutdownSignal, Tool, ToolResult, VaultApi, VaultEventEnvelope, WriteNoteRequest,
-    WritePrecondition, WriteProvenance,
+    PluginStorage, Prompt, PromptMessage, Resource, ResourceTemplate, ShutdownSignal, Tool,
+    VaultApi, VaultEventEnvelope, WriteNoteRequest, WritePrecondition, WriteProvenance,
+    json_result,
 };
+
+mod mcp_session;
+use mcp_session::{Direct, RecordingSession};
 
 /// Where the probe plugin persists its position in the event feed.
 const CURSOR_KEY: &str = "feed/cursor.json";
@@ -37,6 +44,16 @@ async fn next_event(events: &mut HookSubscription, what: &str) -> VaultEventEnve
         Ok(Err(e)) => panic!("expected {what}, but the feed errored: {e:?}"),
         Err(_) => panic!("timed out waiting for {what}: nothing was published"),
     }
+}
+
+/// A tool taking any object, described as `description`.
+fn tool(name: &str, description: &str) -> Tool {
+    Tool::new(name, serde_json::json!({"type": "object"})).with_description(description)
+}
+
+/// `value` as a JSON resource at `uri`.
+fn json_resource(uri: &str, value: &serde_json::Value) -> ReadResourceResult {
+    ReadResourceResult::text(uri, value.to_string()).with_default_mime_type("application/json")
 }
 
 /// A plugin that exercises the curated API and can be told to misbehave.
@@ -100,15 +117,15 @@ struct ProbeProvider {
 impl PluginProvider for ProbeProvider {
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new("write", "Write a note through the curated API"),
-            Tool::new("read_config", "Read a declared config file"),
-            Tool::new("write_elsewhere", "Write naming a different vault"),
-            Tool::new("boom", "Panic on purpose"),
-            Tool::new("store", "Round-trip plugin-private storage"),
-            Tool::new("survey", "List notes with change-detection metadata"),
-            Tool::new("read_many", "Batch-read notes"),
-            Tool::new("cursor", "Record and check a durable feed position"),
-            Tool::new("feed", "Drain the event feed and report what arrived"),
+            tool("write", "Write a note through the curated API"),
+            tool("read_config", "Read a declared config file"),
+            tool("write_elsewhere", "Write naming a different vault"),
+            tool("boom", "Panic on purpose"),
+            tool("store", "Round-trip plugin-private storage"),
+            tool("survey", "List notes with change-detection metadata"),
+            tool("read_many", "Batch-read notes"),
+            tool("cursor", "Record and check a durable feed position"),
+            tool("feed", "Drain the event feed and report what arrived"),
         ]
     }
 
@@ -127,12 +144,11 @@ impl PluginProvider for ProbeProvider {
         &self,
         uri: &str,
         _context: PluginRequestContext,
-    ) -> PluginResult<ResourceResult> {
+    ) -> PluginResult<ReadResourceResult> {
         match uri {
             // Deliberately a local URI: the host republishes it in the
             // plugin's namespace.
-            "index/stats.json" => ResourceResult::json(uri, &serde_json::json!({"notes": 1}))
-                .map_err(|error| PluginError::internal(error.to_string())),
+            "index/stats.json" => Ok(json_resource(uri, &serde_json::json!({"notes": 1}))),
             "boom" => panic!("probe plugin panicked reading a resource"),
             // Expanded from the template, so never enumerated. The plugin
             // decides what exists in its own namespace.
@@ -142,8 +158,10 @@ impl PluginProvider for ProbeProvider {
                     .vault
                     .read_note(&self.vault.active_vault().await?.name, path)
                     .await?;
-                ResourceResult::json(templated, &serde_json::json!({"content": snapshot.content}))
-                    .map_err(|error| PluginError::internal(error.to_string()))
+                Ok(json_resource(
+                    templated,
+                    &serde_json::json!({"content": snapshot.content}),
+                ))
             }
             other => Err(PluginError::not_found(format!(
                 "unknown resource {other:?}"
@@ -179,8 +197,8 @@ impl PluginProvider for ProbeProvider {
 
     fn prompts(&self) -> Vec<Prompt> {
         vec![
-            Prompt::new("review", "Review what the probe has indexed"),
-            Prompt::new("boom", "Panic on purpose"),
+            Prompt::new("review").with_description("Review what the probe has indexed"),
+            Prompt::new("boom").with_description("Panic on purpose"),
         ]
     }
 
@@ -189,9 +207,11 @@ impl PluginProvider for ProbeProvider {
         name: &str,
         _arguments: Option<serde_json::Value>,
         _context: PluginRequestContext,
-    ) -> PluginResult<PromptResult> {
+    ) -> PluginResult<GetPromptResult> {
         match name {
-            "review" => Ok(PromptResult::user("Review the probe index.")),
+            "review" => Ok(GetPromptResult::new(vec![PromptMessage::user(
+                Content::text("Review the probe index."),
+            )])),
             "boom" => panic!("probe plugin panicked rendering a prompt"),
             other => Err(PluginError::not_found(format!("unknown prompt {other:?}"))),
         }
@@ -202,7 +222,7 @@ impl PluginProvider for ProbeProvider {
         name: &str,
         arguments: serde_json::Value,
         context: PluginRequestContext,
-    ) -> PluginResult<ToolResult> {
+    ) -> PluginResult<CallToolResult> {
         let string = |key: &str| {
             arguments
                 .get(key)
@@ -344,7 +364,7 @@ impl PluginProvider for ProbeProvider {
             "boom" => panic!("probe plugin panicked on purpose"),
             other => return Err(PluginError::not_found(format!("unknown tool {other:?}"))),
         };
-        ToolResult::json(&json).map_err(|error| PluginError::internal(error.to_string()))
+        json_result(&json).map_err(|error| PluginError::internal(error.to_string()))
     }
 
     async fn start(&self) -> PluginResult<()> {
@@ -423,10 +443,17 @@ impl Harness {
         self._temp.path()
     }
 
-    async fn call(&self, name: &str, arguments: serde_json::Value) -> McpResult<ToolResult> {
-        self.server
-            .call_tool(name, arguments, &RequestContext::with_id("probe-request"))
-            .await
+    /// Call `name` as request `probe-request`, the id a write's provenance
+    /// carries.
+    async fn call(&self, name: &str, arguments: serde_json::Value) -> McpResult<CallToolResult> {
+        let mut ctx = mcp_session::context();
+        ctx.request_id = Some(turbomcp::RequestId::from("probe-request"));
+        WithTools::call_tool(
+            &self.server,
+            &CallToolContext::new(ctx),
+            neutral::CallToolParams::new(name, mcp_session::object(arguments)),
+        )
+        .await
     }
 }
 
@@ -440,14 +467,11 @@ async fn core_mcp_writes_reach_plugin_subscribers() {
         .hook_bus()
         .subscribe()
         .expect("hook subscription");
-    let ctx = RequestContext::new();
-
     harness
         .server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "agent.md", "content": "# Agent"}),
-            &ctx,
         )
         .await
         .expect("core write");
@@ -468,11 +492,7 @@ async fn core_mcp_writes_reach_plugin_subscribers() {
     // Overwriting the same path reports a modification, not a second creation.
     harness
         .server
-        .call_tool(
-            "write_note",
-            serde_json::json!({"path": "agent.md", "content": "# Agent v2", "expected_hash": "blind"}),
-            &ctx,
-        )
+        .call("write_note", serde_json::json!({"path": "agent.md", "content": "# Agent v2", "expected_hash": "blind"}))
         .await
         .expect("core overwrite");
     assert_eq!(
@@ -484,14 +504,13 @@ async fn core_mcp_writes_reach_plugin_subscribers() {
 
     harness
         .server
-        .call_tool(
+        .call(
             "delete_note",
             serde_json::json!({
                 "path": "agent.md",
                 "confirm_path": "agent.md",
                 "force": true,
             }),
-            &ctx,
         )
         .await
         .expect("core delete");
@@ -688,10 +707,9 @@ async fn a_panicking_plugin_fails_only_its_own_call() {
     // The server still serves — both its own tools and the plugin's.
     harness
         .server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "after-panic.md", "content": "# Alive"}),
-            &RequestContext::new(),
         )
         .await
         .expect("core tools survive a plugin panic");
@@ -757,9 +775,9 @@ async fn shutdown_stops_plugins_then_closes_the_feed() {
     );
 }
 
-fn is_error(result: &McpResult<ToolResult>) -> bool {
+fn is_error(result: &McpResult<CallToolResult>) -> bool {
     match result {
-        Ok(tool_result) => tool_result.is_error.unwrap_or(false),
+        Ok(tool_result) => tool_result.is_error,
         Err(_) => true,
     }
 }
@@ -803,10 +821,9 @@ async fn plugins_get_private_durable_storage() {
     assert!(on_disk.exists(), "storage must be durable: {on_disk:?}");
     let note_read = harness
         .server
-        .call_tool(
+        .call(
             "read_note",
             serde_json::json!({"path": ".turbovault/plugins/probe/index/state.json"}),
-            &RequestContext::new(),
         )
         .await;
     assert!(
@@ -831,14 +848,12 @@ async fn plugins_get_private_durable_storage() {
 #[tokio::test]
 async fn listings_carry_change_detection_metadata() {
     let harness = Harness::new(PluginCapabilities::none()).await;
-    let ctx = RequestContext::new();
     for (path, content) in [("a.md", "# A"), ("nested/b.md", "# B longer body")] {
         harness
             .server
-            .call_tool(
+            .call(
                 "write_note",
                 serde_json::json!({"path": path, "content": content}),
-                &ctx,
             )
             .await
             .expect("seed note");
@@ -921,11 +936,9 @@ async fn plugin_workers_start_and_are_told_to_stop() {
 #[tokio::test]
 async fn plugins_contribute_namespaced_resources_and_prompts() {
     let harness = Harness::new(PluginCapabilities::none()).await;
-    let ctx = RequestContext::new();
-
     // Published under the plugin's own scheme, exactly as its tools are
     // published under its name prefix.
-    let resources = harness.server.list_resources();
+    let resources = harness.server.resources().await;
     assert!(
         resources
             .iter()
@@ -940,7 +953,8 @@ async fn plugins_contribute_namespaced_resources_and_prompts() {
     );
     let prompts = harness
         .server
-        .list_prompts()
+        .prompts()
+        .await
         .into_iter()
         .map(|prompt| prompt.name)
         .filter(|name| name.starts_with("probe_"))
@@ -951,40 +965,35 @@ async fn plugins_contribute_namespaced_resources_and_prompts() {
         "plugin prompts follow the vault's own, namespaced"
     );
 
-    let capabilities = harness.server.server_capabilities();
+    let client = RecordingSession::plain().connect(&harness.server).await;
+    let capabilities = client.server_capabilities();
     assert!(capabilities.prompts.is_some());
     assert!(capabilities.resources.is_some());
 
     let read = harness
         .server
-        .read_resource("probe://index/stats.json", &ctx)
+        .read("probe://index/stats.json")
         .await
         .expect("plugin resource read");
-    let contents = serde_json::to_value(&read).expect("serialize resource result");
     assert_eq!(
-        contents["contents"][0]["uri"], "probe://index/stats.json",
+        first_content(&read).0,
+        "probe://index/stats.json",
         "content URIs must come back in the namespace the client asked against"
     );
 
     let prompt = harness
         .server
-        .get_prompt("probe_review", None, &ctx)
+        .prompt("probe_review", serde_json::json!({}))
         .await
         .expect("plugin prompt");
     assert!(!prompt.messages.is_empty());
 
     // Local names stay private, like unprefixed plugin tool names.
+    assert!(harness.server.read("index/stats.json").await.is_err());
     assert!(
         harness
             .server
-            .read_resource("index/stats.json", &ctx)
-            .await
-            .is_err()
-    );
-    assert!(
-        harness
-            .server
-            .get_prompt("review", None, &ctx)
+            .prompt("review", serde_json::json!({}))
             .await
             .is_err()
     );
@@ -997,9 +1006,7 @@ async fn plugins_contribute_namespaced_resources_and_prompts() {
 #[tokio::test]
 async fn plugin_resource_templates_route_without_being_enumerated() {
     let harness = Harness::new(PluginCapabilities::none()).await;
-    let ctx = RequestContext::new();
-
-    let templates = harness.server.list_resource_templates();
+    let templates = harness.server.resource_templates().await;
     assert_eq!(
         templates
             .iter()
@@ -1012,10 +1019,9 @@ async fn plugin_resource_templates_route_without_being_enumerated() {
 
     harness
         .server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "templated.md", "content": "# Templated"}),
-            &ctx,
         )
         .await
         .expect("seed a note");
@@ -1025,22 +1031,19 @@ async fn plugin_resource_templates_route_without_being_enumerated() {
     assert!(
         harness
             .server
-            .list_resources()
+            .resources()
+            .await
             .iter()
             .all(|resource| resource.uri != "probe://note/templated.md")
     );
     let read = harness
         .server
-        .read_resource("probe://note/templated.md", &ctx)
+        .read("probe://note/templated.md")
         .await
         .expect("templated resource read");
-    let contents = serde_json::to_value(&read).expect("serialize resource result");
-    assert_eq!(contents["contents"][0]["uri"], "probe://note/templated.md");
-    assert!(
-        contents["contents"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("# Templated"))
-    );
+    let (uri, text) = first_content(&read);
+    assert_eq!(uri, "probe://note/templated.md");
+    assert!(text.is_some_and(|text| text.contains("# Templated")));
 
     // Owning a scheme is not owning the URI space at large.
     for foreign in [
@@ -1050,7 +1053,7 @@ async fn plugin_resource_templates_route_without_being_enumerated() {
         "content://obsidian://syntax/quick-ref",
     ] {
         assert!(
-            harness.server.read_resource(foreign, &ctx).await.is_err(),
+            harness.server.read(foreign).await.is_err(),
             "{foreign} must not resolve"
         );
     }
@@ -1061,20 +1064,18 @@ async fn plugin_resource_templates_route_without_being_enumerated() {
 #[tokio::test]
 async fn template_and_prompt_arguments_can_be_completed() {
     let harness = Harness::new(PluginCapabilities::none()).await;
-    let ctx = RequestContext::new();
-
+    let client = RecordingSession::plain().connect(&harness.server).await;
     assert!(
-        harness.server.server_capabilities().completions.is_some(),
+        client.server_capabilities().completions,
         "a server with completable arguments must advertise completion"
     );
 
     for path in ["daily.md", "drafts/deep.md", "other.md"] {
         harness
             .server
-            .call_tool(
+            .call(
                 "write_note",
                 serde_json::json!({"path": path, "content": "# Note"}),
-                &ctx,
             )
             .await
             .expect("seed note");
@@ -1082,56 +1083,47 @@ async fn template_and_prompt_arguments_can_be_completed() {
 
     let suggestions = harness
         .server
-        .complete(
-            serde_json::json!({
-                "ref": {"type": "ref/resource", "uri": "probe://note/{path}"},
-                "argument": {"name": "path", "value": "d"},
-            }),
-            &ctx,
-        )
+        .completions(CompleteParams::new(
+            CompletionReference::resource_template("probe://note/{path}"),
+            CompletionArgument::new("path", "d"),
+        ))
         .await
         .expect("resource template completion");
     assert_eq!(
-        suggestions["completion"]["values"],
-        serde_json::json!(["daily.md", "drafts/deep.md"]),
+        suggestions.values,
+        ["daily.md", "drafts/deep.md"],
         "the plugin sees the partial value and filters against real notes"
     );
 
-    // Prompts complete through the same path, by public name.
-    let capped = harness
-        .server
-        .complete(
-            serde_json::json!({
-                "ref": {"type": "ref/prompt", "name": "probe_review"},
-                "argument": {"name": "topic", "value": ""},
-            }),
-            &ctx,
-        )
+    // Prompts complete through the same path, by public name. The cap is
+    // applied on the way to the wire, so this asks as a client does.
+    let capped = client
+        .complete(CompleteParams::new(
+            CompletionReference::prompt("probe_review"),
+            CompletionArgument::new("topic", ""),
+        ))
         .await
         .expect("prompt argument completion");
-    let values = capped["completion"]["values"]
-        .as_array()
-        .expect("completion values");
     assert_eq!(
-        values.len(),
+        capped.values.len(),
         100,
         "MCP caps a completion response; the host must enforce it, not each plugin"
     );
-    assert_eq!(capped["completion"]["hasMore"], true);
+    assert_eq!(capped.has_more, Some(true));
 
     // References outside a mounted namespace do not resolve.
     for unroutable in [
-        serde_json::json!({
-            "ref": {"type": "ref/prompt", "name": "review"},
-            "argument": {"name": "topic", "value": ""},
-        }),
-        serde_json::json!({
-            "ref": {"type": "ref/resource", "uri": "unmounted://note/{path}"},
-            "argument": {"name": "path", "value": ""},
-        }),
+        CompleteParams::new(
+            CompletionReference::prompt("review"),
+            CompletionArgument::new("topic", ""),
+        ),
+        CompleteParams::new(
+            CompletionReference::resource_template("unmounted://note/{path}"),
+            CompletionArgument::new("path", ""),
+        ),
     ] {
         assert!(
-            harness.server.complete(unroutable, &ctx).await.is_err(),
+            harness.server.completions(unroutable).await.is_err(),
             "a reference no plugin owns must not resolve"
         );
     }
@@ -1166,20 +1158,14 @@ fn a_plugin_may_not_take_over_a_vault_resource_scheme() {
 #[tokio::test]
 async fn resource_and_prompt_failures_are_isolated_like_tool_calls() {
     let harness = Harness::new(PluginCapabilities::none()).await;
-    let ctx = RequestContext::new();
-
     assert!(
-        harness
-            .server
-            .read_resource("probe://boom", &ctx)
-            .await
-            .is_err(),
+        harness.server.read("probe://boom").await.is_err(),
         "a panic while reading a resource must surface as an error"
     );
     assert!(
         harness
             .server
-            .get_prompt("probe_boom", None, &ctx)
+            .prompt("probe_boom", serde_json::json!({}))
             .await
             .is_err(),
         "a panic while rendering a prompt must surface as an error"
@@ -1188,15 +1174,14 @@ async fn resource_and_prompt_failures_are_isolated_like_tool_calls() {
     // Both panics were contained to their own request.
     harness
         .server
-        .read_resource("probe://index/stats.json", &ctx)
+        .read("probe://index/stats.json")
         .await
         .expect("the plugin still serves resources");
     harness
         .server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "after-panic.md", "content": "# Alive"}),
-            &ctx,
         )
         .await
         .expect("core tools survive a plugin panic");
@@ -1212,10 +1197,9 @@ async fn a_persisted_feed_position_does_not_resume_after_a_restart() {
 
     harness
         .server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "watched.md", "content": "# Watched"}),
-            &RequestContext::new(),
         )
         .await
         .expect("seed an event");
@@ -1261,10 +1245,9 @@ async fn a_plugin_is_told_about_edits_made_outside_the_host() {
 
     harness
         .server
-        .call_tool(
+        .call(
             "write_note",
             serde_json::json!({"path": "ours.md", "content": "# Ours"}),
-            &RequestContext::new(),
         )
         .await
         .expect("seed a note");
@@ -1320,7 +1303,16 @@ async fn a_plugin_is_told_about_edits_made_outside_the_host() {
     );
 }
 
-fn structured(result: ToolResult) -> serde_json::Value {
+/// The URI and text of the first content a read returned.
+fn first_content(read: &ReadResourceResult) -> (&str, Option<&str>) {
+    match &read.contents[0] {
+        ResourceContents::Text { uri, text, .. } => (uri, Some(text)),
+        ResourceContents::Blob { uri, .. } => (uri, None),
+        other => panic!("unexpected contents: {other:?}"),
+    }
+}
+
+fn structured(result: CallToolResult) -> serde_json::Value {
     result
         .structured_content
         .expect("tool result should carry structured content")

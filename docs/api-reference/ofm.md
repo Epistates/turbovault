@@ -4,7 +4,7 @@ Reference for Obsidian Flavored Markdown (OFM) syntax currently parsed or classi
 
 ## Overview
 
-TurboVault parses a focused OFM subset for vault analysis: links, embeds, frontmatter, headings, tags, tasks, callouts, tables, code blocks, and link type classification. Some Obsidian syntax is accepted as plain Markdown text but is not yet extracted as first-class structured data.
+TurboVault parses Obsidian Flavored Markdown (OFM) by default and supports multiple Markdown flavors via `MarkdownDialect` (`CommonMark`, `Gfm`, `Obsidian`, `Pandoc`, `Extended`, and `Custom(DialectFeatures)`). First-class AST nodes cover links, embeds, HTML `<img>` elements, YAML/TOML/JSON frontmatter, headings, tags, tasks, callouts (Obsidian, MkDocs, container), tables, code blocks, highlights, math, footnotes, inline footnotes, definition lists, superscript/subscript, hard breaks, and link type classification.
 
 ## Core Syntax
 
@@ -17,7 +17,7 @@ TurboVault parses a focused OFM subset for vault analysis: links, embeds, frontm
 `code`
 ```
 
-Not yet extracted as first-class parser nodes: highlights `==text==`, comments `%%hidden%%`, and math/LaTeX.
+First-class AST nodes also cover highlights (`==text==`), inline and display math (`$...$`, `$$...$$`), footnotes (`[^id]`, `[^id]: ...`, inline `^[note]`), definition lists, superscript/subscript (`^sup^`, `~sub~`), hard breaks, and HTML `<img>` elements (depending on the active `MarkdownDialect`). Comments (`%%hidden%%`) are tracked as byte spans in `ParseReport::comments` and excluded from links and prose.
 
 ### Wikilinks
 

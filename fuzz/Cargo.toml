@@ -14,7 +14,7 @@ members = ["."]
 
 [features]
 default = ["tools"]
-tools = ["dep:turbovault-tools", "dep:turbovault-vault", "dep:arbitrary"]
+tools = ["dep:turbovault-tools", "dep:turbovault-vault", "dep:turbovault-sql", "dep:arbitrary"]
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
@@ -23,6 +23,7 @@ serde_json = "1.0.157"
 turbovault-parser = { path = "../crates/turbovault-parser" }
 turbovault-vault = { optional = true, path = "../crates/turbovault-vault" }
 turbovault-tools = { optional = true, path = "../crates/turbovault-tools" }
+turbovault-sql = { optional = true, path = "../crates/turbovault-sql" }
 
 [[bin]]
 name = "parse_blocks"
@@ -57,6 +58,22 @@ bench = false
 name = "rewrite_links"
 required-features = ["tools"]
 path = "fuzz_targets/rewrite_links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bases_expr"
+required-features = ["tools"]
+path = "fuzz_targets/bases_expr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_guard"
+required-features = ["tools"]
+path = "fuzz_targets/sql_guard.rs"
 test = false
 doc = false
 bench = false

@@ -1,6 +1,5 @@
 //! Metadata query tools for finding and extracting file metadata
 
-use crate::file_tools::split_frontmatter;
 use crate::frontmatter_edit::NoteFrontmatter;
 use crate::read_modify_write::{Change, read_modify_write};
 use serde_json::{Value, json};
@@ -508,16 +507,46 @@ fn managed_tags(
 ) -> Result<(Option<String>, Value)> {
     match operation {
         "list" => {
-            // Get frontmatter tags
-            let (yaml_str, body) = split_frontmatter(content);
-            let fm_tags: Vec<String> = if let Some(yaml) = &yaml_str {
-                let fm: serde_json::Map<String, Value> =
-                    turbovault_parser::parse_frontmatter_yaml(yaml).map_err(|e| {
-                        Error::parse_error(format!("Failed to parse frontmatter YAML: {}", e))
-                    })?;
-                property_tags(fm.get("tags"))
-            } else {
-                vec![]
+            // Get frontmatter tags across YAML, TOML, and JSON frontmatter.
+            let (fm_tags, body) = match turbovault_parser::frontmatter_block(content) {
+                Some(block) => {
+                    let text = &content[block.content.clone()];
+                    let tags = match block.format {
+                        turbovault_parser::FrontmatterFormat::Yaml => {
+                            let fm: serde_json::Map<String, Value> =
+                                turbovault_parser::parse_frontmatter_yaml(text).map_err(|e| {
+                                    Error::parse_error(format!(
+                                        "Failed to parse frontmatter YAML: {}",
+                                        e
+                                    ))
+                                })?;
+                            property_tags(fm.get("tags"))
+                        }
+                        turbovault_parser::FrontmatterFormat::Toml => {
+                            let fm =
+                                turbovault_parser::parse_frontmatter_toml(text).map_err(|e| {
+                                    Error::parse_error(format!(
+                                        "Failed to parse frontmatter TOML: {}",
+                                        e
+                                    ))
+                                })?;
+                            property_tags(fm.get("tags"))
+                        }
+                        turbovault_parser::FrontmatterFormat::Json => {
+                            let fm =
+                                turbovault_parser::parse_frontmatter_json(text).map_err(|e| {
+                                    Error::parse_error(format!(
+                                        "Failed to parse frontmatter JSON: {}",
+                                        e
+                                    ))
+                                })?;
+                            property_tags(fm.get("tags"))
+                        }
+                        _ => Vec::new(),
+                    };
+                    (tags, content[block.body_start..].to_string())
+                }
+                None => (vec![], content.to_string()),
             };
 
             // Get inline tags from content

@@ -19,7 +19,7 @@ Please report vulnerabilities privately, not in a public issue or pull request.
 - **Email:** nick@epistates.com, with "TurboVault security" in the subject.
 
 Include what you can of: the TurboVault version and how it was installed, the
-transport (stdio, HTTP, WebSocket, TCP, Unix socket), the configuration
+transport (stdio, HTTP, WebSocket), the configuration
 profile, the tool calls or input that trigger the issue, and what an attacker
 gains. A minimal vault that reproduces it helps most.
 

@@ -119,9 +119,9 @@ pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::events::{VaultChange, VaultEventSink, WriteAttribution};
     pub use crate::models::{
-        Block, Callout, CalloutType, ContentBlock, FileMetadata, Frontmatter, Heading,
-        InlineElement, LineIndex, Link, LinkType, ListItem, SourcePosition, TableAlignment, Tag,
-        TaskItem, VaultFile,
+        Block, Callout, CalloutType, ContentBlock, DefinitionListItem, FileMetadata, Frontmatter,
+        Heading, InlineElement, LineIndex, Link, LinkType, ListItem, SourcePosition,
+        TableAlignment, Tag, TaskItem, VaultFile,
     };
     pub use crate::multi_vault::{MultiVaultManager, VaultInfo};
     pub use crate::okf::{Citation, ConceptConformance, ReservedFile, check_concept, concept_id};

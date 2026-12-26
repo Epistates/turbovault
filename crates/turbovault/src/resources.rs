@@ -18,10 +18,11 @@ Obsidian strives for maximum capability without breaking any existing formats. A
 ## Supported Standards
 
 - **CommonMark**: The standardized version of Markdown with headings, emphasis, lists, blockquotes, and code blocks
-- **GitHub Flavored Markdown (GFM)**: GitHub's extension of CommonMark including task lists, strikethrough, and tables
-- **YAML Frontmatter**: Parsed into strongly-typed note properties
+- **GitHub Flavored Markdown (GFM)**: GitHub's extension of CommonMark including task lists, strikethrough, tables, and autolinks
+- **Multi-Format Frontmatter**: YAML (`---`), TOML (`+++`), and JSON (`;;;`) frontmatter parsed into strongly-typed note properties
 - **Fenced Code Blocks**: Language identifiers such as `rust`, `sql`, or `mermaid` are preserved with code content
-- **Preserved Obsidian Syntax**: Highlights, comments, math, and footnotes may be present in notes but are not yet extracted as first-class parser nodes
+- **Extended Multi-Flavor Syntax**: First-class AST nodes for callouts, highlights (`==text==`), inline and display math (`$...$`, `$$...$$`), footnotes (`[^id]` and inline `^[note]`), definition lists, superscript/subscript (`^sup^`, `~sub~`), hard breaks, task statuses, and HTML `<img>` elements (selected via `MarkdownDialect`: `Obsidian`, `Gfm`, `CommonMark`, `MultiMarkdown`, `Pandoc`, `Mdx`)
+- **Comments**: Obsidian comments (`%%...%%`) are tracked as byte ranges in parse reports and excluded from prose/links
 
 ## Important Limitation
 
@@ -47,9 +48,11 @@ OFM supports all standard Markdown formatting plus these Obsidian-specific exten
 - **Bold**: `**bold text**`
 - **Italic**: `_italic text_` or `*italic text*`
 - **Strikethrough**: `~~strikethrough text~~` — Show deprecated or completed information
-- **Highlight**: `==highlighted text==` — Preserved as text; not yet extracted as a first-class parser node
-- **Comments**: `%%hidden comment text%%` — Preserved as text; not yet extracted as a first-class parser node
-- **Footnotes**: `[^id]` — Preserved as Markdown text; not yet extracted as a first-class parser node
+- **Highlight**: `==highlighted text==` — Parsed as a first-class `Highlight` AST node
+- **Comments**: `%%hidden comment text%%` — Tracked in parse reports and excluded from links/prose
+- **Footnotes**: `[^id]`, `[^id]: definition`, and inline `^[note]` — Parsed as first-class footnote AST nodes
+- **Math**: `$inline$` and `$$display$$` — Parsed as first-class `Math` AST nodes
+- **Superscript & Subscript**: `^sup^` and `~sub~` — Parsed as first-class inline AST nodes (when enabled by dialect)
 - **Code span**: `` `inline code` ``
 
 ## Code and Content Blocks
@@ -179,8 +182,8 @@ Build knowledge graphs that scale with your vault:
 
 - Use `<!--` HTML comments `-->` sparingly (they are ignored by parsers)
 - Never place Markdown formatting inside HTML tags
-- Use comments (`%%text%%`) for drafting notes that shouldn't appear in final output in Obsidian; TurboVault currently preserves them as text
-- Use highlights (`==text==`) to emphasize key concepts in Obsidian; TurboVault currently preserves them as text
+- Use comments (`%%text%%`) for drafting notes that shouldn't appear in final output in Obsidian; TurboVault tracks their byte spans and ignores links inside them
+- Use highlights (`==text==`) to emphasize key concepts; TurboVault extracts them as `Highlight` nodes
 - Use strikethrough (`~~text~~`) only for showing deprecated or completed information
 
 ### Automation-Friendly Practices
@@ -264,8 +267,8 @@ Create hub notes that organize atomic notes by topic or project.
 - All OFM features are backward compatible with standard Markdown
 - Content can be exported to various formats while preserving structure
 - Internal wikilinks and block references are Obsidian-specific but degrade gracefully in other systems
-- Comments (`%%text%%`), highlights (`==text==`), math, and footnotes may not render in all Markdown viewers and are not yet first-class TurboVault parser nodes
-- HTML tags require careful handling (no nested Markdown formatting)
+- Comments (`%%text%%`), highlights (`==text==`), math, footnotes, definition lists, and superscript/subscript are parsed as first-class TurboVault AST nodes when enabled by the active `MarkdownDialect`, though they may not render in all external Markdown viewers
+- HTML tags require careful handling (no nested Markdown formatting); standalone HTML `<img>` elements are extracted with `src`, `alt`, `width`, and `height`
 
 Ensure your automation respects this guide before emitting OFM content in production. When in doubt, refer to the original features or use the quick reference for common patterns.
 "#;
@@ -283,9 +286,11 @@ pub const OFM_QUICK_REFERENCE: &str = r#"# Obsidian Flavored Markdown (OFM) Quic
 - `**bold**` - Bold text
 - `_italic_` or `*italic*` - Italic text
 - `~~strikethrough~~` - Strikethrough text
-- `==highlight==` - Highlighted text in Obsidian; preserved as text by TurboVault
+- `==highlight==` - Highlighted text (first-class `Highlight` node)
+- `$x^2$` / `$$E = mc^2$$` - Inline and display math (`Math` nodes)
+- `[^id]` / `^[note]` - Footnote references and inline footnotes
 - `` `code` `` - Inline code
-- `%%comment%%` - Hidden comment in Obsidian; preserved as text by TurboVault
+- `%%comment%%` - Hidden comment (tracked span; excluded from links/prose)
 
 ## Lists & Tasks
 - `- item` - Unordered list
@@ -296,15 +301,15 @@ pub const OFM_QUICK_REFERENCE: &str = r#"# Obsidian Flavored Markdown (OFM) Quic
 - `- [-] task` - Cancelled task
 
 ## Code Blocks
-\`\`\`language
+```language
 code here
-\`\`\`
+```
 
 ## Callouts (Admonitions)
-\`\`\`
+```
 > [!type] Title
 > Content here
-\`\`\`
+```
 
 Recognized structured types: `note`, `tip`, `info`, `todo`, `important`, `success`, `question`, `warning`, `failure`, `danger`, `bug`, `example`, `quote`
 

@@ -451,7 +451,8 @@ impl StemIndex {
     /// The first five stems, in graph order, that contain `target` or that
     /// `target` contains, case-insensitively.
     fn suggest(&self, target: &str) -> Vec<String> {
-        let target_lower = target.to_lowercase();
+        let base = target.split('#').next().unwrap_or(target);
+        let target_lower = turbovault_core::fold_link_name(base);
         let chars: Vec<char> = target_lower.chars().collect();
         let mut matches: Vec<usize> = Vec::new();
 

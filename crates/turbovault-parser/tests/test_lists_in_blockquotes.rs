@@ -23,7 +23,9 @@ fn collect_code(blocks: &[ContentBlock]) -> Vec<(Option<String>, String)> {
                 ContentBlock::Code {
                     language, content, ..
                 } => out.push((language.clone(), content.clone())),
-                ContentBlock::Blockquote { blocks, .. } => walk(blocks, out),
+                ContentBlock::Blockquote { blocks, .. } | ContentBlock::Callout { blocks, .. } => {
+                    walk(blocks, out)
+                }
                 ContentBlock::List { items, .. } => {
                     for item in items {
                         walk(&item.blocks, out);
@@ -43,7 +45,10 @@ fn first_blockquote(blocks: &[ContentBlock]) -> (&str, &[ContentBlock]) {
     blocks
         .iter()
         .find_map(|b| match b {
-            ContentBlock::Blockquote { content, blocks } => Some((content.as_str(), &blocks[..])),
+            ContentBlock::Blockquote { content, blocks }
+            | ContentBlock::Callout {
+                content, blocks, ..
+            } => Some((content.as_str(), &blocks[..])),
             _ => None,
         })
         .expect("expected a blockquote")
@@ -57,7 +62,7 @@ fn quoted_list(markdown: &str) -> (bool, Vec<(String, Option<bool>)>) {
     nested
         .iter()
         .find_map(|b| match b {
-            ContentBlock::List { ordered, items } => Some((
+            ContentBlock::List { ordered, items, .. } => Some((
                 *ordered,
                 items
                     .iter()

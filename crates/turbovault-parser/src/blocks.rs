@@ -17,8 +17,9 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::LazyLock;
-use turbovault_core::{ContentBlock, InlineElement, ListItem, TableAlignment};
+use turbovault_core::{ContentBlock, DefinitionListItem, InlineElement, ListItem, TableAlignment};
 
+use crate::dialect::MarkdownDialect;
 use crate::parsers::link_utils::split_wikilink;
 
 // ============================================================================
@@ -37,8 +38,21 @@ static WIKILINK_RE: LazyLock<Regex> =
 /// escaped pipe a table needs, `[[Note\|Alias]]`, is read as the pipe it
 /// is. The destination is written so that any target survives: a note
 /// called `Meeting (2024)` used to come back cut at its first `)`.
-fn preprocess_wikilinks(markdown: &str) -> String {
-    replace_outside_code(markdown, &WIKILINK_RE, |caps| {
+fn preprocess_wikilinks(markdown: &str, options: Options) -> String {
+    replace_outside_code(markdown, &WIKILINK_RE, options, |whole, caps| {
+        // Leave `![[embed]]` intact for the engine/embed handler and skip
+        // reference-definition-like `[[label]]:` lines (CommonMark #590).
+        if whole.start() > 0 && markdown.as_bytes()[whole.start() - 1] == b'!' {
+            return caps[0].to_string();
+        }
+        if markdown[whole.end()..].starts_with(':')
+            && markdown[..whole.start()]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|prefix| prefix.trim().is_empty())
+        {
+            return caps[0].to_string();
+        }
         let (target, alias) = split_wikilink(&caps[1]);
         let target = target.trim();
         if target.is_empty() {
@@ -100,18 +114,19 @@ fn block_options() -> Options {
         | Options::ENABLE_FOOTNOTES
 }
 
-/// Replace each match of `re` in `markdown` with `replace(captures)`, except
+/// Replace each match of `re` in `markdown` with `replace(whole, captures)`, except
 /// inside code, fenced, indented or inline, whose text is literal: a
 /// `[[Note]]` there is text, not a link to rewrite.
 fn replace_outside_code(
     markdown: &str,
     re: &Regex,
-    replace: impl Fn(&regex::Captures) -> String,
+    options: Options,
+    replace: impl Fn(regex::Match, &regex::Captures) -> String,
 ) -> String {
     if !re.is_match(markdown) {
         return markdown.to_string();
     }
-    let code = code_ranges(markdown);
+    let code = code_ranges_with_options(markdown, options);
 
     let mut out = String::with_capacity(markdown.len());
     let mut copied = 0;
@@ -123,7 +138,7 @@ fn replace_outside_code(
             continue;
         }
         out.push_str(&markdown[copied..whole.start()]);
-        out.push_str(&replace(&caps));
+        out.push_str(&replace(whole, &caps));
         copied = whole.end();
     }
     out.push_str(&markdown[copied..]);
@@ -134,7 +149,11 @@ fn replace_outside_code(
 /// and inline code. In document order and disjoint, so a binary search
 /// finds the one that could hold an offset.
 fn code_ranges(markdown: &str) -> Vec<Range<usize>> {
-    Parser::new_ext(markdown, block_options())
+    code_ranges_with_options(markdown, block_options())
+}
+
+fn code_ranges_with_options(markdown: &str, options: Options) -> Vec<Range<usize>> {
+    Parser::new_ext(markdown, options)
         .into_offset_iter()
         .filter_map(|(event, range)| match event {
             Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => Some(range),
@@ -219,14 +238,13 @@ fn split_link_title(target: &str) -> (&str, Option<&str>) {
 /// The title is split off first. Wrapping `x.png "Title"` whole would make the
 /// title part of the destination, which is how `![a](x.png "Title")` used to
 /// parse to `src: "x.png \"Title\""` with no title at all.
-fn preprocess_links_with_spaces(markdown: &str) -> String {
-    replace_outside_code(markdown, &LINK_WITH_SPACES_RE, |caps| {
+fn preprocess_links_with_spaces(markdown: &str, options: Options) -> String {
+    replace_outside_code(markdown, &LINK_WITH_SPACES_RE, options, |_, caps| {
         let text = &caps[1];
         let (url, title) = split_link_title(&caps[2]);
-        // Only a destination that genuinely contains a space needs the
-        // angle brackets. Once the title is off, most do not, and leaving
-        // them alone lets pulldown-cmark parse them natively.
-        if !url.contains(' ') {
+        // CommonMark 508: quotes inside the URL mean the link wasn't a valid
+        // spaced destination + title pair.
+        if !url.contains(' ') || url.contains(['"', '\'']) {
             return caps[0].to_string();
         }
         match title {
@@ -585,17 +603,20 @@ struct Context {
     details_depth: usize,
     /// How many quotes the fragment is inside. See [`MAX_QUOTE_DEPTH`].
     quote_depth: usize,
+    /// Active Markdown dialect.
+    dialect: MarkdownDialect,
 }
 
 impl Context {
     /// A whole document starting on `start_line`, parsed for its blocks.
-    fn document(start_line: usize) -> Self {
+    fn document(start_line: usize, dialect: MarkdownDialect) -> Self {
         Self {
             start_line,
             outer_item_line: None,
             cells: Cells::Markdown,
             details_depth: 0,
             quote_depth: 0,
+            dialect,
         }
     }
 }
@@ -646,7 +667,29 @@ struct ListFrame {
     /// Whether this specific list is ordered. A nested list's marker kind is
     /// independent of its parent's, so it cannot be read off any outer state.
     ordered: bool,
+    /// Starting ordinal for an ordered list.
+    start: Option<u64>,
     items: Vec<ListItem>,
+}
+
+struct FootnoteFrame {
+    label: String,
+    blocks: Vec<ContentBlock>,
+    saved_paragraph_buffer: String,
+    saved_inline_buffer: Vec<InlineElement>,
+    saved_in_paragraph: bool,
+}
+
+struct DefListFrame {
+    items: Vec<DefinitionListItem>,
+    current_term: Option<(String, Vec<InlineElement>)>,
+    current_defs: Vec<Vec<ContentBlock>>,
+    in_title: bool,
+    in_def: bool,
+    def_blocks: Vec<ContentBlock>,
+    saved_paragraph_buffer: String,
+    saved_inline_buffer: Vec<InlineElement>,
+    saved_in_paragraph: bool,
 }
 
 /// One list item open in the main document tree, at whatever depth.
@@ -743,6 +786,11 @@ struct BlockParserState {
     in_strong: bool,
     in_emphasis: bool,
     in_strikethrough: bool,
+    in_superscript: bool,
+    in_subscript: bool,
+    in_highlight: Option<String>,
+    pending_caret: bool,
+    inline_footnote: Option<(String, Vec<InlineElement>, usize)>,
     in_code_inline: bool,
     in_link: bool,
     link_url: String,
@@ -750,6 +798,8 @@ struct BlockParserState {
     image_in_link: bool,
     in_image: bool,
     saved_link_url: String,
+    footnote_stack: Vec<FootnoteFrame>,
+    def_list_stack: Vec<DefListFrame>,
 }
 
 impl BlockParserState {
@@ -796,6 +846,11 @@ impl BlockParserState {
             in_strong: false,
             in_emphasis: false,
             in_strikethrough: false,
+            in_superscript: false,
+            in_subscript: false,
+            in_highlight: None,
+            pending_caret: false,
+            inline_footnote: None,
             in_code_inline: false,
             in_link: false,
             link_url: String::new(),
@@ -803,6 +858,8 @@ impl BlockParserState {
             image_in_link: false,
             in_image: false,
             saved_link_url: String::new(),
+            footnote_stack: Vec::new(),
+            def_list_stack: Vec::new(),
         }
     }
 
@@ -815,14 +872,22 @@ impl BlockParserState {
     }
 
     fn flush_paragraph(&mut self, blocks: &mut Vec<ContentBlock>) {
+        self.flush_open_inline_extensions();
         if self.in_paragraph && !self.paragraph_buffer.is_empty() {
-            blocks.push(ContentBlock::Paragraph {
+            let block = ContentBlock::Paragraph {
                 content: self.paragraph_buffer.clone(),
                 inline: self.inline_buffer.clone(),
-            });
+            };
             self.paragraph_buffer.clear();
             self.inline_buffer.clear();
             self.in_paragraph = false;
+            if let Some(def) = self.def_list_stack.last_mut().filter(|d| d.in_def) {
+                def.def_blocks.push(block);
+            } else if let Some(fn_frame) = self.footnote_stack.last_mut() {
+                fn_frame.blocks.push(block);
+            } else {
+                blocks.push(block);
+            }
         }
     }
 
@@ -838,17 +903,24 @@ impl BlockParserState {
         }
         let list_block = ContentBlock::List {
             ordered: frame.ordered,
+            start: frame.start,
             items: frame.items,
         };
         self.push_to_container(blocks, list_block);
     }
 
     /// Attaches a finished block to whatever encloses it: the innermost open
-    /// item's own blocks when there is one, the top-level `blocks` otherwise.
+    /// item's own blocks when there is one, an open definition or footnote, or
+    /// the top-level `blocks` otherwise.
     fn push_to_container(&mut self, blocks: &mut Vec<ContentBlock>, block: ContentBlock) {
-        match self.item_stack.last_mut() {
-            Some(item) => item.blocks.push(block),
-            None => blocks.push(block),
+        if let Some(item) = self.item_stack.last_mut() {
+            item.blocks.push(block);
+        } else if let Some(def) = self.def_list_stack.last_mut().filter(|d| d.in_def) {
+            def.def_blocks.push(block);
+        } else if let Some(fn_frame) = self.footnote_stack.last_mut() {
+            fn_frame.blocks.push(block);
+        } else {
+            blocks.push(block);
         }
     }
 
@@ -921,6 +993,47 @@ impl BlockParserState {
         self.quoted_newlines = 0;
         self.quoted_scanned = 0;
         self.in_blockquote = false;
+        if self.context.dialect.features().callouts_obsidian
+            && let Some(first_line) = content.lines().next()
+            && let Some(header) = crate::engine::CalloutHeader::of(first_line)
+        {
+            let body_raw = content
+                .find('\n')
+                .map_or("", |idx| content[idx + 1..].trim_end());
+            let body_blocks = if body_raw.is_empty() || self.context.quote_depth >= MAX_QUOTE_DEPTH
+            {
+                if body_raw.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ContentBlock::Paragraph {
+                        content: body_raw.to_string(),
+                        inline: vec![InlineElement::Text {
+                            value: body_raw.to_string(),
+                        }],
+                    }]
+                }
+            } else {
+                parse_fragment(
+                    body_raw,
+                    Context {
+                        start_line: self.blockquote_start_line + 1,
+                        outer_item_line: self.item_anchor(),
+                        quote_depth: self.context.quote_depth + 1,
+                        ..self.context
+                    },
+                )
+            };
+            return Some(ContentBlock::Callout {
+                callout_type: crate::engine::parse_callout_type(header.type_),
+                identifier: header.type_.to_string(),
+                title: (!header.title.is_empty()).then(|| header.title.to_string()),
+                foldable: header.foldable,
+                initially_expanded: header.expanded,
+                metadata: header.metadata.map(str::to_string),
+                content: body_raw.to_string(),
+                blocks: body_blocks,
+            });
+        }
         Some(ContentBlock::Blockquote {
             content,
             blocks: nested_blocks,
@@ -1225,6 +1338,18 @@ impl BlockParserState {
             InlineElement::Code {
                 value: text.to_string(),
             }
+        } else if self.in_highlight.is_some() {
+            InlineElement::Highlight {
+                value: text.to_string(),
+            }
+        } else if self.in_superscript {
+            InlineElement::Superscript {
+                value: text.to_string(),
+            }
+        } else if self.in_subscript {
+            InlineElement::Subscript {
+                value: text.to_string(),
+            }
         } else if self.in_strong {
             InlineElement::Strong {
                 value: text.to_string(),
@@ -1246,6 +1371,318 @@ impl BlockParserState {
         self.inline_buffer.push(element);
         self.paragraph_buffer.push_str(text);
     }
+
+    fn flush_open_inline_extensions(&mut self) {
+        if self.pending_caret {
+            self.pending_caret = false;
+            self.add_inline_text("^");
+        }
+        if let Some((content, _, _)) = self.inline_footnote.take() {
+            self.add_inline_text("^[");
+            self.add_inline_text(&content);
+        }
+        if let Some(buf) = self.in_highlight.take() {
+            self.add_inline_text("==");
+            self.add_inline_text(&buf);
+        }
+    }
+
+    fn push_inline_with_extensions(&mut self, text: &str) {
+        let features = self.context.dialect.features();
+        let mut rest = text;
+
+        // Complete pending `^` from the previous text event.
+        if self.pending_caret {
+            self.pending_caret = false;
+            if let Some(after) = rest.strip_prefix('[')
+                && features.inline_footnotes
+            {
+                self.inline_footnote = Some((String::new(), Vec::new(), 0));
+                rest = after;
+            } else {
+                self.add_inline_text("^");
+            }
+        }
+
+        // Accumulate inside an open cross-event inline footnote `^[...]`.
+        if let Some((mut buf, mut inline, mut depth)) = self.inline_footnote.take() {
+            let mut closed_at = None;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '[' => {
+                        depth += 1;
+                        buf.push(ch);
+                    }
+                    ']' if depth == 0 => {
+                        closed_at = Some(i);
+                        break;
+                    }
+                    ']' => {
+                        depth -= 1;
+                        buf.push(ch);
+                    }
+                    _ => buf.push(ch),
+                }
+            }
+            if let Some(close) = closed_at {
+                if !buf.is_empty() {
+                    inline.push(InlineElement::Text { value: buf.clone() });
+                }
+                self.inline_buffer.push(InlineElement::InlineFootnote {
+                    content: buf,
+                    inline,
+                });
+                let remaining = &rest[close + 1..];
+                if !remaining.is_empty() {
+                    self.push_inline_with_extensions(remaining);
+                }
+            } else {
+                self.inline_footnote = Some((buf, inline, depth));
+            }
+            return;
+        }
+
+        // Close an open cross-event `==highlight==`.
+        if let Some(mut buf) = self.in_highlight.take() {
+            if let Some(close) = find_exact_double_eq(rest) {
+                buf.push_str(&rest[..close]);
+                self.inline_buffer
+                    .push(InlineElement::Highlight { value: buf.clone() });
+                self.paragraph_buffer.push_str(&buf);
+                let remaining = &rest[close + 2..];
+                if !remaining.is_empty() {
+                    self.push_inline_with_extensions(remaining);
+                }
+            } else {
+                buf.push_str(rest);
+                self.in_highlight = Some(buf);
+            }
+            return;
+        }
+
+        let has_mark = features.highlight && rest.contains("==");
+        let has_inline_fn = features.inline_footnotes && rest.contains('^');
+        let has_sub = features.subscript && rest.contains('~');
+        let has_sup = features.superscript && rest.contains('^');
+        let has_autolink = features.gfm_autolinks
+            && (rest.contains("http://") || rest.contains("https://") || rest.contains("www."));
+        if !has_mark && !has_inline_fn && !has_sub && !has_sup && !has_autolink {
+            self.add_inline_text(rest);
+            return;
+        }
+
+        while !rest.is_empty() {
+            let candidates = [
+                has_mark
+                    .then(|| find_exact_double_eq(rest))
+                    .flatten()
+                    .map(|p| (p, 0)),
+                has_inline_fn
+                    .then(|| rest.find("^["))
+                    .flatten()
+                    .map(|p| (p, 1)),
+                has_sub
+                    .then(|| find_single_delim(rest, b'~'))
+                    .flatten()
+                    .map(|p| (p, 2)),
+                has_sup
+                    .then(|| find_single_delim(rest, b'^'))
+                    .flatten()
+                    .map(|p| (p, 3)),
+                has_autolink
+                    .then(|| find_autolink(rest))
+                    .flatten()
+                    .map(|p| (p, 4)),
+            ];
+            let next = candidates
+                .into_iter()
+                .flatten()
+                .min_by_key(|&(p, k)| (p, k));
+            let Some((pos, kind)) = next else {
+                if features.inline_footnotes && rest.ends_with('^') && !rest.ends_with("^^") {
+                    self.add_inline_text(&rest[..rest.len() - 1]);
+                    self.pending_caret = true;
+                } else {
+                    self.add_inline_text(rest);
+                }
+                break;
+            };
+            if pos > 0 {
+                self.add_inline_text(&rest[..pos]);
+            }
+            match kind {
+                0 => {
+                    let after = &rest[pos + 2..];
+                    if let Some(close) = find_exact_double_eq(after)
+                        && close > 0
+                        && !after[..close].contains('\n')
+                    {
+                        let inner = &after[..close];
+                        self.inline_buffer.push(InlineElement::Highlight {
+                            value: inner.to_string(),
+                        });
+                        self.paragraph_buffer.push_str(inner);
+                        rest = &after[close + 2..];
+                    } else {
+                        self.in_highlight = Some(after.to_string());
+                        break;
+                    }
+                }
+                1 => {
+                    let after = &rest[pos + 2..];
+                    if let Some(close) = balanced_bracket_end(after) {
+                        let inner = &after[..close];
+                        self.inline_buffer.push(InlineElement::InlineFootnote {
+                            content: inner.to_string(),
+                            inline: vec![InlineElement::Text {
+                                value: inner.to_string(),
+                            }],
+                        });
+                        rest = &after[close + 1..];
+                    } else {
+                        self.inline_footnote = Some((after.to_string(), Vec::new(), 0));
+                        break;
+                    }
+                }
+                2 | 3 => {
+                    let delim = if kind == 2 { b'~' } else { b'^' };
+                    let after = &rest[pos + 1..];
+                    if let Some(close) = find_closing_single_delim(after, delim) {
+                        let inner = &after[..close];
+                        let el = if kind == 2 {
+                            InlineElement::Subscript {
+                                value: inner.to_string(),
+                            }
+                        } else {
+                            InlineElement::Superscript {
+                                value: inner.to_string(),
+                            }
+                        };
+                        self.inline_buffer.push(el);
+                        self.paragraph_buffer.push_str(inner);
+                        rest = &after[close + 1..];
+                    } else {
+                        self.add_inline_text(&rest[pos..pos + 1]);
+                        rest = after;
+                    }
+                }
+                4 => {
+                    let slice = &rest[pos..];
+                    let end = slice
+                        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
+                        .unwrap_or(slice.len());
+                    let url_raw = &slice[..end];
+                    let trimmed = url_raw.trim_end_matches(['.', ',', ':', ';', '!', '?', ')']);
+                    if !trimmed.is_empty() {
+                        let full_url = if trimmed.starts_with("www.") {
+                            format!("http://{trimmed}")
+                        } else {
+                            trimmed.to_string()
+                        };
+                        self.inline_buffer.push(InlineElement::Link {
+                            text: trimmed.to_string(),
+                            url: full_url,
+                            title: None,
+                            line_offset: self.item_line_offset(),
+                        });
+                        self.paragraph_buffer.push_str(trimmed);
+                        rest = &slice[trimmed.len()..];
+                    } else {
+                        self.add_inline_text(url_raw);
+                        rest = &slice[end..];
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Find an exact two-byte `==` delimiter run (not part of `===`, `====`, ...).
+fn find_exact_double_eq(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'=' && bytes[i + 1] == b'=' {
+            let prev_eq = i > 0 && bytes[i - 1] == b'=';
+            let next_eq = bytes.get(i + 2) == Some(&b'=');
+            if !prev_eq && !next_eq {
+                return Some(i);
+            }
+            while i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_single_delim(s: &str, delim: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == delim {
+            let prev_same = i > 0 && bytes[i - 1] == delim;
+            let next_same = bytes.get(i + 1) == Some(&delim);
+            if !prev_same && !next_same && bytes.get(i + 1).is_some_and(|&b| b != b'[') {
+                return Some(i);
+            }
+            while i < bytes.len() && bytes[i] == delim {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_single_delim(s: &str, delim: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            return None;
+        }
+        if b == delim {
+            let next_same = bytes.get(i + 1) == Some(&delim);
+            if !next_same && i > 0 {
+                return Some(i);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_autolink(s: &str) -> Option<usize> {
+    let candidates = [s.find("https://"), s.find("http://"), s.find("www.")];
+    let pos = candidates.into_iter().flatten().min()?;
+    if pos > 0 {
+        let prev = s.as_bytes()[pos - 1];
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+fn balanced_bracket_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' if depth == 0 => return Some(i),
+            ']' => depth -= 1,
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -1279,6 +1716,7 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             state.in_paragraph = true;
         }
         Event::End(TagEnd::Paragraph) => {
+            state.flush_open_inline_extensions();
             if state.in_blockquote {
                 // The quote's text already went to `blockquote_buffer`, and the
                 // next block syncs itself to its own source line, so there is
@@ -1371,6 +1809,24 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                     state.blockquote_buffer.push_str(line);
                     state.blockquote_buffer.push('\n');
                 }
+            } else if state.context.dialect.features().html_img {
+                let imgs = crate::html_img::find_html_imgs(&html);
+                if !imgs.is_empty() && html_text(&html).is_empty() {
+                    for img in imgs {
+                        state.push_to_container(
+                            blocks,
+                            ContentBlock::Image {
+                                alt: img.alt,
+                                src: img.src,
+                                title: img.title,
+                                width: img.width,
+                                height: img.height,
+                            },
+                        );
+                    }
+                } else if let Some(paragraph) = html_paragraph(&html) {
+                    state.push_to_container(blocks, paragraph);
+                }
             } else if let Some(paragraph) = html_paragraph(&html) {
                 state.push_to_container(blocks, paragraph);
             }
@@ -1420,6 +1876,7 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
         Event::Start(Tag::List(start_number)) => {
             state.list_stack.push(ListFrame {
                 ordered: start_number.is_some(),
+                start: start_number,
                 items: Vec::new(),
             });
         }
@@ -1469,12 +1926,7 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             // Collect inline elements from all nested blocks (paragraphs, lists, etc.)
             collect_inline_elements(&remaining_blocks, &mut inline);
 
-            let item = ListItem {
-                checked: frame.checked,
-                content,
-                inline,
-                blocks: remaining_blocks,
-            };
+            let item = ListItem::new(frame.checked, content, inline, remaining_blocks);
             if let Some(list) = state.list_stack.last_mut() {
                 list.items.push(item);
             }
@@ -1590,6 +2042,230 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             state.current_row.push(cell);
             state.paragraph_buffer.clear();
             state.inline_buffer.clear();
+        }
+        Event::Start(Tag::FootnoteDefinition(label)) => {
+            state.flush_paragraph(blocks);
+            state.footnote_stack.push(FootnoteFrame {
+                label: label.to_string(),
+                blocks: Vec::new(),
+                saved_paragraph_buffer: std::mem::take(&mut state.paragraph_buffer),
+                saved_inline_buffer: std::mem::take(&mut state.inline_buffer),
+                saved_in_paragraph: state.in_paragraph,
+            });
+            state.in_paragraph = false;
+        }
+        Event::End(TagEnd::FootnoteDefinition) => {
+            state.flush_paragraph(blocks);
+            if let Some(frame) = state.footnote_stack.pop() {
+                state.paragraph_buffer = frame.saved_paragraph_buffer;
+                state.inline_buffer = frame.saved_inline_buffer;
+                state.in_paragraph = frame.saved_in_paragraph;
+                state.push_to_container(
+                    blocks,
+                    ContentBlock::FootnoteDefinition {
+                        label: frame.label,
+                        blocks: frame.blocks,
+                    },
+                );
+            }
+        }
+        Event::FootnoteReference(label) => {
+            let label = label.to_string();
+            if state.in_blockquote && !state.in_table {
+                state.blockquote_buffer.push_str("[^");
+                state.blockquote_buffer.push_str(&label);
+                state.blockquote_buffer.push(']');
+            } else if state.in_heading {
+                state
+                    .heading_inline
+                    .push(InlineElement::FootnoteReference { label });
+            } else {
+                state
+                    .inline_buffer
+                    .push(InlineElement::FootnoteReference { label });
+            }
+        }
+        Event::Start(Tag::DefinitionList) => {
+            state.flush_paragraph(blocks);
+            state.def_list_stack.push(DefListFrame {
+                items: Vec::new(),
+                current_term: None,
+                current_defs: Vec::new(),
+                in_title: false,
+                in_def: false,
+                def_blocks: Vec::new(),
+                saved_paragraph_buffer: std::mem::take(&mut state.paragraph_buffer),
+                saved_inline_buffer: std::mem::take(&mut state.inline_buffer),
+                saved_in_paragraph: state.in_paragraph,
+            });
+            state.in_paragraph = false;
+        }
+        Event::End(TagEnd::DefinitionList) => {
+            if let Some(mut frame) = state.def_list_stack.pop() {
+                if let Some((term, inline)) = frame.current_term.take() {
+                    frame.items.push(DefinitionListItem::new(
+                        term,
+                        inline,
+                        std::mem::take(&mut frame.current_defs),
+                    ));
+                }
+                state.paragraph_buffer = frame.saved_paragraph_buffer;
+                state.inline_buffer = frame.saved_inline_buffer;
+                state.in_paragraph = frame.saved_in_paragraph;
+                if !frame.items.is_empty() {
+                    state.push_to_container(
+                        blocks,
+                        ContentBlock::DefinitionList { items: frame.items },
+                    );
+                }
+            }
+        }
+        Event::Start(Tag::DefinitionListTitle) => {
+            if let Some(frame) = state.def_list_stack.last_mut() {
+                if let Some((term, inline)) = frame.current_term.take() {
+                    frame.items.push(DefinitionListItem::new(
+                        term,
+                        inline,
+                        std::mem::take(&mut frame.current_defs),
+                    ));
+                }
+                frame.in_title = true;
+                frame.in_def = false;
+            }
+            state.paragraph_buffer.clear();
+            state.inline_buffer.clear();
+        }
+        Event::End(TagEnd::DefinitionListTitle) => {
+            let term = std::mem::take(&mut state.paragraph_buffer);
+            let inline = std::mem::take(&mut state.inline_buffer);
+            if let Some(frame) = state.def_list_stack.last_mut() {
+                frame.in_title = false;
+                frame.current_term = Some((term, inline));
+            }
+        }
+        Event::Start(Tag::DefinitionListDefinition) => {
+            if let Some(frame) = state.def_list_stack.last_mut() {
+                frame.in_title = false;
+                frame.in_def = true;
+                frame.def_blocks.clear();
+            }
+            state.paragraph_buffer.clear();
+            state.inline_buffer.clear();
+        }
+        Event::End(TagEnd::DefinitionListDefinition) => {
+            state.flush_paragraph(blocks);
+            if !state.paragraph_buffer.is_empty() {
+                let block = ContentBlock::Paragraph {
+                    content: std::mem::take(&mut state.paragraph_buffer),
+                    inline: std::mem::take(&mut state.inline_buffer),
+                };
+                if let Some(frame) = state.def_list_stack.last_mut() {
+                    frame.def_blocks.push(block);
+                }
+            }
+            if let Some(frame) = state.def_list_stack.last_mut() {
+                frame.in_def = false;
+                let def_blocks = std::mem::take(&mut frame.def_blocks);
+                if !def_blocks.is_empty() {
+                    frame.current_defs.push(def_blocks);
+                }
+            }
+        }
+        Event::InlineMath(tex) => {
+            let value = tex.to_string();
+            if state.in_blockquote && !state.in_table {
+                state.blockquote_buffer.push('$');
+                state.blockquote_buffer.push_str(&value);
+                state.blockquote_buffer.push('$');
+            } else if state.in_link || state.in_image {
+                state.link_text.push_str(&value);
+            } else {
+                let el = InlineElement::Math {
+                    value: value.clone(),
+                    display: false,
+                };
+                state.push_inline(el, &format!("${value}$"), &value);
+            }
+        }
+        Event::DisplayMath(tex) => {
+            let value = tex.to_string();
+            if state.in_blockquote && !state.in_table {
+                state.blockquote_buffer.push_str("$$");
+                state.blockquote_buffer.push_str(&value);
+                state.blockquote_buffer.push_str("$$");
+            } else if state.in_heading
+                || state.in_table
+                || !state.item_stack.is_empty()
+                || !state.paragraph_buffer.is_empty()
+            {
+                let el = InlineElement::Math {
+                    value: value.clone(),
+                    display: true,
+                };
+                state.push_inline(el, &format!("$${value}$$"), &value);
+            } else {
+                state.flush_paragraph(blocks);
+                state.push_to_container(
+                    blocks,
+                    ContentBlock::Math {
+                        content: value,
+                        display: true,
+                    },
+                );
+            }
+        }
+        Event::Start(Tag::Superscript) => {
+            state.in_superscript = true;
+        }
+        Event::End(TagEnd::Superscript) => {
+            state.in_superscript = false;
+        }
+        Event::Start(Tag::Subscript) => {
+            state.in_subscript = true;
+        }
+        Event::End(TagEnd::Subscript) => {
+            state.in_subscript = false;
+        }
+        Event::InlineHtml(html) => {
+            if state.context.dialect.features().html_img {
+                let imgs = crate::html_img::find_html_imgs(&html);
+                if !imgs.is_empty() {
+                    if state.in_blockquote && !state.in_table {
+                        state.blockquote_buffer.push_str(&html);
+                    } else {
+                        for img in imgs {
+                            if state.in_heading
+                                || state.in_paragraph
+                                || state.in_table
+                                || !state.item_stack.is_empty()
+                            {
+                                let element = InlineElement::Image {
+                                    alt: img.alt.clone(),
+                                    src: img.src.clone(),
+                                    title: img.title.clone(),
+                                    line_offset: state.item_line_offset(),
+                                    width: img.width,
+                                    height: img.height,
+                                };
+                                let source = &html[img.range.clone()];
+                                state.push_inline(element, source, "");
+                            } else {
+                                state.flush_paragraph(blocks);
+                                state.push_to_container(
+                                    blocks,
+                                    ContentBlock::Image {
+                                        alt: img.alt,
+                                        src: img.src,
+                                        title: img.title,
+                                        width: img.width,
+                                        height: img.height,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         Event::Start(Tag::Strong) => {
             state.in_strong = true;
@@ -1746,33 +2422,18 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
             }
 
             if state.image_in_link {
-                // A linked image (`[![alt](img)](href)`) used to emit nothing
-                // at all, so a README badge row reported zero images. The
-                // enclosing link is still emitted when it ends; the two are
-                // siblings because `InlineElement::Link` carries no children.
-                // `link_url` currently holds the image destination and
-                // `saved_link_url` the link's own, which `TagEnd::Link` uses.
                 let element = InlineElement::Image {
                     alt: state.link_text.clone(),
                     src: state.link_url.clone(),
                     title,
                     line_offset,
+                    width: None,
+                    height: None,
                 };
                 state.inline_elements().push(element);
-                // Deliberately keep `link_text` and `link_url`: the enclosing
-                // link still needs the text, and clearing the url would strand
-                // `TagEnd::Link`'s restore.
                 return;
             }
 
-            // A tight list item produces no Paragraph events, so this used to
-            // fall through to the block arm and push the image onto the
-            // top-level blocks, hoisted clean out of the list, while
-            // `flush_paragraph` discarded the item's own text. An image in an
-            // item belongs to the item whether or not the list is loose.
-            // A table cell has no Paragraph events either, and an image in
-            // one belongs to the cell: it used to land ahead of the table,
-            // leaving the cell empty.
             if state.in_heading
                 || state.in_paragraph
                 || state.in_table
@@ -1783,6 +2444,8 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                     src: state.link_url.clone(),
                     title,
                     line_offset,
+                    width: None,
+                    height: None,
                 };
                 // Append the image's source spelling to whatever the container
                 // has so far, rather than replacing it. An image renders as
@@ -1795,6 +2458,8 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                     alt: state.link_text.clone(),
                     src: state.link_url.clone(),
                     title,
+                    width: None,
+                    height: None,
                 });
                 state.paragraph_buffer.clear();
             }
@@ -1842,8 +2507,10 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
                 state.heading_inline.push(element);
             } else if state.in_link || state.in_image {
                 state.link_text.push_str(&text);
-            } else {
+            } else if state.in_code_inline {
                 state.add_inline_text(&text);
+            } else {
+                state.push_inline_with_extensions(&text);
             }
         }
         // A break inside a blockquote separates two source lines, and the
@@ -1863,9 +2530,15 @@ fn process_event(event: Event, state: &mut BlockParserState, blocks: &mut Vec<Co
         }
         Event::HardBreak if state.in_paragraph => {
             state.paragraph_buffer.push('\n');
-            state.inline_buffer.push(InlineElement::Text {
-                value: "\n".to_string(),
-            });
+            state.inline_buffer.push(InlineElement::HardBreak);
+        }
+        Event::HardBreak if !state.item_stack.is_empty() => {
+            if state.in_link || state.in_image {
+                state.link_text.push('\n');
+            } else {
+                state.paragraph_buffer.push('\n');
+                state.inline_buffer.push(InlineElement::HardBreak);
+            }
         }
         // A setext heading can span lines, and its lines are one heading.
         Event::SoftBreak | Event::HardBreak if state.in_heading => {
@@ -1976,7 +2649,7 @@ pub fn slugify(text: &str) -> String {
 fn collect_inline_elements(blocks: &[ContentBlock], output: &mut Vec<InlineElement>) {
     for block in blocks {
         match block {
-            ContentBlock::Paragraph { inline, .. } => {
+            ContentBlock::Paragraph { inline, .. } | ContentBlock::Heading { inline, .. } => {
                 output.extend(inline.iter().cloned());
             }
             // A list item's own `inline` is already this recursive collection
@@ -1988,14 +2661,20 @@ fn collect_inline_elements(blocks: &[ContentBlock], output: &mut Vec<InlineEleme
                     output.extend(item.inline.iter().cloned());
                 }
             }
-            ContentBlock::Blockquote { blocks, .. } => {
+            ContentBlock::Blockquote { blocks, .. }
+            | ContentBlock::Details { blocks, .. }
+            | ContentBlock::Callout { blocks, .. }
+            | ContentBlock::FootnoteDefinition { blocks, .. } => {
                 collect_inline_elements(blocks, output);
             }
-            ContentBlock::Details { blocks, .. } => {
-                collect_inline_elements(blocks, output);
+            ContentBlock::DefinitionList { items } => {
+                for item in items {
+                    output.extend(item.inline.iter().cloned());
+                    for def in &item.definitions {
+                        collect_inline_elements(def, output);
+                    }
+                }
             }
-            // Headings, Code, HorizontalRule, Table, Image don't have nested inline elements
-            // that we need to collect (or they store them differently)
             _ => {}
         }
     }
@@ -2033,6 +2712,11 @@ pub fn parse_blocks(markdown: &str) -> Vec<ContentBlock> {
     parse_blocks_from_line(markdown, 1)
 }
 
+/// Parse markdown content into structured blocks using an explicit [`MarkdownDialect`].
+pub fn parse_blocks_with_dialect(markdown: &str, dialect: MarkdownDialect) -> Vec<ContentBlock> {
+    parse_fragment(markdown, Context::document(1, dialect))
+}
+
 /// Byte offset at which each line of `text` begins.
 fn line_start_offsets(text: &str) -> Vec<usize> {
     let mut starts = Vec::with_capacity(text.len() / 32 + 1);
@@ -2056,7 +2740,10 @@ fn line_index_of(starts: &[usize], offset: usize) -> usize {
 ///
 /// Use this when you need accurate line numbers for nested content.
 pub fn parse_blocks_from_line(markdown: &str, start_line: usize) -> Vec<ContentBlock> {
-    parse_fragment(markdown, Context::document(start_line))
+    parse_fragment(
+        markdown,
+        Context::document(start_line, MarkdownDialect::Obsidian),
+    )
 }
 
 /// Parse `markdown` into blocks in `context`: a document, or a fragment of
@@ -2072,6 +2759,8 @@ fn visit_fragment(
     mut emit: Option<&mut dyn FnMut(ContentBlock)>,
 ) -> Vec<ContentBlock> {
     let start_line = context.start_line;
+    let features = context.dialect.features();
+    let options = features.block_options();
     // A byte order mark is not text, and a lone `\r` is a line ending:
     // left alone, the first hides a heading on the first line and the
     // second runs every line of the document into one. Neither changes
@@ -2080,24 +2769,37 @@ fn visit_fragment(
         .strip_prefix(crate::frontmatter::BYTE_ORDER_MARK)
         .unwrap_or(markdown);
     let markdown = &*crate::frontmatter::lone_cr_to_lf(markdown);
-    let markdown = &*crate::visible_body(markdown);
+    let visible: Cow<'_, str> = if features.comments {
+        crate::visible_body(markdown)
+    } else {
+        Cow::Borrowed(markdown)
+    };
 
     // Pre-process wikilinks
-    let preprocessed = preprocess_wikilinks(markdown);
+    let preprocessed: Cow<'_, str> = if features.wikilinks || features.embeds {
+        Cow::Owned(preprocess_wikilinks(&visible, options))
+    } else {
+        visible
+    };
 
     // Pre-process links with spaces
-    let preprocessed = preprocess_links_with_spaces(&preprocessed);
+    let preprocessed: Cow<'_, str> = if features.links_with_spaces {
+        Cow::Owned(preprocess_links_with_spaces(&preprocessed, options))
+    } else {
+        preprocessed
+    };
+
+    // Extract MkDocs/Docusaurus/MyST/Quarto admonitions into slot comments.
+    let (preprocessed, mut admonition_slots) =
+        extract_admonitions(&preprocessed, context, features);
 
     // Extract details blocks
     let (processed_markdown, mut details_blocks) = extract_details_blocks(&preprocessed, context);
 
     // `into_offset_iter` carries each event's source span, which is the only
-    // way a block learns where it sits. `current_line` was previously set once
-    // at construction and never advanced, so every `ContentBlock::Code` in
-    // every document reported the same line the parse started from, which for
-    // `parse_blocks` meant a hard-coded 0.
+    // way a block learns where it sits.
     let line_starts = line_start_offsets(&processed_markdown);
-    let parser = Parser::new_ext(&processed_markdown, block_options()).into_offset_iter();
+    let parser = Parser::new_ext(&processed_markdown, options).into_offset_iter();
     let mut blocks = Vec::new();
     let mut state = BlockParserState::new(context);
 
@@ -2122,12 +2824,19 @@ fn visit_fragment(
         };
         state.current_line = line(span.start);
         state.current_end_line = line(span.end.saturating_sub(1));
-        if matches!(event, Event::Html(_) | Event::InlineHtml(_))
-            && let Ok(i) = details_blocks.binary_search_by_key(&span.start, |slot| slot.offset)
-            && let Some(detail) = details_blocks[i].block.take()
-        {
-            state.push_to_container(&mut blocks, detail);
-            continue;
+        if matches!(event, Event::Html(_) | Event::InlineHtml(_)) {
+            if let Ok(i) = details_blocks.binary_search_by_key(&span.start, |slot| slot.offset)
+                && let Some(detail) = details_blocks[i].block.take()
+            {
+                state.push_to_container(&mut blocks, detail);
+                continue;
+            }
+            if let Ok(i) = admonition_slots.binary_search_by_key(&span.start, |slot| slot.offset)
+                && let Some(callout) = admonition_slots[i].block.take()
+            {
+                state.push_to_container(&mut blocks, callout);
+                continue;
+            }
         }
         if state.in_image {
             match event {
@@ -2143,30 +2852,20 @@ fn visit_fragment(
             }
         }
         match &event {
-            Event::Start(Tag::Heading { .. }) => {
+            Event::Start(Tag::Heading { .. }) if features.heading_attributes => {
                 let attrs = crate::engine::HeadingAttributes::of(&processed_markdown[span.clone()]);
                 heading_end = attrs.as_ref().map(|a| span.start + a.text_end);
                 state.explicit_id = attrs.and_then(|a| a.id);
             }
             Event::End(TagEnd::Heading(_)) => heading_end = None,
             Event::Text(text) if !state.in_code => {
-                let mut text = text.as_ref();
-                let mut cut = false;
                 if let Some(end) = heading_end {
                     if span.start >= end {
                         continue;
                     }
                     if span.end > end && span.len() == text.len() {
-                        text = &processed_markdown[span.start..end];
-                        cut = true;
+                        event = Event::Text(processed_markdown[span.start..end].to_owned().into());
                     }
-                }
-                if text.contains("==") {
-                    static MARK: LazyLock<Regex> =
-                        LazyLock::new(|| Regex::new(r"==([^=\n]+)==").unwrap());
-                    event = Event::Text(MARK.replace_all(text, "$1").into_owned().into());
-                } else if cut {
-                    event = Event::Text(text.to_owned().into());
                 }
             }
             _ => {}
@@ -2228,16 +2927,32 @@ pub fn to_plain_text(markdown: &str) -> String {
     text
 }
 
-/// Feed rendered text to a consumer one completed block at a time.
-/// Concatenating all chunks gives exactly [`to_plain_text`]. Preprocessing
-/// still needs the source document and nested containers retain their children.
-pub fn visit_plain_text(markdown: &str, mut emit: impl FnMut(&str)) {
+/// Feed rendered text to a consumer one completed block at a time using
+/// the default Obsidian dialect.
+pub fn visit_plain_text(markdown: &str, emit: impl FnMut(&str)) {
+    visit_plain_text_with_dialect(markdown, MarkdownDialect::Obsidian, emit);
+}
+
+/// Extract plain text from markdown content using an explicit [`MarkdownDialect`].
+pub fn to_plain_text_with_dialect(markdown: &str, dialect: MarkdownDialect) -> String {
+    let mut text = String::new();
+    visit_plain_text_with_dialect(markdown, dialect, |part| text.push_str(part));
+    text
+}
+
+/// Feed rendered text to a consumer one completed block at a time using an
+/// explicit [`MarkdownDialect`].
+pub fn visit_plain_text_with_dialect(
+    markdown: &str,
+    dialect: MarkdownDialect,
+    mut emit: impl FnMut(&str),
+) {
     let mut first = true;
     visit_fragment(
         markdown,
         Context {
             cells: Cells::Text,
-            ..Context::document(1)
+            ..Context::document(1, dialect)
         },
         Some(&mut |block: ContentBlock| {
             if !first {
@@ -2247,6 +2962,243 @@ pub fn visit_plain_text(markdown: &str, mut emit: impl FnMut(&str)) {
             emit(&block.to_plain_text());
         }),
     );
+}
+
+/// Extract MkDocs (`!!!`/`???`/`???+`) and Docusaurus/MyST/Quarto (`:::`)
+/// admonition blocks into placeholder HTML comment slots so their bodies
+/// parse as nested `ContentBlock::Callout` blocks.
+fn extract_admonitions<'a>(
+    markdown: &'a str,
+    context: Context,
+    features: crate::dialect::DialectFeatures,
+) -> (Cow<'a, str>, Vec<DetailSlot>) {
+    if context.quote_depth >= MAX_QUOTE_DEPTH
+        || (!features.admonitions_mkdocs && !features.admonitions_container)
+        || (!markdown.contains("!!!") && !markdown.contains("???") && !markdown.contains(":::"))
+    {
+        return (Cow::Borrowed(markdown), Vec::new());
+    }
+
+    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(markdown.len());
+    let mut slots = Vec::new();
+    let mut in_fence: Option<u8> = None;
+    let mut i = 0usize;
+    let mut extra_lines = 0usize;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim_start_matches(' ');
+        if let Some(ch) = trimmed.as_bytes().first().copied()
+            && matches!(ch, b'`' | b'~')
+            && trimmed.bytes().take_while(|&b| b == ch).count() >= 3
+        {
+            in_fence = match in_fence {
+                Some(open) if open == ch => None,
+                Some(open) => Some(open),
+                None => Some(ch),
+            };
+            out.push_str(raw);
+            i += 1;
+            continue;
+        }
+        if in_fence.is_some() {
+            out.push_str(raw);
+            i += 1;
+            continue;
+        }
+
+        // Container admonition: `:::note Title` ... `:::`
+        if features.admonitions_container
+            && let Some(after) = trimmed.strip_prefix(":::")
+            && !after.trim().is_empty()
+            && let Some((kind, title)) = parse_container_admonition_header(after.trim())
+        {
+            let mut body_lines = Vec::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < lines.len() {
+                if lines[j].trim() == ":::" {
+                    closed = true;
+                    break;
+                }
+                body_lines.push(lines[j]);
+                j += 1;
+            }
+            if closed {
+                let body = body_lines.concat();
+                let body_trimmed = body.trim_end();
+                let nested = if body_trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    parse_fragment(
+                        body_trimmed,
+                        Context {
+                            start_line: context.start_line + i + 1,
+                            outer_item_line: None,
+                            quote_depth: context.quote_depth + 1,
+                            ..context
+                        },
+                    )
+                };
+                let block = ContentBlock::Callout {
+                    callout_type: crate::engine::parse_callout_type(kind),
+                    identifier: kind.to_string(),
+                    title,
+                    foldable: false,
+                    initially_expanded: None,
+                    metadata: None,
+                    content: body_trimmed.to_string(),
+                    blocks: nested,
+                };
+                let offset = out.len();
+                out.push_str("<!--tv-adm-->\n");
+                let consumed = (j - i) + 1;
+                for _ in 1..consumed {
+                    out.push('\n');
+                }
+                extra_lines += 0usize;
+                slots.push(DetailSlot {
+                    offset,
+                    end: out.len(),
+                    extra_lines,
+                    block: Some(block),
+                });
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // MkDocs admonition: `!!! note "Title"`, `??? note`, `???+ note`
+        if features.admonitions_mkdocs
+            && let Some((kind, foldable, expanded, title)) = parse_mkdocs_admonition_header(trimmed)
+        {
+            let mut body_lines = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j];
+                let line_no_nl = l.trim_end_matches(['\r', '\n']);
+                if line_no_nl.trim().is_empty() {
+                    body_lines.push("\n");
+                    j += 1;
+                } else if let Some(stripped) = l.strip_prefix("    ") {
+                    body_lines.push(stripped);
+                    j += 1;
+                } else if let Some(stripped) = l.strip_prefix('\t') {
+                    body_lines.push(stripped);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            while body_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                body_lines.pop();
+                j -= 1;
+            }
+            let body = body_lines.concat();
+            let body_trimmed = body.trim_end();
+            let nested = if body_trimmed.is_empty() {
+                Vec::new()
+            } else {
+                parse_fragment(
+                    body_trimmed,
+                    Context {
+                        start_line: context.start_line + i + 1,
+                        outer_item_line: None,
+                        quote_depth: context.quote_depth + 1,
+                        ..context
+                    },
+                )
+            };
+            let block = ContentBlock::Callout {
+                callout_type: crate::engine::parse_callout_type(kind),
+                identifier: kind.to_string(),
+                title,
+                foldable,
+                initially_expanded: expanded,
+                metadata: None,
+                content: body_trimmed.to_string(),
+                blocks: nested,
+            };
+            let offset = out.len();
+            out.push_str("<!--tv-adm-->\n");
+            let consumed = j - i;
+            for _ in 1..consumed {
+                out.push('\n');
+            }
+            extra_lines += 0usize;
+            slots.push(DetailSlot {
+                offset,
+                end: out.len(),
+                extra_lines,
+                block: Some(block),
+            });
+            i = j;
+            continue;
+        }
+
+        out.push_str(raw);
+        i += 1;
+    }
+
+    if slots.is_empty() {
+        (Cow::Borrowed(markdown), Vec::new())
+    } else {
+        (Cow::Owned(out), slots)
+    }
+}
+
+fn parse_container_admonition_header(rest: &str) -> Option<(&str, Option<String>)> {
+    // Handles `:::note Title`, `::: note Title`, `:::{note} Title`
+    let (kind, title_raw) = if let Some(braced) = rest.strip_prefix('{') {
+        let close = braced.find('}')?;
+        (&braced[..close], braced[close + 1..].trim())
+    } else {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let k = parts.next()?.trim();
+        let t = parts.next().unwrap_or("").trim();
+        (k, t)
+    };
+    if kind.is_empty()
+        || !kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let title = (!title_raw.is_empty()).then(|| title_raw.trim_matches('"').to_string());
+    Some((kind, title))
+}
+
+fn parse_mkdocs_admonition_header(
+    line: &str,
+) -> Option<(&str, bool, Option<bool>, Option<String>)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (foldable, expanded, after) = if let Some(rest) = line.strip_prefix("???+") {
+        (true, Some(true), rest)
+    } else if let Some(rest) = line.strip_prefix("???") {
+        (true, Some(false), rest)
+    } else {
+        let rest = line.strip_prefix("!!!")?;
+        (false, None, rest)
+    };
+    let rest = after.strip_prefix([' ', '\t'])?.trim_start();
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let kind = parts.next()?;
+    if kind.is_empty()
+        || !kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let title_raw = parts.next().unwrap_or("").trim();
+    let title = if title_raw.is_empty() {
+        None
+    } else {
+        Some(title_raw.trim_matches('"').to_string())
+    };
+    Some((kind, foldable, expanded, title))
 }
 
 // ============================================================================
@@ -2407,7 +3359,7 @@ mod tests {
         let blocks = parse_blocks(markdown);
 
         assert_eq!(blocks.len(), 1);
-        if let ContentBlock::List { ordered, items } = &blocks[0] {
+        if let ContentBlock::List { ordered, items, .. } = &blocks[0] {
             assert!(!ordered);
             assert_eq!(items.len(), 3);
             assert_eq!(items[0].content, "Item 1");
@@ -2424,7 +3376,7 @@ mod tests {
         let blocks = parse_blocks(markdown);
 
         assert_eq!(blocks.len(), 1);
-        if let ContentBlock::List { ordered, items } = &blocks[0] {
+        if let ContentBlock::List { ordered, items, .. } = &blocks[0] {
             assert!(ordered);
             assert_eq!(items.len(), 3);
         } else {
@@ -2715,7 +3667,7 @@ Inner content here.
             "First block should be H2"
         );
 
-        if let ContentBlock::List { ordered, items } = &blocks[1] {
+        if let ContentBlock::List { ordered, items, .. } = &blocks[1] {
             assert!(ordered, "Should be an ordered list");
             assert_eq!(items.len(), 2, "Should have 2 list items");
 

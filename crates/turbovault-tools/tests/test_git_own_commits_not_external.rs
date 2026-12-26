@@ -16,7 +16,7 @@ use turbovault_vault::{ChangeListener, CommitOrigin, VaultManager};
 
 fn init_repo(dir: &Path) {
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     git2::Repository::init_opts(dir, &opts).unwrap();
 }
 

@@ -589,32 +589,42 @@ impl ServerConfig {
             .ok_or_else(|| Error::config_error("No default vault configured"))
     }
 
-    /// Save vault configuration to file (for persistence)
+    /// Save vault configuration to file atomically (for persistence)
     pub async fn save_vaults(&self, path: &Path) -> Result<()> {
         let yaml = yaml_serde::to_string(&self.vaults)
             .map_err(|e| Error::config_error(format!("Failed to serialize vaults: {}", e)))?;
-
-        tokio::fs::write(path, yaml).await.map_err(|e| {
-            Error::config_error(format!(
-                "Failed to save vaults to {}: {}",
-                path.display(),
-                e
-            ))
-        })
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::write_atomic(&path, yaml.as_bytes()))
+            .await
+            .map_err(|e| Error::config_error(format!("Failed to save vaults: {e}")))?
+            .map_err(|e| Error::config_error(format!("Failed to save vaults: {e}")))
     }
 
-    /// Load vault configuration from file
+    /// Load vault configuration from file (bounded to 16 MiB)
     pub async fn load_vaults(path: &Path) -> Result<Vec<VaultConfig>> {
-        if !path.exists() {
-            return Ok(Vec::new()); // Return empty if file doesn't exist
-        }
-
-        let content = tokio::fs::read_to_string(path).await.map_err(|e| {
+        const MAX_VAULTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        let path_owned = path.to_path_buf();
+        let bytes = tokio::task::spawn_blocking(move || {
+            match crate::safe_fs::read_regular_file(&path_owned, MAX_VAULTS_FILE_BYTES) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .map_err(|e| Error::config_error(format!("Failed to load vaults: {e}")))?
+        .map_err(|e| {
             Error::config_error(format!(
                 "Failed to load vaults from {}: {}",
                 path.display(),
                 e
             ))
+        })?;
+        let Some(bytes) = bytes else {
+            return Ok(Vec::new());
+        };
+        let content = String::from_utf8(bytes).map_err(|e| {
+            Error::config_error(format!("Invalid vault configuration encoding: {e}"))
         })?;
 
         let vaults = yaml_serde::from_str(&content)

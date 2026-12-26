@@ -21,7 +21,7 @@ pub(super) fn quiet() -> tracing::subscriber::DefaultGuard {
 }
 
 fn busy() -> Error {
-    Error::other("SQL capacity reached. Retry later".to_string())
+    Error::unavailable("SQL capacity reached. Retry later")
 }
 
 pub(super) async fn thread_slot() -> Result<SemaphorePermit<'static>> {

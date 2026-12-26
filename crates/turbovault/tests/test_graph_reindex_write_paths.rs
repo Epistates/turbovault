@@ -25,9 +25,11 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, VaultGitConfig, WriteBackend};
+
+mod mcp_session;
+use mcp_session::Direct;
 
 const VAULT: &str = "tv015";
 
@@ -41,23 +43,19 @@ enum Backend {
     Git,
 }
 
-fn ctx() -> RequestContext {
-    RequestContext::new()
-}
-
 /// Call a tool through the real `#[tool]` handler dispatch and return its
 /// `StandardResponse` JSON. Panics on any error — every call here succeeds.
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments, &ctx())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("tool {name:?} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "tool {name:?} returned an error: {}",
         result
-            .first_text()
-            .unwrap_or("tool returned an error without text")
+            .text_content()
+            .unwrap_or_else(|| "tool returned an error without text".to_string())
     );
     result
         .structured_content
@@ -90,7 +88,7 @@ async fn setup(backend: Backend) -> (TempDir, ObsidianMcpServer) {
 /// Git repo with a born HEAD — the substrate needs a non-unborn baseline.
 fn init_git_repo(path: &std::path::Path) {
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(path, &opts).unwrap();
     let tree_oid = repo.index().unwrap().write_tree().unwrap();
     let tree = repo.find_tree(tree_oid).unwrap();

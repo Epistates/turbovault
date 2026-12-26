@@ -12,7 +12,7 @@ fn open_seeded(notes: &[(&str, &str)]) -> (TempDir, TempDir, VaultRepo) {
     let main_dir = TempDir::new().unwrap();
     let scratch = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     git2::Repository::init_opts(main_dir.path(), &opts).unwrap();
     let repo = VaultRepo::open(main_dir.path()).unwrap();
     let mut plan = ChangePlan::new("seed");

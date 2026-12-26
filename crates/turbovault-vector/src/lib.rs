@@ -26,7 +26,7 @@ pub use chunk::{chunk_text, content_hash, diff_chunks};
 pub use config::VectorConfig;
 pub use dense::DenseIndex;
 pub use embedding::{EmbeddingEngine, Model2VecEmbedder};
-pub use engine::{IndexEngine, IndexStats, SearchHit};
+pub use engine::{IndexEngine, IndexStats, SearchHit, note_path_digest};
 pub use error::{Result, VectorError};
 pub use lexical::LexicalIndex;
 pub use router::{FusedResult, reciprocal_rank_fusion};

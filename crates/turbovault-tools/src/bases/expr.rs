@@ -595,7 +595,7 @@ impl Parser {
             Token::Op("[") => {
                 let mut items = Vec::new();
                 while !self.eat("]") {
-                    items.push(self.or()?);
+                    items.push(self.nested(Self::or)?);
                     if !self.eat(",") {
                         self.expect("]")?;
                         break;
@@ -742,5 +742,11 @@ mod tests {
         assert!(error.contains("not a Bases function"), "{error}");
         let source = "list(tags).filter(value.contains(\"a\")).length > 0";
         check(&parse(source).unwrap(), source).unwrap();
+    }
+
+    #[test]
+    fn deeply_nested_list_literals_fail_cleanly() {
+        let deep = format!("{}1{}", "[".repeat(500), "]".repeat(500));
+        assert!(parse(&deep).is_err());
     }
 }

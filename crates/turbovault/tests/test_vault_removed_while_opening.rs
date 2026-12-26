@@ -4,19 +4,21 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::VaultConfig;
 
+mod mcp_session;
+use mcp_session::Direct;
+
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments.clone(), &RequestContext::new())
+        .call(name, arguments.clone())
         .await
         .unwrap_or_else(|error| panic!("{name} {arguments} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "{name} returned an error: {}",
-        result.first_text().unwrap_or_default()
+        result.text_content().unwrap_or_default()
     );
     result.structured_content.expect("structured content")
 }
@@ -38,12 +40,11 @@ async fn a_vault_re_added_under_the_same_name_uses_its_new_folder() {
         .unwrap();
 
     // The first call for the vault opens it; the vault is removed meanwhile.
-    let ctx = RequestContext::new();
     let (_first_read, removed) = tokio::join!(
-        server.call_tool("read_note", json!({"path": "Note.md"}), &ctx),
-        server.call_tool("remove_vault", json!({"name": "notes"}), &ctx),
+        server.call("read_note", json!({"path": "Note.md"})),
+        server.call("remove_vault", json!({"name": "notes"})),
     );
-    assert!(removed.is_ok_and(|result| !result.is_error()));
+    assert!(removed.is_ok_and(|result| !result.is_error));
     let listed = call(&server, "list_vaults", json!({})).await;
     assert_eq!(listed["data"]["vaults"], json!([]));
 

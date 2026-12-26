@@ -102,7 +102,9 @@ impl VaultManager {
             .collect();
 
         // The bytes each removed path is held to, and the bytes each upsert
-        // writes. A remove and an upsert with the same bytes are one move.
+        // Match each Remove with at most one Upsert carrying the same content
+        // token (1-to-1 pairing), so a `move`-only policy cannot permit pure
+        // deletes or arbitrary multi-overwrites.
         let removed_token = |path: &str| {
             plan.preconditions
                 .iter()
@@ -111,41 +113,60 @@ impl VaultManager {
                     _ => None,
                 })
         };
-        let removed_tokens: HashSet<&str> = plan
-            .changes
-            .iter()
-            .filter_map(|change| match change {
-                Change::Remove { path } => removed_token(path),
-                _ => None,
-            })
-            .collect();
-        let mut written_tokens = HashSet::new();
-        if !removed_tokens.is_empty() {
+        let mut remove_counts: HashMap<&str, usize> = HashMap::new();
+        for change in &plan.changes {
+            if let Change::Remove { path } = change
+                && let Some(token) = removed_token(path)
+            {
+                *remove_counts.entry(token).or_insert(0) += 1;
+            }
+        }
+        let mut upsert_counts: HashMap<String, usize> = HashMap::new();
+        if !remove_counts.is_empty() {
             for change in &plan.changes {
                 if let Change::Upsert { content, .. } = change {
-                    written_tokens.insert(self.hash_bytes(content)?);
+                    *upsert_counts.entry(self.hash_bytes(content)?).or_insert(0) += 1;
                 }
             }
         }
+        let mut paired_budget: HashMap<String, usize> = HashMap::new();
+        for (token, r_count) in &remove_counts {
+            let u_count = upsert_counts.get(*token).copied().unwrap_or(0);
+            let pairs = (*r_count).min(u_count);
+            if pairs > 0 {
+                paired_budget.insert((*token).to_string(), pairs);
+            }
+        }
+        let mut paired_removes = paired_budget.clone();
+        let mut paired_upserts = paired_budget;
 
         let mut needed = std::collections::BTreeSet::new();
         for change in &plan.changes {
             needed.insert(match change {
                 Change::Upsert { path, .. } if moves.iter().any(|(_, to)| to == path) => "move",
                 Change::Remove { path } if moves.iter().any(|(from, _)| from == path) => "move",
-                Change::Upsert { content, .. }
-                    if !removed_tokens.is_empty()
-                        && removed_tokens.contains(self.hash_bytes(content)?.as_str()) =>
-                {
-                    "move"
+                Change::Upsert { content, .. } => {
+                    let token = self.hash_bytes(content)?;
+                    if let Some(left) = paired_upserts.get_mut(&token)
+                        && *left > 0
+                    {
+                        *left -= 1;
+                        "move"
+                    } else {
+                        "write"
+                    }
                 }
-                Change::Remove { path }
-                    if removed_token(path).is_some_and(|token| written_tokens.contains(token)) =>
-                {
-                    "move"
+                Change::Remove { path } => {
+                    if let Some(token) = removed_token(path)
+                        && let Some(left) = paired_removes.get_mut(token)
+                        && *left > 0
+                    {
+                        *left -= 1;
+                        "move"
+                    } else {
+                        "delete"
+                    }
                 }
-                Change::Upsert { .. } => "write",
-                Change::Remove { .. } => "delete",
                 Change::Rename { .. } => "move",
             });
         }
@@ -454,6 +475,14 @@ impl VaultManager {
         // unparseable ExpectBlob (write-substrate-layering M4d).
         let validated_hash = self.hash_bytes(current_content.as_bytes())?;
 
+        if matches!(precondition, Precondition::ExpectAbsent) {
+            return Err(Error::ConcurrencyError {
+                reason: format!(
+                    "Expected {} to be absent, but the file already exists.",
+                    path.display()
+                ),
+            });
+        }
         if let Precondition::ExpectBlob(expected) = &precondition
             && &validated_hash != expected
         {
@@ -521,7 +550,7 @@ impl VaultManager {
     /// still caught by the gate.
     pub async fn ensure_exists(&self, path: &Path) -> Result<()> {
         let vault_path = self.resolve_path(path)?;
-        tokio::fs::metadata(&vault_path)
+        tokio::fs::symlink_metadata(&vault_path)
             .await
             .map(|_| ())
             .map_err(|e| Error::io_at(self.relative_path(&vault_path), e))

@@ -22,9 +22,9 @@ pub(super) struct CanvasIndex {
 }
 
 fn card_key(path: &str) -> String {
-    path.trim_start_matches("./")
-        .replace('\\', "/")
-        .to_ascii_lowercase()
+    let normalized = path.replace('\\', "/");
+    let stripped = normalized.trim_start_matches('/').trim_start_matches("./");
+    turbovault_core::fold_file_name(stripped)
 }
 
 impl CanvasIndex {

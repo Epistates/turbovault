@@ -6,8 +6,10 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 /// A failed call's text, error kind and error data.
 struct Failure {
@@ -18,13 +20,13 @@ struct Failure {
 
 async fn call_failure(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Failure {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("{name} should fail inside its result, got {error}"));
-    assert!(result.is_error(), "{name} unexpectedly succeeded");
-    let meta = result.meta.clone().unwrap_or_default();
+    assert!(result.is_error, "{name} unexpectedly succeeded");
+    let meta = result.meta.clone();
     Failure {
-        text: result.first_text().unwrap_or_default().to_string(),
+        text: result.text_content().unwrap_or_default(),
         kind: meta
             .get("io.turbomcp/errorKind")
             .cloned()
@@ -37,14 +39,11 @@ async fn call_failure(server: &ObsidianMcpServer, name: &str, arguments: Value) 
 }
 
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
-    let result = server
-        .call_tool(name, arguments, &RequestContext::new())
-        .await
-        .expect("tool call");
+    let result = server.call(name, arguments).await.expect("tool call");
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "{name} failed: {:?}",
-        result.first_text()
+        result.text_content()
     );
     result.structured_content.expect("structured content")
 }
@@ -307,7 +306,7 @@ async fn an_existing_note_conflict_says_how_to_replace_it() {
 async fn a_stale_hash_on_a_git_vault_is_said_plainly() {
     let temp = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(temp.path(), &opts).unwrap();
     let tree = repo
         .find_tree(repo.index().unwrap().write_tree().unwrap())

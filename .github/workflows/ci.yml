@@ -89,10 +89,9 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
 
   # Ubuntu covers the fast, all-features, all-targets sweep above. Real users
-  # install on all three OSes, and `unix` is Unix-only by design, so this job
-  # exercises the actual install surface: default features everywhere, plus
-  # the cross-platform `full` bundle on Windows specifically (the OS the
-  # `unix` feature would break on if it ever leaked into a shared feature set).
+  # install on all three OSes, so this job exercises the actual install
+  # surface: default features everywhere, plus the `full` bundle on Windows,
+  # where the network transports differ most from the Unix runners.
   test-cross-platform:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -121,11 +120,7 @@ jobs:
       # The feature set the prebuilt release binaries use, so a platform break
       # in it (vector search on Windows, say) fails here and not at tag time.
       - name: Build release feature set
-        shell: bash
-        run: |
-          FEATURES=release
-          if [ "$RUNNER_OS" != "Windows" ]; then FEATURES=release,unix; fi
-          cargo build -p turbovault --locked --features "$FEATURES"
+        run: cargo build -p turbovault --locked --features release
 
   # The feature flags in the install docs (README, crates/turbovault/Cargo.toml)
   # are promises about what builds standalone. This job holds each one to that
@@ -150,7 +145,7 @@ jobs:
           - name: full
             args: --features full
           - name: release
-            args: --features release,unix
+            args: --features release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -254,12 +249,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.90.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.95.0
         with:
-          toolchain: "1.90.0"
-      # The crates build on 1.90; the test suite needs a newer toolchain
-      # (serial_test 4 wants 1.93.1), so this checks the libraries and
-      # binaries, every feature on, against the lockfile users get.
+          toolchain: "1.95.0"
+      # The crates build on 1.95, the rust-version TurboMCP 4 needs. This
+      # checks the libraries and binaries, every feature on, against the
+      # lockfile users get.
       - run: cargo check --workspace --all-features --locked
 
   # What the next release's version bump has to be, against the latest

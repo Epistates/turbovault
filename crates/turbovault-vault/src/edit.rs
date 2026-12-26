@@ -859,7 +859,7 @@ fn count_exact(content: &str, search: &str, budget: &mut Budget) -> (usize, bool
     let mut count = 0;
     let mut from = 0;
     while let Some(pos) = content[from..].find(search) {
-        if !budget.spend(search.len() + pos) {
+        if !budget.spend(search.len()) {
             return (count.max(1), true);
         }
         count += 1;

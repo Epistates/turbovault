@@ -274,16 +274,19 @@ impl MultiVaultManager {
         Ok(infos)
     }
 
-    /// Get effective settings for a vault (inherited + overridden)
+    /// Get effective settings for a vault (server defaults + per-vault overrides)
     pub async fn get_effective_vault_settings(&self, vault_name: &str) -> Result<VaultConfig> {
         let vault_config = self.get_vault_config(vault_name).await?;
-
-        // Start with server defaults
-        let effective = vault_config.clone();
-
-        // Apply vault-specific overrides
-        // (VaultConfig already contains the overrides, so we just return it)
-
+        let mut effective = vault_config.clone();
+        if effective.max_file_size.is_none() {
+            effective.max_file_size = Some(self.config.max_file_size);
+        }
+        if effective.allowed_extensions.is_none() {
+            effective.allowed_extensions = Some(self.config.allowed_extensions.clone());
+        }
+        if effective.excluded_paths.is_none() {
+            effective.excluded_paths = Some(self.config.excluded_paths.clone());
+        }
         Ok(effective)
     }
 
@@ -299,6 +302,7 @@ impl MultiVaultManager {
 
     /// Get the active vault config
     pub async fn get_active_vault_config(&self) -> Result<VaultConfig> {
+        let vaults = self.vaults.read().await;
         let active_name = self.default_vault.read().await.clone();
         if active_name.is_empty() {
             return Err(Error::not_found(
@@ -306,7 +310,10 @@ impl MultiVaultManager {
                     .to_string(),
             ));
         }
-        self.get_vault_config(&active_name).await
+        vaults
+            .get(&active_name)
+            .cloned()
+            .ok_or_else(|| Error::not_found(format!("Vault '{}' not found", active_name)))
     }
 }
 

@@ -18,8 +18,6 @@ documentation = "https://docs.rs/turbovault-batch"
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-[dev-dependencies]
-tempfile = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true

@@ -5,7 +5,37 @@ All notable changes to TurboVault will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [6.0.0] - 2026-12-26
+
+6.0 moves TurboVault to stable TurboMCP 4.0.0 (serving stateless MCP 2026-07-28 alongside 2025-11-25 and 2025-06-18), delivers a first-class multi-flavor Markdown AST with `MarkdownDialect`, hardens all 14 workspace crates from an end-to-end audit, upgrades dependencies (`git2 0.22`, `tokio 1.55`, `uuid 1.30`, `thiserror 2.0.24`, `toml_edit 0.25.22`, `jsonschema 0.67`), and removes the legacy TCP/Unix transports and Prometheus metrics port in favor of authenticated HTTP/WebSocket and OTLP. Every main workspace crate moves to `6.0.0`, `turbovault-plugin-api` moves to `0.2.0`, and `turbovault-vector` and `turbovault-plugin-vector` move to `0.3.0`. See [docs/migration/6.0.md](docs/migration/6.0.md) for the upgrade guide.
+
+### Added
+
+- **MCP 2026-07-28.** A client can call the server statelessly, one request per call, with no session to set up. When a call asks the user to confirm on this revision, it runs again from the top with the answer, and it stays on the vault it started on even if the active vault changed while the user was deciding.
+- **WebSocket authentication.** `--transport websocket` adds a `/ws` route to the HTTP endpoint, which still serves `/mcp`. Both take `--auth-mode`, rate limiting and the origin rules, so WebSocket can now listen beyond loopback with authentication.
+- **JWT audiences.** With `--auth-mode jwt`, a token issued for `--auth-audience` is accepted as well as one issued for `--auth-resource`.
+- **Multi-flavor Markdown AST & `MarkdownDialect`.** `turbovault-parser` adds `MarkdownDialect` (`CommonMark`, `Gfm`, `Obsidian`, `Pandoc`, `Extended`, `Custom(DialectFeatures)`) and `DialectFeatures`, JSON (`;;;`) frontmatter alongside YAML and TOML, HTML `<img>` parsing with dimensions, and first-class AST nodes for inline/display math, highlights (`==...==`), footnotes and inline footnotes (`[^id]`, `^[note]`), definition lists, superscript/subscript, callouts, and hard breaks.
+- **Fuzz targets.** Added `bases_expr` and `sql_guard` fuzz targets with seed corpora and extended `parse_note` and `frontmatter`, wired into `.github/workflows/scheduled.yml`.
+- **Typed `Unavailable` and `Timeout` errors.** `turbovault_core::Error` adds `Unavailable` and `Timeout` variants (categorized as `ErrorCategory::Unavailable` and mapped to `McpError::unavailable` / `McpError::timeout` for SQL worker capacity and timeout errors).
+
+### Changed
+
+- **Browser origins on HTTP.** Any HTTP or WebSocket request that carries an `Origin` header is refused with 403 unless that origin is in `--allowed-origins`, a page served from localhost included. On 2026-07-28 a single POST is a whole call, so a page's `fetch` could otherwise reach a tool. Clients that send no `Origin` (every non-browser client) are unaffected.
+- **Rate limiting** is a token bucket: a client may use its whole limit at once, and its allowance then refills evenly across the window.
+- **JWT signatures** must be ES256, RS256 or PS256, checked against the issuer's JWKS, which is refetched hourly. A token signed with a shared secret (HS256 and the like) is refused.
+- **Host header on loopback.** A server listening on loopback answers only requests whose `Host` is a loopback name, so a page can't reach it by DNS rebinding.
+- **Subscribing to a resource the server doesn't serve,** or that the client may not read, is accepted and never hears anything, where it used to be refused. The answer no longer says what exists.
+- **`hidden_tags` works.** Tools with a hidden tag are left out of `tools/list` and stay callable, as documented. It used to have no effect.
+- **Tool metadata.** A tool's tags are in `_meta["io.turbomcp/tags"]` (was `_meta.tags`). The duplicate `annotations.title` is gone; read the tool's `title`. Input schemas put enum types under `$defs` and refer to them, and drop the empty `allOf: [true]`.
+- **Plugin failures are tool results.** A plugin tool that fails, panics or is called with a bad `vault` returns a tool error result with `errorKind` in `_meta`, where some of those were protocol errors, so the model sees what went wrong.
+- **End-to-end audit hardening.** Hardened atomic writes, symlink rejection, bounded reads (including `MAX_PLUGIN_VALUE_BYTES` and `MAX_REPORT_ITEMS` on `get_notes_info`), build-slot drop guards on cancelled engine builds, plugin storage key validation (trailing-slash prefixes and Windows-reserved characters), `turbovault-plugin-vector` (`PROJECTION_VERSION = b"3"`, `note_path_digest` keys, `reconcile_lock`, stale-model snapshot discard), `SEARCH_INDEX_VERSION = 5`, SQL worker error mapping, and `git2 0.22` (`RUSTSEC-2026-0706`). Existing search and vector caches rebuild automatically.
+- **Rust API (breaking).** `turbovault` builds on stable TurboMCP 4.0.0: `ObsidianMcpServer::runtime` and `into_runtime` return a `turbomcp::Server` to serve, `ToolVisibilitySettings::apply_to_server` takes `&ObsidianMcpServer` and returns its `ServerBuilder`, and `resolve` and `ResolvedToolVisibility::install` replace `apply_to_layer` and `into_visibility_config`. `security::http_config` replaces `http_server_config` and `websocket_server_config`, and returns a `turbomcp::http::HttpConfig`. The minimum Rust version is 1.95.0. `turbovault-plugin-api` re-exports TurboMCP 4's neutral types (`Tool`, `CallToolResult`, `ReadResourceResult`, `GetPromptResult` and the rest) in place of `turbomcp_types`: build a tool with `Tool::new(name, input_schema)` and a JSON result with the new `json_result`. Markdown AST enums and structs in `turbovault-core` / `turbovault-parser` are `#[non_exhaustive]`.
+
+### Removed
+
+- **The TCP and Unix socket transports**, with the `tcp`, `unix` and `all-transports-unix` features, `--socket-path` and `TURBOVAULT_SOCKET_PATH`. `--transport tcp` or `unix` now stops with a message saying so. Use stdio for a local client, or HTTP for a network one. `full` and `all-transports` are now `http` and `websocket`, and the prebuilt binaries and the Docker image are built with `release` alone.
+- **`--metrics-port` and `TURBOVAULT_METRICS_PORT`**, removing the standalone Prometheus listener. Export traces and metrics over OTLP with `--otlp-endpoint` instead.
+- **`security::default_socket_path` and `warn_if_socket_dir_is_shared`.**
 
 ## [5.0.0] - 2026-12-14
 

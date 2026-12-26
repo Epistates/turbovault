@@ -75,13 +75,18 @@ impl PluginStorage {
 
     /// List keys beginning with `prefix`, sorted. An empty prefix lists all.
     pub async fn list(&self, vault: &str, prefix: &str) -> PluginResult<Vec<String>> {
-        // A prefix is a filter, not a key, so it may be empty and need not
-        // name an existing entry — but it must not be able to walk out of the
-        // plugin's namespace either.
+        // A prefix is a filter, not a key, so it may be empty or end with `/`
+        // (e.g. `"notes/"`) — but it must not climb out of the plugin's namespace.
         let prefix = if prefix.is_empty() {
             String::new()
         } else {
-            validate_key(prefix)?
+            let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+            let validated = validate_key(trimmed)?;
+            if prefix.ends_with('/') {
+                format!("{validated}/")
+            } else {
+                validated
+            }
         };
         self.store.list(vault, &prefix).await
     }
@@ -113,10 +118,12 @@ pub(crate) fn validate_key(key: &str) -> PluginResult<String> {
                 "storage key {key:?} must not contain empty or relative segments"
             )));
         }
-        if segment
-            .chars()
-            .any(|character| character == '\\' || character == '\0' || character.is_control())
-        {
+        if segment.chars().any(|character| {
+            matches!(
+                character,
+                '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+            ) || character.is_control()
+        }) {
             return Err(PluginError::invalid_input(format!(
                 "storage key {key:?} contains an unsupported character"
             )));

@@ -22,7 +22,7 @@ COPY crates ./crates
 # The lockfile is authoritative; a build that would change it fails.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
-    cargo build --release --locked --package turbovault --features release,unix \
+    cargo build --release --locked --package turbovault --features release \
     && cp target/release/turbovault /usr/local/bin/turbovault
 
 # Stage 2: Runtime

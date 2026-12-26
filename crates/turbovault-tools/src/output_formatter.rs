@@ -1,10 +1,10 @@
-//! The output format the server logs in on HTTP, WebSocket and TCP
+//! The output format the server logs in on HTTP and WebSocket
 //! transports. STDIO always logs JSON, since stdout is the MCP channel.
 
 use std::fmt;
 use std::str::FromStr;
 
-/// Output format preference for HTTP/WebSocket/TCP transports
+/// Output format preference for the HTTP and WebSocket transports
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputFormat {
     /// JSON format (default, also required for STDIO transport)

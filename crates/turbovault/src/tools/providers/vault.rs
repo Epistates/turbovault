@@ -75,7 +75,7 @@ impl VaultProvider {
     #[tool(
         description = "Register a vault folder with the server and index it so it's ready to use. With `create: true`, create the folder first, optionally from a starter `template`. Optional write_backend selects the write path: 'direct' (default) or 'git'. Optional backend_opts holds that backend's settings; 'direct' has none, 'git' accepts branch, author {name, email}, merge_strategy ('merge-commit' or 'fast-forward'), include_ignored, require_commit_message. Passing backend_opts with write_backend 'direct' is an error. The server may only allow vaults inside certain folders (allowed_vault_roots), and asks the user to confirm when the client supports it.",
         title = "Add Vault",
-        tags = ["write", "admin"],
+        tags("write", "admin"),
         read_only = false,
         destructive = false,
         idempotent = false,
@@ -111,8 +111,8 @@ impl VaultProvider {
             "Settings for the `git` backend: `branch`, `author` {name, email}, `merge_strategy` (`merge-commit` or `fast-forward`), `include_ignored`, `require_commit_message`."
         )]
         backend_opts: Option<HashMap<String, serde_json::Value>>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let create = create.unwrap_or(false);
         if template.is_some() && !create {
             return Err(McpError::invalid_params(
@@ -189,14 +189,14 @@ impl VaultProvider {
         StandardResponse::new(name.clone(), "add_vault", vault_info)
             .with_next_step("set_active_vault")
             .with_next_step("list_vaults")
-            .to_json()
+            .to_output()
     }
 
     /// Remove a vault from registration
     #[tool(
         description = "Unregister a vault from the server. Its files are left untouched. Removing the active vault makes another registered vault active, and the result says which.",
         title = "Remove Vault",
-        tags = ["write", "admin"],
+        tags("write", "admin"),
         read_only = false,
         destructive = false,
         idempotent = true,
@@ -206,15 +206,15 @@ impl VaultProvider {
     async fn remove_vault(
         &self,
         #[description("Name of the vault to unregister, as list_vaults shows it.")] name: String,
-    ) -> McpResult<serde_json::Value> {
-        self.remove_vault_with_cleanup(&name).await
+    ) -> McpResult<ToolOutput> {
+        self.remove_vault_with_cleanup(&name).await.map(ToolOutput)
     }
 
     /// List the registered vaults
     #[tool(
         description = "List the vaults registered with the server: each one's name, path, write backend and whether it's the active vault, plus the active vault's name. Any vault-scoped tool takes `vault` to run against one of these without changing the active vault, so concurrent sessions can each work on their own. Give `name` to also get that vault's full configuration (write backend settings, excluded paths and limits).",
         title = "List Vaults",
-        tags = ["read", "admin"],
+        tags("read", "admin"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -227,7 +227,7 @@ impl VaultProvider {
             "Name of one vault to include the full configuration of. Omit for the list alone."
         )]
         name: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let tools = self.lifecycle_tools();
         let vaults = tools.list_vaults().await.map_err(to_mcp_error)?;
         let active_vault = tools
@@ -259,14 +259,14 @@ impl VaultProvider {
             },
         )
         .with_count(count)
-        .to_json()
+        .to_output()
     }
 
     /// Set the active vault
     #[tool(
         description = "Make a registered vault the active one: the vault every tool works on when a call names no `vault`.",
         title = "Set Active Vault",
-        tags = ["write", "admin"],
+        tags("write", "admin"),
         read_only = false,
         destructive = false,
         idempotent = true,
@@ -276,7 +276,7 @@ impl VaultProvider {
     async fn set_active_vault(
         &self,
         #[description("Name of the vault to make active, as list_vaults shows it.")] name: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let tools = self.lifecycle_tools();
         tools.set_active_vault(&name).await.map_err(to_mcp_error)?;
 
@@ -296,7 +296,7 @@ impl VaultProvider {
             // Not a fatal error - continue anyway
         }
 
-        response.to_json()
+        response.to_output()
     }
 }
 

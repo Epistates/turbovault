@@ -358,9 +358,13 @@ fn resolve_with(
                 return None;
             }
             let folder = canonicalize(folder).ok().and_then(inside)?;
-            let is_link = std::fs::symlink_metadata(&addressed)
-                .is_ok_and(|metadata| metadata.file_type().is_symlink());
-            (!is_link).then(|| folder.join(name))
+            match std::fs::symlink_metadata(&addressed) {
+                Ok(metadata) if !metadata.file_type().is_symlink() => Some(folder.join(name)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Some(folder.join(name))
+                }
+                _ => None,
+            }
         })
         .ok_or_else(|| Error::path_traversal(path))?;
 
@@ -378,14 +382,15 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir | Component::Prefix(_))
-                ) {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
                     out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    out.push(Component::ParentDir);
+                }
+            },
             other => out.push(other),
         }
     }

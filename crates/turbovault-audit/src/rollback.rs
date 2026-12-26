@@ -426,6 +426,22 @@ impl RollbackEngine {
         let plan = self.plan(operation_id, vault_path, force).await?;
         let file_path =
             PathValidator::validate_path_in_vault(vault_path, Path::new(&plan.entry.path))?;
+        let rel = Path::new(&plan.entry.path);
+        if rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(name)
+                    if matches!(
+                        name.to_string_lossy().to_ascii_lowercase().as_str(),
+                        ".git" | ".obsidian" | ".turbovault" | "node_modules"
+                    )
+            )
+        }) {
+            return Err(Error::validation_error(format!(
+                "refusing to roll back protected path '{}'",
+                plan.entry.path
+            )));
+        }
 
         match &plan.restore {
             None if plan.current.is_none() => {}
@@ -610,6 +626,20 @@ fn moved_to(entry: &AuditEntry) -> Option<&str> {
 /// refuses one that leads outside, and the file it resolves to is read
 /// without following anything further.
 async fn read_in_vault(vault_path: &Path, path: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    if Path::new(path).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(name)
+                if matches!(
+                    name.to_string_lossy().to_ascii_lowercase().as_str(),
+                    ".git" | ".obsidian" | ".turbovault" | "node_modules"
+                )
+        )
+    }) {
+        return Err(Error::validation_error(format!(
+            "refusing to read protected path '{path}' during rollback"
+        )));
+    }
     let real_root = PathValidator::real_root(vault_path)?;
     let resolved = PathValidator::resolve_in_vault_at(vault_path, &real_root, Path::new(path))?;
     let real = real_root.join(resolved.real_relative);

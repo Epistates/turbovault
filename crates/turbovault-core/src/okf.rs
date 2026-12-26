@@ -139,7 +139,15 @@ impl Frontmatter {
     /// A check made before an agent rewrote the concept says nothing about
     /// the text that is there now.
     pub fn okf_trust_tier(&self) -> TrustTier {
-        let changed = self.okf_timestamp().as_deref().and_then(parse_timestamp);
+        // A malformed `generated.at` cannot prove any verification is newer
+        // than the content change, so fail closed to Unverified.
+        let changed = match self.okf_timestamp() {
+            None => None,
+            Some(raw) => match parse_timestamp(&raw) {
+                Some(ts) => Some(ts),
+                None => return TrustTier::Unverified,
+            },
+        };
         let mut tier = TrustTier::Unverified;
         for event in self.okf_verified() {
             let Some(checked) = parse_timestamp(&event.at) else {
@@ -159,11 +167,15 @@ impl Frontmatter {
     /// Where the concept is in its life (`status`, §5.4). Absent means
     /// [`Status::Stable`].
     pub fn okf_status(&self) -> Status {
-        match self.okf_str_field("status").as_deref() {
+        match self
+            .okf_str_field("status")
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
             None | Some("stable") => Status::Stable,
             Some("draft") => Status::Draft,
             Some("deprecated") => Status::Deprecated,
-            Some(other) => Status::Other(other.to_string()),
+            Some(_) => Status::Other(self.okf_str_field("status").unwrap_or_default()),
         }
     }
 
@@ -402,7 +414,11 @@ pub fn concept_id(bundle_root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(bundle_root).unwrap_or(path);
     let s = crate::utils::path_to_slash(rel);
     let s = s.trim_start_matches('/');
-    s.strip_suffix(".md").unwrap_or(s).to_string()
+    if s.len() >= 3 && s[s.len() - 3..].eq_ignore_ascii_case(".md") {
+        s[..s.len() - 3].to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 /// A link path with the characters a link target reads as its own syntax
@@ -495,14 +511,16 @@ pub fn normalize_link_target(target: &str) -> Option<Vec<String>> {
     }
     let path_part = unescape_link_path(path_part);
 
-    let parts: Vec<String> = path_part
+    let mut parts: Vec<String> = path_part
         .split(['/', '\\'])
         .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
-        .map(|seg| {
-            let folded = crate::fold_link_name(seg);
-            folded.strip_suffix(".md").unwrap_or(&folded).to_string()
-        })
+        .map(crate::fold_link_name)
         .collect();
+    if let Some(last) = parts.last_mut()
+        && let Some(stripped) = last.strip_suffix(".md")
+    {
+        *last = stripped.to_string();
+    }
 
     if parts.is_empty() { None } else { Some(parts) }
 }

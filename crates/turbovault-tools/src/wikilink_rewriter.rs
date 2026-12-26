@@ -460,6 +460,14 @@ fn repath(
                 replacement =
                     Quoting::at(&content[b.content.clone()], range.start - b.content.start)
                         .escape(replacement);
+            } else if b.format == FrontmatterFormat::Json {
+                let scalars = turbovault_parser::json_string_ranges(content);
+                let index = scalars.partition_point(|s| s.end <= range.start);
+                scalars
+                    .get(index)
+                    .filter(|s| s.contains(&range.start) && s.end >= range.end)
+                    .ok_or_else(unsafe_edit)?;
+                replacement = Quoting::Double.escape(replacement);
             } else {
                 let scalars =
                     toml.get_or_insert_with(|| turbovault_parser::toml_string_ranges(content));
@@ -511,6 +519,9 @@ fn repath(
                     turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(text).ok()
                 }
                 FrontmatterFormat::Toml => turbovault_parser::parse_frontmatter_toml(text)
+                    .ok()
+                    .map(serde_json::Value::Object),
+                FrontmatterFormat::Json => turbovault_parser::parse_frontmatter_json(text)
                     .ok()
                     .map(serde_json::Value::Object),
                 _ => None,

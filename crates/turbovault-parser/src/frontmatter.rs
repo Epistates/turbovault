@@ -268,6 +268,112 @@ pub enum FrontmatterFormat {
     Yaml,
     /// TOML between `+++` fences, as Hugo and Zola write it.
     Toml,
+    /// JSON between `;;;` fences, as Hugo supports.
+    Json,
+}
+
+/// Parse a JSON front matter block (the text between `;;;` fences) under the
+/// same byte, depth, and value limits as [`parse_frontmatter_yaml`].
+pub fn parse_frontmatter_json(
+    json: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if json.len() > MAX_FRONTMATTER_BYTES {
+        return Err(format!(
+            "frontmatter is {} bytes, over the {MAX_FRONTMATTER_BYTES}-byte limit",
+            json.len()
+        ));
+    }
+    let depth = flow_depth(json);
+    if depth > MAX_FRONTMATTER_DEPTH {
+        return Err(format!(
+            "frontmatter nests {depth} levels deep, over the limit of {MAX_FRONTMATTER_DEPTH}"
+        ));
+    }
+    let mut counted = 0;
+    let mut bytes = 0;
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    ValueCount {
+        counted: &mut counted,
+        bytes: &mut bytes,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|e| e.to_string())?;
+    deserializer.end().map_err(|e| e.to_string())?;
+    match serde_json::from_str::<serde_json::Value>(json).map_err(|e| e.to_string())? {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err("JSON frontmatter must be a JSON object".into()),
+    }
+}
+
+/// Byte spans of JSON string *values* (excluding object keys and surrounding
+/// quotes) in the original note.
+pub fn json_string_ranges(source: &str) -> Vec<Range<usize>> {
+    let Some(block) = frontmatter_block(source) else {
+        return Vec::new();
+    };
+    if block.format != FrontmatterFormat::Json || block.content.len() > MAX_FRONTMATTER_BYTES {
+        return Vec::new();
+    }
+    let text = &source[block.content.clone()];
+    if parse_frontmatter_json(text).is_err() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut ranges = Vec::new();
+    // Track whether we're expecting an object key at each container level.
+    // `Some(true)` = inside object expecting key, `Some(false)` = expecting value, `None` = array.
+    let mut stack: Vec<Option<bool>> = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                stack.push(Some(true));
+                i += 1;
+            }
+            b'[' => {
+                stack.push(None);
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b',' => {
+                if let Some(Some(expecting_key)) = stack.last_mut() {
+                    *expecting_key = true;
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(Some(expecting_key)) = stack.last_mut() {
+                    *expecting_key = false;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i.min(bytes.len());
+                if stack.last().copied().flatten() != Some(true) {
+                    ranges.push(block.content.start + start..block.content.start + end);
+                }
+                i = i.saturating_add(1);
+            }
+            _ => i += 1,
+        }
+    }
+    ranges
 }
 
 /// The front matter block that opens a document. See [`frontmatter_block`].
@@ -326,6 +432,7 @@ pub fn frontmatter_block(content: &str) -> Option<FrontmatterBlock> {
     let (format, fence) = match bytes.get(start)? {
         b'-' => (FrontmatterFormat::Yaml, b'-'),
         b'+' => (FrontmatterFormat::Toml, b'+'),
+        b';' => (FrontmatterFormat::Json, b';'),
         _ => return None,
     };
     let opening = fence_line(bytes, start, fence)?;
@@ -471,10 +578,15 @@ pub fn toml_string_ranges(source: &str) -> Vec<Range<usize>> {
 /// Frontmatter bytes where a link cannot start. The YAML fallback also
 /// accepts unquoted wiki syntax used in existing vaults.
 pub(crate) fn property_exclusions(text: &str, format: FrontmatterFormat) -> Vec<Range<usize>> {
-    if format == FrontmatterFormat::Toml {
+    if matches!(format, FrontmatterFormat::Toml | FrontmatterFormat::Json) {
         let mut start = 0;
         let mut excluded = Vec::new();
-        for span in toml_string_ranges(text) {
+        let spans = match format {
+            FrontmatterFormat::Toml => toml_string_ranges(text),
+            FrontmatterFormat::Json => json_string_ranges(text),
+            FrontmatterFormat::Yaml => unreachable!(),
+        };
+        for span in spans {
             excluded.push(start..span.start);
             start = span.end;
         }

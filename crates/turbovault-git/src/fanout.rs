@@ -146,13 +146,25 @@ fn cleanup_inner(
     let repo = main.git();
     let mut first_err: Option<Error> = None;
 
-    // (a) Remove the worktree's working-tree directory. Ignore NotFound (the
-    // dir may already be gone, e.g. if the caller cleaned it up).
-    match std::fs::remove_dir_all(worktree_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            first_err.get_or_insert(e.into());
+    // Verify worktree registration before removing any directory on disk so a
+    // caller-supplied path can never delete an unrelated directory.
+    let registered_match = repo.find_worktree(worktree_name).ok().is_some_and(|wt| {
+        match (
+            std::fs::canonicalize(wt.path()),
+            std::fs::canonicalize(worktree_path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    });
+
+    if registered_match {
+        match std::fs::remove_dir_all(worktree_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                first_err.get_or_insert(e.into());
+            }
         }
     }
     // (b) Prune the .git/worktrees/<name>/ metadata.
@@ -239,11 +251,20 @@ impl VaultRepo {
         let wip_branch_obj = self.git().branch(&wip_branch, &parent_commit, false)?;
         let wip_ref = wip_branch_obj.into_reference();
 
-        // Create the git worktree on the wip branch.
+        // Create the git worktree on the wip branch; delete the branch if creating
+        // the worktree fails so we don't leak orphan `wip/<id>` branches.
         let mut opts = git2::WorktreeAddOptions::new();
         opts.reference(Some(&wip_ref));
-        self.git()
-            .worktree(&worktree_name, worktree_path, Some(&opts))?;
+        if let Err(err) = self
+            .git()
+            .worktree(&worktree_name, worktree_path, Some(&opts))
+        {
+            drop(wip_ref);
+            if let Ok(mut b) = self.git().find_branch(&wip_branch, git2::BranchType::Local) {
+                let _ = b.delete();
+            }
+            return Err(err.into());
+        }
 
         Ok(FanoutInfo {
             wip_branch,
@@ -464,6 +485,13 @@ fn merge_inner(
 /// written yet, so a failure there is finished by the next write or start.
 /// Call under main's commit lock.
 fn land(main: &VaultRepo, info: &FanoutInfo, main_tip_before: Oid, new_tip: Oid) -> Result<()> {
+    let current_ref = main.head_ref()?;
+    if current_ref != info.main_branch {
+        return Err(Error::other(format!(
+            "HEAD moved from {} to {} during fanout; refusing to land",
+            info.main_branch, current_ref
+        )));
+    }
     let changed = main.paths_changed_between(main_tip_before, new_tip)?;
     main.ensure_worktree_matches_commit(Some(main_tip_before), &changed)?;
     main.mark_resync(Some(main_tip_before), &changed)?;
@@ -476,12 +504,26 @@ fn land(main: &VaultRepo, info: &FanoutInfo, main_tip_before: Oid, new_tip: Oid)
         return Err(error);
     }
     if let Err(error) = main.materialize(new_tip, &changed) {
-        return Err(Error::other(format!(
-            "the fanout merged as {new_tip}, but writing it to the working tree failed: \
-             {error}. It will be written out before the next write"
-        )));
+        return Err(Error::Committed {
+            commit: new_tip,
+            reason: format!(
+                "the fanout merged as {new_tip}, but writing it to the working tree failed: \
+                 {error}. It will be written out before the next write"
+            ),
+        });
     }
-    main.clear_resync_marker()
+    if let Err(error) = main.clear_resync_marker() {
+        return Err(Error::Committed {
+            commit: new_tip,
+            reason: format!(
+                "the fanout merged as {new_tip}, but clearing the resync marker failed: {error}"
+            ),
+        });
+    }
+    if let Some(hook) = &main.commit_hook {
+        hook(Some(main_tip_before), new_tip);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -499,7 +541,7 @@ mod tests {
         // its parent so it survives until both are dropped.
         let scratch_parent = TempDir::new().unwrap();
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         Repository::init_opts(main_dir.path(), &opts).unwrap();
         let vr = VaultRepo::open(main_dir.path()).unwrap();
         vr.commit_changeset(&ChangePlan::new("seed").create("seed.md", "S"))

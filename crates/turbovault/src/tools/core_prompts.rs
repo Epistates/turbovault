@@ -5,7 +5,12 @@
 //! do with what they return. It does no work itself: the agent runs the
 //! tools, so it sees every result and can stop or adjust along the way.
 
-use serde_json::Value;
+use std::collections::BTreeMap;
+
+use turbomcp::neutral::{
+    CompleteParams, CompleteResult, CompletionReference, GetPromptResult, Prompt, PromptArgument,
+    PromptMessage,
+};
 use turbomcp::prelude::*;
 
 /// Values `period` takes in `review_period`.
@@ -14,9 +19,34 @@ pub(crate) const PERIODS: &[&str] = &["daily", "weekly", "monthly"];
 /// Values `focus` takes in `triage_vault`.
 pub(crate) const FOCUSES: &[&str] = &["all", "links", "orphans", "structure"];
 
+/// A prompt named `name` that does what `description` says.
+fn prompt(name: &str, description: &str) -> Prompt {
+    Prompt::new(name).with_description(description)
+}
+
+/// The prompt arguments a workflow prompt takes, optional or required.
+trait Arguments {
+    fn with_optional_arg(self, name: &str, description: &str) -> Self;
+    fn with_required_arg(self, name: &str, description: &str) -> Self;
+}
+
+impl Arguments for Prompt {
+    fn with_optional_arg(self, name: &str, description: &str) -> Self {
+        self.with_argument(PromptArgument::new(name).with_description(description))
+    }
+
+    fn with_required_arg(self, name: &str, description: &str) -> Self {
+        self.with_argument(
+            PromptArgument::new(name)
+                .with_description(description)
+                .with_required(true),
+        )
+    }
+}
+
 /// Every workflow prompt the vault offers.
 pub(crate) fn prompts() -> Vec<Prompt> {
-    let mut triage = Prompt::new(
+    let mut triage = prompt(
         "triage_vault",
         "Survey the vault's health and propose the most valuable fixes: broken links, \
          orphaned and dead-end notes, and structure.",
@@ -27,7 +57,7 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     triage.title = Some("Triage the vault".to_string());
 
-    let mut repair = Prompt::new(
+    let mut repair = prompt(
         "repair_broken_links",
         "Find links that point to notes that don't exist and fix each one: repoint it to the \
          note that was meant, or create the missing note when it should exist.",
@@ -39,7 +69,7 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     repair.title = Some("Repair broken links".to_string());
 
-    let mut review = Prompt::new(
+    let mut review = prompt(
         "review_period",
         "Review what changed in the vault over a period and write up what moved forward, \
          what is stale and what needs attention.",
@@ -51,7 +81,7 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     review.title = Some("Review a period".to_string());
 
-    let mut summarize = Prompt::new(
+    let mut summarize = prompt(
         "summarize_note",
         "Summarize a note in the context of the vault: what it says, what links to it and \
          what it links to.",
@@ -62,7 +92,7 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     summarize.title = Some("Summarize a note".to_string());
 
-    let mut ground = Prompt::new(
+    let mut ground = prompt(
         "ground_draft",
         "Check a draft against the vault: find the notes that support or contradict each \
          claim, cite them with wikilinks, and flag claims the vault has nothing on.",
@@ -74,7 +104,7 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     ground.title = Some("Ground a draft".to_string());
 
-    let mut ingest = Prompt::new(
+    let mut ingest = prompt(
         "ingest_source",
         "Work a source into the vault's knowledge base: summarize it, update every page it \
          touches, add the pages it calls for, and record it in the index and the log.",
@@ -89,7 +119,7 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     ingest.title = Some("Ingest a source".to_string());
 
-    let mut ask = Prompt::new(
+    let mut ask = prompt(
         "ask_vault",
         "Answer a question from the vault's pages, citing each one, and file the answer back \
          as a page when it is worth keeping.",
@@ -102,14 +132,14 @@ pub(crate) fn prompts() -> Vec<Prompt> {
     );
     ask.title = Some("Answer from the vault".to_string());
 
-    let mut lint = Prompt::new(
+    let mut lint = prompt(
         "lint_vault",
         "Health-check the vault's knowledge base: fix what is mechanical, and report \
          contradictions, stale claims, missing pages and what to look into next.",
     );
     lint.title = Some("Lint the vault".to_string());
 
-    let mut start = Prompt::new(
+    let mut start = prompt(
         "start_knowledge_base",
         "Set a vault up as a knowledge base an agent maintains: a folder of sources kept as \
          they were captured, pages written from them, an index, a log and a conventions note.",
@@ -142,12 +172,11 @@ pub(crate) fn is_core_prompt(name: &str) -> bool {
 }
 
 /// Build the prompt `name` with `arguments`.
-pub(crate) fn get(name: &str, arguments: Option<&Value>) -> McpResult<PromptResult> {
+pub(crate) fn get(name: &str, arguments: &BTreeMap<String, String>) -> McpResult<GetPromptResult> {
     let argument = |key: &str| -> Option<String> {
         arguments
-            .and_then(|arguments| arguments.get(key))
-            .and_then(Value::as_str)
-            .map(str::trim)
+            .get(key)
+            .map(|value| value.trim())
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
@@ -412,9 +441,9 @@ pub(crate) fn get(name: &str, arguments: Option<&Value>) -> McpResult<PromptResu
                 ),
             )
         }
-        _ => return Err(McpError::prompt_not_found(name)),
+        _ => return Err(McpError::invalid_params(format!("unknown prompt: {name}"))),
     };
-    Ok(PromptResult::user(text).with_description(description))
+    Ok(GetPromptResult::new(vec![PromptMessage::user_text(text)]).with_description(description))
 }
 
 /// The most values one completion answer carries (the spec's limit).
@@ -437,34 +466,25 @@ fn complete_from(values: &[&str], prefix: &str) -> (Vec<String>, usize) {
 }
 
 /// A `completion/complete` result.
-fn completion((values, total): (Vec<String>, usize)) -> Value {
-    serde_json::json!({
-        "completion": {
-            "hasMore": total > values.len(),
-            "total": total,
-            "values": values,
-        }
-    })
+fn completion((values, total): (Vec<String>, usize)) -> CompleteResult {
+    let has_more = total > values.len();
+    CompleteResult::new(values)
+        .with_total(u32::try_from(total).unwrap_or(u32::MAX))
+        .with_has_more(has_more)
 }
 
 impl super::CoreToolHandler {
     /// Complete an argument of one of the vault's own prompts or of the note
     /// resource template. `None` when the reference is someone else's (a
     /// plugin's), so the caller can route it on.
-    pub(super) async fn complete_core(&self, params: &Value) -> Option<McpResult<Value>> {
-        let reference = params.get("ref")?;
-        let argument = params.get("argument");
-        let name = argument
-            .and_then(|argument| argument.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let value = argument
-            .and_then(|argument| argument.get("value"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        match reference.get("type").and_then(Value::as_str)? {
-            "ref/prompt" => {
-                let prompt = reference.get("name").and_then(Value::as_str)?;
+    pub(super) async fn complete_core(
+        &self,
+        params: &CompleteParams,
+    ) -> Option<McpResult<CompleteResult>> {
+        let name = params.argument.name.as_str();
+        let value = params.argument.value.as_str();
+        match &params.reference {
+            CompletionReference::Prompt { name: prompt, .. } => {
                 if !is_core_prompt(prompt) {
                     return None;
                 }
@@ -472,18 +492,12 @@ impl super::CoreToolHandler {
                     self.complete_prompt_argument(name, value).await,
                 )))
             }
-            "ref/resource" => {
-                let uri = reference.get("uri").and_then(Value::as_str)?;
+            CompletionReference::ResourceTemplate { uri, .. } => {
                 if uri != super::note_resources::NOTE_URI_TEMPLATE || !self.serves_note_resources()
                 {
                     return None;
                 }
-                let vault = params
-                    .get("context")
-                    .and_then(|context| context.get("arguments"))
-                    .and_then(|arguments| arguments.get("vault"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let vault = params.context_arguments.get("vault").cloned();
                 Some(Ok(completion(
                     self.complete_note_variable(name, value, vault).await,
                 )))
@@ -557,28 +571,36 @@ impl super::CoreToolHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    /// `arguments`, a JSON object of strings, as prompt arguments.
+    fn args(arguments: Value) -> BTreeMap<String, String> {
+        serde_json::from_value(arguments).unwrap()
+    }
+
+    /// The text of a prompt's first message.
+    fn first_text(result: &GetPromptResult) -> String {
+        match &result.messages[0].content {
+            turbomcp::neutral::Content::Text { text, .. } => text.clone(),
+            other => panic!("not text: {other:?}"),
+        }
+    }
 
     #[test]
     fn every_prompt_builds_and_names_only_real_arguments() {
         for prompt in prompts() {
             assert!(is_core_prompt(&prompt.name), "{}", prompt.name);
             assert!(prompt.title.is_some(), "{}", prompt.name);
-            let mut arguments = serde_json::Map::new();
-            for argument in prompt.arguments.unwrap_or_default() {
+            let mut arguments = BTreeMap::new();
+            for argument in prompt.arguments {
                 let value = match argument.name.as_str() {
                     "period" => "weekly",
                     "focus" => "links",
                     _ => "projects/Plan.md",
                 };
-                arguments.insert(argument.name, json!(value));
+                arguments.insert(argument.name, value.to_string());
             }
-            let result = get(&prompt.name, Some(&Value::Object(arguments))).unwrap();
-            let text = result.messages[0]
-                .content
-                .as_text()
-                .unwrap_or_default()
-                .to_string();
+            let text = first_text(&get(&prompt.name, &arguments).unwrap());
             assert!(!text.is_empty(), "{}", prompt.name);
             assert!(!text.contains('\u{2014}'), "{}: no em-dashes", prompt.name);
         }
@@ -586,22 +608,18 @@ mod tests {
 
     #[test]
     fn missing_and_invalid_arguments_are_invalid_params() {
-        assert!(get("summarize_note", None).is_err());
-        assert!(get("review_period", Some(&json!({"period": "hourly"}))).is_err());
-        assert!(get("triage_vault", None).is_ok());
-        assert!(get("nope", None).is_err());
-        assert!(get("ingest_source", None).is_err());
-        assert!(get("ask_vault", None).is_err());
-        assert!(get("lint_vault", None).is_ok());
-        assert!(get("start_knowledge_base", None).is_ok());
+        assert!(get("summarize_note", &BTreeMap::new()).is_err());
+        assert!(get("review_period", &args(json!({"period": "hourly"}))).is_err());
+        assert!(get("triage_vault", &BTreeMap::new()).is_ok());
+        assert!(get("nope", &BTreeMap::new()).is_err());
+        assert!(get("ingest_source", &BTreeMap::new()).is_err());
+        assert!(get("ask_vault", &BTreeMap::new()).is_err());
+        assert!(get("lint_vault", &BTreeMap::new()).is_ok());
+        assert!(get("start_knowledge_base", &BTreeMap::new()).is_ok());
     }
 
     fn text_of(name: &str, arguments: Value) -> String {
-        get(name, Some(&arguments)).unwrap().messages[0]
-            .content
-            .as_text()
-            .unwrap_or_default()
-            .to_string()
+        first_text(&get(name, &args(arguments)).unwrap())
     }
 
     #[test]

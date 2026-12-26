@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use winnow::{
     ModalResult, Parser,
-    ascii::space0,
+    ascii::{space0, space1},
     combinator::alt,
     error::{ContextError, ErrMode},
     token::{literal, one_of, take_while},
@@ -185,7 +185,7 @@ pub fn parse_task_content(content: &str) -> ParsedTaskMetadata {
 fn parse_checkbox(input: &mut &str) -> ModalResult<char> {
     let _ = space0.parse_next(input)?;
     let _ = one_of(['-', '*', '+']).parse_next(input)?;
-    let _ = space0.parse_next(input)?;
+    let _ = space1.parse_next(input)?;
     let _ = literal("[").parse_next(input)?;
     // Any one character is a status: ` `, `x`, `/` and `-` are the Tasks
     // plugin's own, and themes and the plugin's custom statuses use others.
@@ -193,7 +193,9 @@ fn parse_checkbox(input: &mut &str) -> ModalResult<char> {
         .verify(|c: &char| !matches!(c, ']' | '\n' | '\r'))
         .parse_next(input)?;
     let _ = literal("]").parse_next(input)?;
-    let _ = space0.parse_next(input)?;
+    if !input.is_empty() {
+        let _ = space1.parse_next(input)?;
+    }
     Ok(status)
 }
 
@@ -260,7 +262,7 @@ fn is_pure_metadata(content: &str, start: usize, fails: &mut HashSet<(usize, boo
         visited.push(item);
 
         match parse_one_metadata_item(&mut input) {
-            Ok(item) => {
+            Ok((item, _)) => {
                 seen_item = true;
                 if item.priority.is_some() {
                     if seen_priority {
@@ -292,7 +294,7 @@ fn parse_metadata_section(meta_str: &str) -> ParsedTaskMetadata {
         }
 
         match parse_one_metadata_item(&mut input) {
-            Ok(item) => merge_metadata(&mut result, item),
+            Ok((item, clears_priority)) => merge_metadata(&mut result, item, clears_priority),
             Err(_) => break,
         }
     }
@@ -311,17 +313,19 @@ fn consume_metadata_separator(input: &mut &str) -> ModalResult<()> {
     Ok(())
 }
 
-fn parse_one_metadata_item(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
+/// Returns `(parsed_item, clears_priority)` so `[priority:: normal]` or
+/// `[priority:: none]` clears an earlier emoji priority.
+fn parse_one_metadata_item(input: &mut &str) -> ModalResult<(ParsedTaskMetadata, bool)> {
     alt((
-        parse_emoji_date_field,
-        parse_recurrence_field,
-        parse_on_completion_field,
-        parse_id_field,
-        parse_depends_on_field,
+        parse_emoji_date_field.map(|m| (m, false)),
+        parse_recurrence_field.map(|m| (m, false)),
+        parse_on_completion_field.map(|m| (m, false)),
+        parse_id_field.map(|m| (m, false)),
+        parse_depends_on_field.map(|m| (m, false)),
         parse_dataview_field,
-        parse_priority_emoji,
-        parse_tag_field,
-        parse_block_ref_field,
+        parse_priority_emoji.map(|m| (m, false)),
+        parse_tag_field.map(|m| (m, false)),
+        parse_block_ref_field.map(|m| (m, false)),
     ))
     .parse_next(input)
 }
@@ -339,10 +343,13 @@ fn parse_emoji_date_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
     .find_map(|(symbols, key)| symbol(input, symbols).ok().map(|()| key))
     .ok_or_else(|| ErrMode::Backtrack(ContextError::new()))?;
     let _ = space0.parse_next(input)?;
-    let value: &str = take_while(1.., |c: char| !c.is_whitespace()).parse_next(input)?;
+    let raw: &str = take_while(1.., |c: char| !c.is_whitespace() && c != ',').parse_next(input)?;
+    if chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").is_err() {
+        return Err(ErrMode::Backtrack(ContextError::new()));
+    }
 
     let mut meta = ParsedTaskMetadata::default();
-    set_standard_field(&mut meta, key, value.trim());
+    set_standard_field(&mut meta, key, raw);
     Ok(meta)
 }
 
@@ -407,10 +414,30 @@ fn parse_id_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
 fn parse_depends_on_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
     symbol(input, DEPENDS_ON_EMOJI)?;
     let _ = space0.parse_next(input)?;
-    let value: &str = take_while(1.., |c: char| !c.is_whitespace()).parse_next(input)?;
+    let mut ids = Vec::new();
+    let first = parse_task_id(input)?;
+    ids.push(first.to_string());
+    loop {
+        let checkpoint = *input;
+        let _ = space0.parse_next(input)?;
+        if input.starts_with(',') {
+            let _ = literal(",").parse_next(input)?;
+            let _ = space0.parse_next(input)?;
+            match parse_task_id(input) {
+                Ok(id) => ids.push(id.to_string()),
+                Err(_) => {
+                    *input = checkpoint;
+                    break;
+                }
+            }
+        } else {
+            *input = checkpoint;
+            break;
+        }
+    }
 
     Ok(ParsedTaskMetadata {
-        depends_on: split_dependency_ids(value),
+        depends_on: ids,
         ..Default::default()
     })
 }
@@ -419,20 +446,26 @@ fn parse_task_id<'i>(input: &mut &'i str) -> ModalResult<&'i str> {
     take_while(1.., |c: char| c.is_alphanumeric() || c == '-' || c == '_').parse_next(input)
 }
 
-fn parse_dataview_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
+fn parse_dataview_field(input: &mut &str) -> ModalResult<(ParsedTaskMetadata, bool)> {
     let closing = parse_dataview_open(input)?;
     let key: &str = take_while(1.., is_dataview_key_char).parse_next(input)?;
+    let trimmed_key = key.trim();
+    if trimmed_key.is_empty() {
+        return Err(ErrMode::Backtrack(ContextError::new()));
+    }
     let _ = literal("::").parse_next(input)?;
     let _ = space0.parse_next(input)?;
     let value = parse_balanced_inline_value(input, closing)?;
     let _ = one_of([closing]).parse_next(input)?;
 
-    let key = key.trim().to_ascii_lowercase();
+    let key = trimmed_key.to_ascii_lowercase();
     let value = value.trim().to_string();
     let mut meta = ParsedTaskMetadata::default();
+    let clears_priority =
+        key == "priority" && matches!(value.to_ascii_lowercase().as_str(), "normal" | "none");
     set_standard_field(&mut meta, &key, &value);
     meta.metadata.insert(key, value);
-    Ok(meta)
+    Ok((meta, clears_priority))
 }
 
 fn parse_dataview_open(input: &mut &str) -> ModalResult<char> {
@@ -445,18 +478,17 @@ fn parse_dataview_open(input: &mut &str) -> ModalResult<char> {
 }
 
 fn is_dataview_key_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '-'
+    c.is_alphanumeric() || matches!(c, '_' | '-' | ' ')
 }
 
 /// The value of an inline field, up to the `closing` bracket that ends it.
 ///
-/// A value doesn't hold another field: the scan stops at the next `[key::`
-/// or `(key::`. Without that stop, a task of fields that never close was
-/// scanned to its end from every one of them.
+/// Tracks nested brackets with a stack so an unmatched `(` inside `[...]`
+/// cannot prevent the outer `]` from closing. Stops at the next `[key::` or
+/// `(key::` so unclosed fields stay linear.
 fn parse_balanced_inline_value<'i>(input: &mut &'i str, closing: char) -> ModalResult<&'i str> {
     let start = *input;
-    let mut square_depth = 0usize;
-    let mut paren_depth = 0usize;
+    let mut stack: Vec<char> = Vec::new();
     let mut consumed = 0usize;
     let mut found_close = false;
 
@@ -465,28 +497,28 @@ fn parse_balanced_inline_value<'i>(input: &mut &'i str, closing: char) -> ModalR
             break;
         }
         match c {
-            '[' => {
-                square_depth += 1;
+            '[' | '(' => {
+                stack.push(c);
                 consumed += c.len_utf8();
             }
-            ']' if closing == ']' && square_depth == 0 && paren_depth == 0 => {
+            ']' if closing == ']' && stack.is_empty() => {
+                found_close = true;
+                break;
+            }
+            ')' if closing == ')' && stack.is_empty() => {
                 found_close = true;
                 break;
             }
             ']' => {
-                square_depth = square_depth.saturating_sub(1);
+                if stack.last() == Some(&'[') {
+                    stack.pop();
+                }
                 consumed += c.len_utf8();
-            }
-            '(' => {
-                paren_depth += 1;
-                consumed += c.len_utf8();
-            }
-            ')' if closing == ')' && square_depth == 0 && paren_depth == 0 => {
-                found_close = true;
-                break;
             }
             ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
+                if stack.last() == Some(&'(') {
+                    stack.pop();
+                }
                 consumed += c.len_utf8();
             }
             _ => consumed += c.len_utf8(),
@@ -517,11 +549,13 @@ fn parse_priority_emoji(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
 fn parse_tag_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
     let _ = literal("#").parse_next(input)?;
     let name: &str = take_while(1.., |c: char| {
-        c.is_alphanumeric() || c == '-' || c == '_' || c == '/'
+        c.is_alphanumeric()
+            || matches!(c, '-' | '_' | '/' | '\u{200D}' | '\u{fe0f}')
+            || (!c.is_ascii() && !c.is_whitespace() && !c.is_control())
     })
     .parse_next(input)?;
 
-    if !name.chars().any(|c| c.is_alphabetic()) {
+    if name.starts_with(['-', '/']) || name.chars().all(char::is_numeric) {
         return Err(ErrMode::Backtrack(ContextError::new()));
     }
 
@@ -534,6 +568,10 @@ fn parse_block_ref_field(input: &mut &str) -> ModalResult<ParsedTaskMetadata> {
     let _ = literal("^").parse_next(input)?;
     let id: &str =
         take_while(1.., |c: char| c.is_alphanumeric() || c == '-' || c == '_').parse_next(input)?;
+    // A block reference only lives at the very end of the task line.
+    if !input.trim_start().is_empty() {
+        return Err(ErrMode::Backtrack(ContextError::new()));
+    }
 
     Ok(ParsedTaskMetadata {
         block_ref: Some(id.to_string()),
@@ -558,10 +596,13 @@ fn opens_inline_field(s: &str) -> bool {
     let Some(after) = s.strip_prefix(['[', '(']) else {
         return false;
     };
+    if after.starts_with(char::is_whitespace) {
+        return false;
+    }
     let key = after
         .find(|c: char| !is_dataview_key_char(c))
         .unwrap_or(after.len());
-    key > 0 && after[key..].starts_with("::")
+    !after[..key].trim().is_empty() && after[key..].starts_with("::")
 }
 
 fn is_priority_metadata_start(s: &str) -> bool {
@@ -612,7 +653,7 @@ fn priority_from_dataview_value(value: &str) -> Option<char> {
     }
 }
 
-fn merge_metadata(dst: &mut ParsedTaskMetadata, src: ParsedTaskMetadata) {
+fn merge_metadata(dst: &mut ParsedTaskMetadata, src: ParsedTaskMetadata, clears_priority: bool) {
     if src.due.is_some() {
         dst.due = src.due;
     }
@@ -631,7 +672,9 @@ fn merge_metadata(dst: &mut ParsedTaskMetadata, src: ParsedTaskMetadata) {
     if src.created.is_some() {
         dst.created = src.created;
     }
-    if src.priority.is_some() {
+    if clears_priority {
+        dst.priority = None;
+    } else if src.priority.is_some() {
         dst.priority = src.priority;
     }
     if src.recurrence.is_some() {

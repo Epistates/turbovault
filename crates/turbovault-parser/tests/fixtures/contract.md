@@ -181,3 +181,13 @@ Nested text.
 The paragraph after an unclosed details tag.
 
 Final paragraph, so the last block is not a special case.
+
+Inline math $a_1 + b_1$, ==highlighted text==, and footnote ref[^fn1].
+
+<img src="assets/banner.png" alt="Banner" width="600" height="200" />
+
+$$
+E = mc^2
+$$
+
+[^fn1]: Footnote body text.

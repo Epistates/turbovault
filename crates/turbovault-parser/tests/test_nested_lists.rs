@@ -22,7 +22,7 @@ use turbovault_parser::{ContentBlock, InlineElement, ListItem, parse_blocks};
 fn top_list(markdown: &str) -> (bool, Vec<ListItem>) {
     let blocks = parse_blocks(markdown);
     match blocks.as_slice() {
-        [ContentBlock::List { ordered, items }] => (*ordered, items.clone()),
+        [ContentBlock::List { ordered, items, .. }] => (*ordered, items.clone()),
         other => panic!("expected a single top-level list, got {other:?}"),
     }
 }
@@ -30,7 +30,7 @@ fn top_list(markdown: &str) -> (bool, Vec<ListItem>) {
 /// The nested list inside `item`'s own blocks, as `(ordered, items)`.
 fn nested_list(item: &ListItem) -> (bool, Vec<ListItem>) {
     match item.blocks.as_slice() {
-        [ContentBlock::List { ordered, items }] => (*ordered, items.clone()),
+        [ContentBlock::List { ordered, items, .. }] => (*ordered, items.clone()),
         other => panic!(
             "expected item {:?} to hold a single nested list, got {other:?}",
             item.content
@@ -252,7 +252,7 @@ fn a_code_block_nested_inside_a_nested_item_reports_real_lines() {
 #[test]
 fn a_nested_bullet_in_a_quote_becomes_a_nested_list_block() {
     let blocks = quoted_blocks("> - outer\n>   - inner\n");
-    let [ContentBlock::List { ordered, items }] = blocks.as_slice() else {
+    let [ContentBlock::List { ordered, items, .. }] = blocks.as_slice() else {
         panic!("expected a single list inside the quote, got {blocks:?}");
     };
     assert!(!ordered);
@@ -265,7 +265,7 @@ fn a_nested_bullet_in_a_quote_becomes_a_nested_list_block() {
 #[test]
 fn a_nested_ordered_list_in_a_quote_keeps_its_own_numbering() {
     let blocks = quoted_blocks("> 1. outer\n>    1. inner\n");
-    let [ContentBlock::List { ordered, items }] = blocks.as_slice() else {
+    let [ContentBlock::List { ordered, items, .. }] = blocks.as_slice() else {
         panic!("expected a single list inside the quote, got {blocks:?}");
     };
     assert!(ordered);

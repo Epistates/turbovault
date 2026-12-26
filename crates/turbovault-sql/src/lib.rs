@@ -36,5 +36,6 @@ mod generators;
 
 pub use engine::{
     FrontmatterSqlEngine, MAX_RESULT_ROWS, MAX_SQL_EXPRESSION_DEPTH, QUERY_TIMEOUT, SqlSession,
+    check_query_shape,
 };
 pub use generators::{MAX_GENERATED_TEXT, MAX_SERIES_ROWS};

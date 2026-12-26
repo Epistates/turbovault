@@ -84,13 +84,32 @@ impl<E> EngineSlots<E> {
                 changed: Vec::new(),
             },
         );
+        // If this future is dropped/cancelled mid-build, clean up the
+        // Building slot so subsequent callers don't observe a stuck build.
+        struct BuildGuard<'a, E> {
+            slots: &'a EngineSlots<E>,
+            vault: &'a str,
+            active: bool,
+        }
+        impl<E> Drop for BuildGuard<'_, E> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.slots.end_build(self.vault);
+                }
+            }
+        }
+        let mut guard = BuildGuard {
+            slots: self,
+            vault,
+            active: true,
+        };
         let engine = match build().await {
             Ok(engine) => Arc::new(engine),
             Err(e) => {
-                self.end_build(vault);
                 return Err(e);
             }
         };
+        guard.active = false;
 
         let mut slots = self.lock();
         // Removed while building (the vault was removed, or the engine

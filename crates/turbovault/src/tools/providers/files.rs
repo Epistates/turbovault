@@ -109,7 +109,7 @@ impl FileProvider {
     #[tool(
         description = "Read a note's markdown, whole or in part. A whole read also returns its `hash`, which write_note, edit_note and the other write tools take as expected_hash so a change made since is not overwritten. Those tools return the note's new `hash` in turn, so a note doesn't have to be read again between changes. Use at most one selector (head_lines, tail_lines, or the section ones); a partial read returns no hash.",
         title = "Read Note",
-        tags = ["read"],
+        tags("read"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -136,7 +136,7 @@ impl FileProvider {
             "Return only the last this many of the selected sections, such as the latest entries of a log."
         )]
         last_sections: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = FileTools::new(manager);
         let content = tools.read_file(&path).await.map_err(to_mcp_error)?;
@@ -181,7 +181,7 @@ impl FileProvider {
             }
             return response
                 .with_next_steps(&["edit_note", "get_links"])
-                .to_json();
+                .to_output();
         }
 
         let hash = self.hash_for_active_backend(&content).await?;
@@ -196,14 +196,14 @@ impl FileProvider {
             }),
         )
         .with_read_next_steps()
-        .to_json()
+        .to_output()
     }
 
     /// Write or update a note with optional mode (overwrite, append, prepend)
     #[tool(
         description = "Create a note, replace one, or add text to its start or end. Replacing an existing note needs its expected_hash from read_note, so a change made since isn't lost; creating needs none. A blind replace (expected_hash `blind`) of an existing note asks the user to confirm when the client supports it. The result carries the note's new `hash` for your next change to it. For small changes inside a note, edit_note is safer. On a Git-backed vault the write is one commit.",
         title = "Write Note",
-        tags = ["write"],
+        tags("write"),
         read_only = false,
         destructive = true,
         idempotent = false,
@@ -230,8 +230,8 @@ impl FileProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the path."
         )]
         commit_message: Option<String>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let write_mode = WriteMode::from_str_opt(mode.as_deref()).map_err(to_mcp_error)?;
         // A file with no extension isn't a note: nothing indexes it, and no
         // note tool can read it back. Another extension is the caller's
@@ -325,14 +325,14 @@ impl FileProvider {
             },
         )
         .with_write_next_steps()
-        .to_json()
+        .to_output()
     }
 
     /// Edit note using SEARCH/REPLACE blocks
     #[tool(
         description = "Change parts of a note with SEARCH/REPLACE blocks, leaving the rest as it is. Safer than write_note for small changes, since only the matched text changes. Each SEARCH text must be in the note exactly once, copied as it stands: differences in whitespace and indentation are accepted and reported as warnings, any other difference fails the edit. Text that is only similar is never edited; the error shows the closest passage, its line and how similar it is, so you can retry with the exact text. An empty SEARCH is refused: to add text, use write_note with mode `append` or `prepend`. The result's `diff_preview` is a unified diff of what changed, and its `hash` is the note's new hash for your next change to it.",
         title = "Edit Note",
-        tags = ["write"],
+        tags("write"),
         read_only = false,
         destructive = true,
         idempotent = false,
@@ -361,7 +361,7 @@ impl FileProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message, except on a dry run; otherwise derived from the path."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let dry_run = dry_run.unwrap_or(false);
         // A dry run commits nothing, so a vault that requires a commit
@@ -402,14 +402,14 @@ impl FileProvider {
             EditedPayload { edit: result, hash },
         )
         .with_next_steps(&["read_note", "write_note"])
-        .to_json()
+        .to_output()
     }
 
     /// Delete a note (confirmation-protected)
     #[tool(
         description = "Delete a note. When other notes or canvases link to it, it refuses unless on_backlinks is `rewrite-stale-callout` (strike those links through as part of the delete) or `force` (leave them broken), on every kind of vault. get_links shows what links to it. A client that supports elicitation asks the user to confirm first, saying how many notes link to it. A note that is not there answers not found, so if a retried delete answers not found, the note is already gone.",
         title = "Delete Note",
-        tags = ["write", "delete"],
+        tags("write", "delete"),
         read_only = false,
         destructive = true,
         idempotent = true,
@@ -442,8 +442,8 @@ impl FileProvider {
             "What to do when other notes link to it: `refuse` (the default) refuses the delete, `rewrite-stale-callout` strikes those links through as part of the delete, and `force` deletes it and leaves them broken."
         )]
         on_backlinks: Option<String>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         // Safety: confirm_path must match path exactly
         if path != confirm_path {
             return Err(McpError::invalid_params(format!(
@@ -562,14 +562,14 @@ impl FileProvider {
                     .join(", ")
             ));
         }
-        response.to_json()
+        response.to_output()
     }
 
     /// Move or rename a note
     #[tool(
         description = "Move or rename a note. By default the links to it in other notes and canvases (wikilinks, embeds, Markdown links and file cards) are rewritten to follow it, on every kind of vault, and on a Git-backed vault the move and the rewrites are one commit; set update_backlinks=false for a rename-only operation. A note already at the destination is never replaced unless dest_expected_hash says so, and then a client that supports elicitation asks the user to confirm. Only notes: for attachments, canvases and other files, use move_file.",
         title = "Move Note",
-        tags = ["write"],
+        tags("write"),
         read_only = false,
         destructive = true,
         idempotent = true,
@@ -605,8 +605,8 @@ impl FileProvider {
             "Rewrite links to the note in other notes and canvases so they follow it. Default true; false leaves them pointing at the old path."
         )]
         update_backlinks: Option<bool>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         // Only a note is this tool's to move. A file of any other kind goes
         // to move_file, which renames it byte for byte.
         if !turbovault_core::is_note(std::path::Path::new(&from)) {
@@ -684,13 +684,13 @@ impl FileProvider {
         )
         .with_next_steps(&["get_links", "get_related_notes"]);
         if update_backlinks {
-            response.to_json()
+            response.to_output()
         } else {
             response
                 .with_warning(
                     "Links pointing to the old path were not updated and may now be broken.",
                 )
-                .to_json()
+                .to_output()
         }
     }
 }

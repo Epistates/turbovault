@@ -27,7 +27,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::fs;
 
 /// Cache metadata: which vault is active and when cache was last updated
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +67,9 @@ pub struct VaultCache {
     /// changed since is not put back as this process last saw it.
     synced: Arc<Mutex<HashMap<String, VaultConfig>>>,
 }
+
+/// Maximum size for cached vault registry and metadata files (16 MiB).
+const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 impl VaultCache {
     /// Initialize cache in the appropriate platform-specific directory
@@ -202,8 +204,11 @@ impl VaultCache {
     /// Get the platform-specific cache directory
     fn get_cache_dir() -> Result<PathBuf> {
         if let Ok(cache_home) = std::env::var("XDG_CACHE_HOME") {
-            // Linux with XDG_CACHE_HOME set
-            return Ok(PathBuf::from(cache_home).join("turbovault"));
+            let p = PathBuf::from(&cache_home);
+            if !cache_home.is_empty() && p.is_absolute() {
+                // Linux with XDG_CACHE_HOME set
+                return Ok(p.join("turbovault"));
+            }
         }
 
         // Use platform-specific defaults
@@ -367,7 +372,18 @@ impl VaultCache {
 
     /// Load metadata (active vault, etc.)
     pub async fn load_metadata(&self) -> Result<CacheMetadata> {
-        if !self.metadata_file.exists() {
+        let metadata_file = self.metadata_file.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            match crate::safe_fs::read_regular_file(&metadata_file, MAX_CACHE_BYTES) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(Error::io(e)),
+            }
+        })
+        .await
+        .map_err(|e| Error::other(format!("vault cache metadata read failed: {e}")))??;
+
+        let Some(bytes) = bytes else {
             return Ok(CacheMetadata {
                 active_vault: String::new(),
                 last_updated: 0,
@@ -375,12 +391,10 @@ impl VaultCache {
                 project_id: self.project_id.clone(),
                 working_dir: self.working_dir.to_string_lossy().to_string(),
             });
-        }
+        };
 
-        let content = fs::read_to_string(&self.metadata_file)
-            .await
-            .map_err(Error::io)?;
-
+        let content = String::from_utf8(bytes)
+            .map_err(|e| Error::config_error(format!("Invalid metadata cache encoding: {}", e)))?;
         let metadata = serde_json::from_str(&content)
             .map_err(|e| Error::config_error(format!("Invalid metadata cache format: {}", e)))?;
 
@@ -389,17 +403,34 @@ impl VaultCache {
 
     /// Clear all cached data for this project
     pub async fn clear(&self) -> Result<()> {
-        if self.vaults_file.exists() {
-            fs::remove_file(&self.vaults_file)
-                .await
-                .map_err(Error::io)?;
-        }
-
-        if self.metadata_file.exists() {
-            fs::remove_file(&self.metadata_file)
-                .await
-                .map_err(Error::io)?;
-        }
+        let vaults_file = self.vaults_file.clone();
+        let metadata_file = self.metadata_file.clone();
+        let lock_file = self.project_cache_dir.join("registry.lock");
+        tokio::task::spawn_blocking(move || {
+            let lock = crate::safe_fs::owner_only(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true),
+            )
+            .open(&lock_file)
+            .map_err(Error::io)?;
+            lock.lock().map_err(Error::io)?;
+            for file in [vaults_file, metadata_file] {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Error::io(e)),
+                }
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .map_err(|e| Error::other(format!("vault cache clear failed: {e}")))??;
+        self.synced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
 
         tracing::info!("Cache cleared for project {}", self.project_id);
         Ok(())
@@ -438,7 +469,7 @@ impl VaultCache {
 /// `vaults.yaml.corrupt-<time>` with an error logged, so a later save starts
 /// afresh without destroying the vaults it listed.
 fn read_registry(path: &Path) -> Result<Option<Vec<VaultConfig>>> {
-    let bytes = match std::fs::read(path) {
+    let bytes = match crate::safe_fs::read_regular_file(path, MAX_CACHE_BYTES) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
         Err(error) => return Err(Error::io(error)),

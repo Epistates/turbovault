@@ -10,7 +10,7 @@ fn open_seeded() -> (TempDir, TempDir, VaultRepo) {
     let main_dir = TempDir::new().unwrap();
     let scratch = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     git2::Repository::init_opts(main_dir.path(), &opts).unwrap();
     let repo = VaultRepo::open(main_dir.path()).unwrap();
     repo.commit_changeset(&ChangePlan::new("seed").create("note.md", "v1"))

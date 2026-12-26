@@ -55,6 +55,10 @@ jobs:
             seeds: frontmatter
           - target: edit_blocks
             seeds: edit_blocks
+          - target: bases_expr
+            seeds: bases_expr
+          - target: sql_guard
+            seeds: sql_guard
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

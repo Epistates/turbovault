@@ -561,7 +561,7 @@ impl VaultManager {
                         &self.files,
                         &note.path,
                         Some(note.fingerprint()),
-                        self.config.max_file_size.min(note.size_bytes),
+                        self.config.max_file_size,
                     )
                     .await;
                     (note.path, read)

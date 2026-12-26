@@ -50,7 +50,7 @@ impl RelationshipProvider {
     #[tool(
         description = "Suggest notes that a note could link to, ranked by how many other notes link to both, each with its reasons. Use it when filling in a note's connections; search with `related_to` matches on content instead.",
         title = "Suggest Links",
-        tags = ["read", "graph"],
+        tags("read", "graph"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -68,7 +68,7 @@ impl RelationshipProvider {
             "How many top suggestions to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = RelationshipTools::new(manager);
         let request = PageRequest::ranked(
@@ -87,6 +87,6 @@ impl RelationshipProvider {
             .with_page(page)
             .with_meta("limit", serde_json::json!(request.limit));
 
-        response.to_json()
+        response.to_output()
     }
 }

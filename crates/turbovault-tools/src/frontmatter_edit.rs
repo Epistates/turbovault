@@ -70,6 +70,13 @@ impl<'a> NoteFrontmatter<'a> {
                      between `---` lines."
                 )));
             }
+            Some(block) if block.format == FrontmatterFormat::Json => {
+                return Err(Error::validation_error(format!(
+                    "{path} has JSON front matter (between `;;;` lines), which TurboVault reads \
+                     but doesn't rewrite. Change it with edit_note, or convert the block to YAML \
+                     between `---` lines."
+                )));
+            }
             Some(block) if has_entries(&content[block.content.clone()]) => {
                 turbovault_parser::parse_frontmatter_yaml(&content[block.content.clone()]).map_err(
                     |e| {

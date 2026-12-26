@@ -19,7 +19,7 @@ const EDIT: &str = "<<<<<<< SEARCH\nline two\n=======\nline 2\n>>>>>>> REPLACE";
 /// Returns the committed blob of `note.md`.
 fn crlf_checkout(dir: &Path) -> git2::Oid {
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(dir, &opts).unwrap();
     std::fs::write(dir.join(".gitattributes"), "*.md text eol=crlf\n").unwrap();
     std::fs::write(dir.join("note.md"), "line one\r\nline two\r\n").unwrap();

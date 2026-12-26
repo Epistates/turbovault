@@ -99,11 +99,10 @@ fn split_paragraph(para: &str, base: usize, max_chars: usize, segments: &mut Vec
     let mut sent_remaining = para;
 
     loop {
-        match sent_remaining
-            .find(split_chars[0])
-            .or_else(|| sent_remaining.find(split_chars[1]))
-            .or_else(|| sent_remaining.find(split_chars[2]))
-            .or_else(|| sent_remaining.find(split_chars[3]))
+        match split_chars
+            .iter()
+            .filter_map(|delim| sent_remaining.find(delim))
+            .min()
         {
             Some(pos) => {
                 // The CJK period is 3 bytes with no trailing space; the ASCII

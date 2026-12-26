@@ -7,19 +7,21 @@ mod output_schema;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 /// A successful call's structured result, held to the tool's outputSchema.
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("{name} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "{name} returned an error: {:?}",
-        result.first_text()
+        result.text_content()
     );
     let structured = result.structured_content.expect("structured content");
     output_schema::assert_matches_output_schema(server, name, &structured);
@@ -29,24 +31,21 @@ async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Value
 /// A failed call's text and the category in its error data.
 async fn call_failure(server: &ObsidianMcpServer, name: &str, arguments: Value) -> (String, Value) {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("{name} should fail inside its result, got {error}"));
     assert!(
-        result.is_error(),
+        result.is_error,
         "{name} unexpectedly succeeded: {:?}",
         result.structured_content
     );
-    let meta = result.meta.clone().unwrap_or_default();
+    let meta = result.meta.clone();
     let category = meta
         .get("io.turbomcp/errorData")
         .and_then(|data| data.get("category"))
         .cloned()
         .unwrap_or(Value::Null);
-    (
-        result.first_text().unwrap_or_default().to_string(),
-        category,
-    )
+    (result.text_content().unwrap_or_default(), category)
 }
 
 /// A plain-folder vault holding `notes`, registered and active.
@@ -540,7 +539,7 @@ async fn git_vault_requiring_commit_messages() -> (TempDir, ObsidianMcpServer) {
 
     let temp = TempDir::new().unwrap();
     let mut options = git2::RepositoryInitOptions::new();
-    options.initial_head("main");
+    options.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(temp.path(), &options).unwrap();
     std::fs::write(temp.path().join("plan.md"), PLAN).unwrap();
     let mut index = repo.index().unwrap();

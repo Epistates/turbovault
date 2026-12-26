@@ -31,10 +31,8 @@ cargo install turbovault --features release    # what the prebuilt binaries have
 |---|---|
 | (default) | stdio, enough for Claude Desktop and Claude Code |
 | `http` | The HTTP transport, with bearer or JWT authentication |
-| `websocket`, `tcp` | Those transports (loopback only) |
-| `unix` | The Unix socket transport (not on Windows) |
-| `full` | `http`, `websocket` and `tcp` |
-| `all-transports-unix` | `full` plus `unix` |
+| `websocket` | A `/ws` route on the HTTP endpoint, with the same authentication |
+| `full` | `http` and `websocket` |
 | `sql` | `inspect_frontmatter` and `query_frontmatter_sql` |
 | `vector-search` | The `vector_search` plugin (enable it at runtime with `--plugins vector_search`) |
 | `release` | `full`, `sql` and `vector-search` |

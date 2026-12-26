@@ -357,14 +357,25 @@ impl Search {
             }
         }
         // Farthest first: a note passes back to each note one step nearer
-        // the source its share of what lies beyond it.
+        // the source its share of what lies beyond it. Guard against
+        // `inf * 0.0 = NaN` when a graph has >=1,024 serial diamonds.
         for &note in self.order.iter().rev() {
             let note = note as usize;
-            let share = (1.0 + self.dependency[note]) / self.paths[note];
+            let p_note = self.paths[note];
+            if p_note <= 0.0 || !p_note.is_finite() {
+                continue;
+            }
+            let share = (1.0 + self.dependency[note]) / p_note;
+            if !share.is_finite() || share == 0.0 {
+                continue;
+            }
             for &nearer in links.of(note) {
                 let nearer = nearer as usize;
                 if self.distance[nearer] + 1 == self.distance[note] {
-                    self.dependency[nearer] += self.paths[nearer] * share;
+                    let contrib = self.paths[nearer] * share;
+                    if contrib.is_finite() {
+                        self.dependency[nearer] += contrib;
+                    }
                 }
             }
         }

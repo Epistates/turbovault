@@ -18,3 +18,5 @@
 // `wss_matrix` target (harness=false), one named trial per cell.
 #[path = "write_safety_suite/harness/mod.rs"]
 mod harness;
+#[path = "mcp_session/mod.rs"]
+mod mcp_session;

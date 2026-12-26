@@ -7,16 +7,15 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::VaultConfig;
 
+mod mcp_session;
+use mcp_session::Direct;
+
 async fn call(server: &ObsidianMcpServer, name: &str, arguments: Value) -> Result<Value, String> {
-    match server
-        .call_tool(name, arguments, &RequestContext::new())
-        .await
-    {
-        Ok(result) if result.is_error() => Err(result.first_text().unwrap_or_default().to_string()),
+    match server.call(name, arguments).await {
+        Ok(result) if result.is_error => Err(result.text_content().unwrap_or_default()),
         Ok(result) => Ok(result.structured_content.unwrap_or(Value::Null)),
         Err(error) => Err(error.to_string()),
     }

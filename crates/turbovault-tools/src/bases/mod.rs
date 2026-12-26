@@ -337,6 +337,26 @@ pub struct BaseResult {
 
 const MAX_WARNINGS: usize = 20;
 
+/// Evaluate an arbitrary Bases expression against an empty note environment.
+/// Exposed for fuzz testing only.
+#[doc(hidden)]
+pub fn eval_expr_for_fuzz(source: &str) {
+    let Ok(expr) = expr::parse(source) else {
+        return;
+    };
+    let graph = turbovault_graph::LinkGraph::new();
+    let env = eval::Env {
+        files: vec![],
+        graph: &graph,
+        now: chrono::NaiveDateTime::default(),
+        formulas: std::collections::HashMap::new(),
+        types: std::collections::HashMap::new(),
+        budget: std::cell::Cell::new(eval::QUERY_WORK_BUDGET),
+    };
+    let mut row = eval::Row::new(&env, 0);
+    let _ = row.eval(&expr);
+}
+
 /// Evaluate the view named `view_name` (or the first view) of the base at
 /// `base_path`. Rows come back sorted and cut to the view's limit.
 pub async fn query_base(

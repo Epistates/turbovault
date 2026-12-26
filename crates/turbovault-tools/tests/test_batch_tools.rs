@@ -1640,7 +1640,7 @@ async fn setup_git_vault_with_files(files: &[(&str, &str)]) -> (TempDir, Arc<Vau
         std::fs::write(root.join(path), content).unwrap();
     }
     let mut options = git2::RepositoryInitOptions::new();
-    options.initial_head("main");
+    options.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(root, &options).unwrap();
     let mut index = repo.index().unwrap();
     index

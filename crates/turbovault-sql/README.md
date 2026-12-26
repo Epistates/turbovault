@@ -65,7 +65,7 @@ let tags = session.query("SELECT tag, COUNT(*) as cnt FROM tags GROUP BY tag").a
 
 ## Supported SQL
 
-Each call accepts one `SELECT` or `SHOW COLUMNS` statement up to 64 KiB. Results keep the first 1,000 rows and report truncation. The CLI admits two disposable workers, with a 10 second deadline covering projection, loading and execution. It limits worker input to 64 MiB and output to 8 MiB. Apply deployment memory limits for intermediate results.
+Each call accepts one `SELECT` or `SHOW COLUMNS` statement up to 64 KiB. `sqlparser` is pinned to `0.52` to match `gluesql` `0.21`. Results keep the first 1,000 rows and report truncation. The CLI admits two disposable workers, with a 10 second deadline covering projection, loading and execution. It limits worker input to 64 MiB and output to 8 MiB. Apply deployment memory limits for intermediate results.
 
 Embedded sessions run in process. A timeout releases the caller while the GlueSQL thread keeps its execution slot until it finishes. Dispose of the timed-out session. Initialize the vault manager before building tables.
 

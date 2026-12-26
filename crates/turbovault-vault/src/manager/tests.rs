@@ -706,6 +706,26 @@ async fn allowed_operations_is_checked_per_kind_of_change() {
         .remove("other.md");
     assert!(manager.apply_changes(&move_and_delete).await.is_err());
     assert!(temp_dir.path().join("other.md").exists());
+
+    // Two identical removes cannot both pair with one identical upsert.
+    let copy_a = b"# Same\n".to_vec();
+    std::fs::write(temp_dir.path().join("dup1.md"), &copy_a).unwrap();
+    std::fs::write(temp_dir.path().join("dup2.md"), &copy_a).unwrap();
+    let dup_token = manager.hash_bytes(&copy_a).unwrap();
+    let two_removes_one_upsert = ChangePlan::new("sneaky")
+        .upsert("dest.md", copy_a)
+        .expect_blob("dup1.md", dup_token.clone())
+        .remove("dup1.md")
+        .expect_blob("dup2.md", dup_token)
+        .remove("dup2.md");
+    assert!(
+        manager
+            .apply_changes(&two_removes_one_upsert)
+            .await
+            .is_err()
+    );
+    assert!(temp_dir.path().join("dup1.md").exists());
+    assert!(temp_dir.path().join("dup2.md").exists());
 }
 
 /// A move that changes the note on the way (its own links are rewritten)
@@ -2687,7 +2707,7 @@ async fn stale_delete_and_move_hashes_preserve_the_source() {
 /// helper) — required before `commit_changeset` can build a parent chain.
 fn init_git_repo(dir: &Path) {
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     git2::Repository::init_opts(dir, &opts).unwrap();
 }
 

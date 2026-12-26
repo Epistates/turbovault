@@ -613,14 +613,23 @@ impl FileTools {
                             Ok(mut file) => {
                                 let mut buf = [0u8; 8];
                                 let n = file.read(&mut buf).await.unwrap_or(0);
-                                let start = buf[..n]
-                                    .strip_prefix("\u{feff}".as_bytes())
-                                    .unwrap_or(&buf[..n]);
-                                Some([&b"---"[..], b"+++"].iter().any(|fence| {
-                                    start.strip_prefix(*fence).is_some_and(|rest| {
-                                        rest.starts_with(b"\n") || rest.starts_with(b"\r")
-                                    })
-                                }))
+                                Some(
+                                    turbovault_parser::frontmatter_block(&String::from_utf8_lossy(
+                                        &buf[..n],
+                                    ))
+                                    .is_some()
+                                        || {
+                                            let start = buf[..n]
+                                                .strip_prefix("\u{feff}".as_bytes())
+                                                .unwrap_or(&buf[..n]);
+                                            [&b"---"[..], b"+++", b";;;"].iter().any(|fence| {
+                                                start.strip_prefix(*fence).is_some_and(|rest| {
+                                                    rest.starts_with(b"\n")
+                                                        || rest.starts_with(b"\r")
+                                                })
+                                            })
+                                        },
+                                )
                             }
                             Err(_) => None,
                         }
@@ -656,12 +665,18 @@ impl FileTools {
 ///
 /// Format: obsidian://open?vault=VaultName&file=path/to/note
 pub fn obsidian_uri(vault_name: &str, file_path: &str) -> String {
+    // RFC 3986 unreserved characters: ALPHA / DIGIT / "-" / "." / "_" / "~"
+    const QUERY_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
     // Strip .md extension for Obsidian URI convention
     let file = file_path.strip_suffix(".md").unwrap_or(file_path);
     format!(
         "obsidian://open?vault={}&file={}",
-        urlencoding::encode(vault_name),
-        urlencoding::encode(file)
+        percent_encoding::utf8_percent_encode(vault_name, QUERY_COMPONENT),
+        percent_encoding::utf8_percent_encode(file, QUERY_COMPONENT)
     )
 }
 
