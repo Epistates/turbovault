@@ -7,7 +7,7 @@
 # same toolchain and runtime. Dependabot proposes digest updates.
 
 # Stage 1: Builder
-FROM rust:1.100.1-trixie@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539 AS builder
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
 # libgit2 is vendored and built from source: it needs cmake and a C compiler.
 RUN apt-get update \
