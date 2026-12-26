@@ -133,11 +133,14 @@
 // Core modules
 mod blocks;
 pub mod canvas;
+mod dialect;
 mod engine;
 mod frontmatter;
+mod html_img;
 pub mod models;
 pub mod parsers;
 mod properties;
+pub use dialect::{DialectFeatures, MarkdownDialect};
 pub use saphyr_parser::ScalarStyle as YamlScalarStyle;
 mod dataview;
 mod report;
@@ -146,8 +149,8 @@ pub use properties::{YamlScalar, rewrite_yaml_properties, rewrite_yaml_scalars, 
 mod standalone;
 mod visibility;
 pub use report::{
-    Destination, DestinationMap, Diagnostic, EditorDocument, EmbedView, InlineField, ParseReport,
-    Section,
+    Destination, DestinationMap, Diagnostic, EditorDocument, EmbedView, Footnote, FootnoteRef,
+    Highlight, InlineField, MathExpression, PandocCitation, ParseReport, Section,
 };
 pub use visibility::{comment_ranges, visible_body};
 
@@ -156,8 +159,8 @@ pub use canvas::{Canvas, CanvasEdge, CanvasNode, CanvasReference, parse_canvas};
 pub use engine::{ReferenceDefinition, callout_body, reference_destinations};
 pub use frontmatter::{
     FrontmatterBlock, FrontmatterFormat, MAX_FRONTMATTER_BYTES, MAX_FRONTMATTER_DEPTH,
-    MAX_FRONTMATTER_VALUES, frontmatter_block, parse_frontmatter_toml, parse_frontmatter_yaml,
-    toml_string_ranges,
+    MAX_FRONTMATTER_VALUES, frontmatter_block, json_string_ranges, parse_frontmatter_json,
+    parse_frontmatter_toml, parse_frontmatter_yaml, toml_string_ranges,
 };
 pub use models::TaskStatus;
 pub use parsers::Parser;
@@ -166,7 +169,8 @@ pub use standalone::{ParseOptions, ParsedContent};
 // Block-level parsing (for treemd integration)
 pub use blocks::{
     MAX_DETAILS_DEPTH, MAX_LIST_DEPTH, MAX_QUOTE_DEPTH, parse_blocks, parse_blocks_from_line,
-    slugify, to_plain_text, visit_plain_text,
+    parse_blocks_with_dialect, slugify, to_plain_text, to_plain_text_with_dialect,
+    visit_plain_text, visit_plain_text_with_dialect,
 };
 
 // OKF citation parsing (`# Citations` convention)
@@ -174,7 +178,8 @@ pub use parsers::citations::parse_citations;
 
 // Re-export core types for consumers (no need to depend on turbovault-core separately)
 pub use turbovault_core::{
-    ContentBlock, InlineElement, LineIndex, LinkType, ListItem, SourcePosition, TableAlignment,
+    ContentBlock, DefinitionListItem, InlineElement, LineIndex, LinkType, ListItem, SourcePosition,
+    TableAlignment,
 };
 
 // ============================================================================

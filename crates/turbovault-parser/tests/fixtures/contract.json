@@ -329,6 +329,7 @@
       }
     ],
     "ordered": true,
+    "start": 1,
     "type": "list"
   },
   {
@@ -341,7 +342,8 @@
             "type": "text",
             "value": "a finished task"
           }
-        ]
+        ],
+        "task_status": "x"
       },
       {
         "checked": false,
@@ -351,7 +353,8 @@
             "type": "text",
             "value": "an unfinished task"
           }
-        ]
+        ],
+        "task_status": " "
       },
       {
         "blocks": [
@@ -433,7 +436,8 @@
                     "type": "text",
                     "value": "nested task"
                   }
-                ]
+                ],
+                "task_status": "x"
               }
             ],
             "ordered": false,
@@ -451,7 +455,8 @@
             "type": "text",
             "value": "nested task"
           }
-        ]
+        ],
+        "task_status": " "
       }
     ],
     "ordered": false,
@@ -475,6 +480,7 @@
               }
             ],
             "ordered": true,
+            "start": 1,
             "type": "list"
           }
         ],
@@ -493,6 +499,7 @@
       }
     ],
     "ordered": true,
+    "start": 1,
     "type": "list"
   },
   {
@@ -729,28 +736,6 @@
   {
     "blocks": [
       {
-        "content": "[!NOTE] A callout",
-        "inline": [
-          {
-            "type": "text",
-            "value": "["
-          },
-          {
-            "type": "text",
-            "value": "!NOTE"
-          },
-          {
-            "type": "text",
-            "value": "]"
-          },
-          {
-            "type": "text",
-            "value": " A callout"
-          }
-        ],
-        "type": "paragraph"
-      },
-      {
         "items": [
           {
             "checked": null,
@@ -774,8 +759,12 @@
         "type": "code"
       }
     ],
-    "content": "[!NOTE] A callout\n- bullet in a callout\n\n```rust\nfence_after_a_list_in_a_callout();\n```",
-    "type": "blockquote"
+    "callout_type": "Note",
+    "content": "- bullet in a callout\n\n```rust\nfence_after_a_list_in_a_callout();\n```",
+    "foldable": false,
+    "identifier": "NOTE",
+    "title": "A callout",
+    "type": "callout"
   },
   {
     "blocks": [
@@ -835,6 +824,7 @@
           }
         ],
         "ordered": true,
+        "start": 1,
         "type": "list"
       }
     ],
@@ -853,7 +843,8 @@
                 "type": "text",
                 "value": "quoted done"
               }
-            ]
+            ],
+            "task_status": "x"
           },
           {
             "checked": false,
@@ -863,7 +854,8 @@
                 "type": "text",
                 "value": "quoted todo"
               }
-            ]
+            ],
+            "task_status": " "
           }
         ],
         "ordered": false,
@@ -1344,5 +1336,69 @@
       }
     ],
     "type": "paragraph"
+  },
+  {
+    "content": "Inline math $a_1 + b_1$, highlighted text, and footnote ref.",
+    "inline": [
+      {
+        "type": "text",
+        "value": "Inline math "
+      },
+      {
+        "display": false,
+        "type": "math",
+        "value": "a_1 + b_1"
+      },
+      {
+        "type": "text",
+        "value": ", "
+      },
+      {
+        "type": "highlight",
+        "value": "highlighted text"
+      },
+      {
+        "type": "text",
+        "value": ", and footnote ref"
+      },
+      {
+        "label": "fn1",
+        "type": "footnotereference"
+      },
+      {
+        "type": "text",
+        "value": "."
+      }
+    ],
+    "type": "paragraph"
+  },
+  {
+    "alt": "Banner",
+    "height": 200,
+    "src": "assets/banner.png",
+    "title": null,
+    "type": "image",
+    "width": 600
+  },
+  {
+    "content": "\nE = mc^2\n",
+    "display": true,
+    "type": "math"
+  },
+  {
+    "blocks": [
+      {
+        "content": "Footnote body text.",
+        "inline": [
+          {
+            "type": "text",
+            "value": "Footnote body text."
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "label": "fn1",
+    "type": "footnotedefinition"
   }
 ]

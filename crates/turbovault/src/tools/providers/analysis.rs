@@ -199,7 +199,7 @@ impl AnalysisProvider {
     #[tool(
         description = "Diff a note against another note (`right`), or against how it was before an operation in the audit trail (`operation_id`, from audit_log): a unified diff, line and word changes, and a similarity score. Give exactly one of the two. On a Git-backed vault the operation is a commit id from audit_log. compare_notes gives a similarity verdict without the diff.",
         title = "Diff Notes",
-        tags = ["read"],
+        tags("read"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -220,7 +220,7 @@ impl AnalysisProvider {
             "The `id` of an audit_log entry (on a Git vault, a commit) that changed `left`: diff its current content against how it was before that operation. An entry about another note is refused. Give this or right."
         )]
         operation_id: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let result = match (right, operation_id) {
@@ -259,8 +259,8 @@ impl AnalysisProvider {
                     .await
                     .map_err(to_mcp_error)?
                     .ok_or_else(|| {
-                        McpError::new(
-                            turbomcp_core::error::ErrorKind::ResourceNotFound,
+                        not_found(
+                            operation_id.clone(),
                             format!(
                                 "Audit entry not found: {operation_id}. Use audit_log to list operation ids"
                             ),
@@ -283,9 +283,9 @@ impl AnalysisProvider {
                     .as_ref()
                     .or(entry.after_snapshot_id.as_ref())
                     .ok_or_else(|| {
-                        McpError::new(
-                            turbomcp_core::error::ErrorKind::ResourceNotFound,
-                            "No snapshot was kept for this operation".to_string(),
+                        not_found(
+                            operation_id.clone(),
+                            "No snapshot was kept for this operation",
                         )
                     })?;
                 let snapshot_content = audit_tools
@@ -318,7 +318,7 @@ impl AnalysisProvider {
         StandardResponse::new(&vault_name, "diff_notes", &result)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["read_note", "edit_note", "compare_notes"])
-            .to_json()
+            .to_output()
     }
 
     // ─── QUALITY ─────────────────────────────────────────────────────
@@ -326,7 +326,7 @@ impl AnalysisProvider {
     #[tool(
         description = "Score note quality from 0 to 100 on readability, structure, completeness and staleness, with a weighted overall score and suggestions. With `path`, one note. Without it, every note: the average and distribution, per-dimension averages, the lowest- and highest-scoring notes and recommendations; slow on a large vault.",
         title = "Note Quality",
-        tags = ["read", "health"],
+        tags("read", "health"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -343,8 +343,8 @@ impl AnalysisProvider {
             "For the whole vault: how many of the lowest- and highest-scoring notes to list. Default 10, maximum 500."
         )]
         bottom_n: Option<usize>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = QualityTools::new(manager);
@@ -371,13 +371,13 @@ impl AnalysisProvider {
         if let Some(count) = count {
             response = response.with_count(count);
         }
-        response.to_json()
+        response.to_output()
     }
 
     #[tool(
         description = "Extract what a judge needs to check notes for hallucination, contradiction or redundancy. With `path`: that note's factual claims, its declared citations (a `# Citations` section), structural signals (Schema and Examples sections) and an `uncited` flag. Without it: the notes that make claims but cite nothing, most claims first, paged. TurboVault doesn't score grounding itself.",
         title = "Analyze Grounding",
-        tags = ["read", "quality", "okf"],
+        tags("read", "quality", "okf"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -396,7 +396,7 @@ impl AnalysisProvider {
             "Without `path`: how many notes to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = GroundingTools::new(manager);
@@ -410,7 +410,7 @@ impl AnalysisProvider {
                 )
                 .with_duration(start.elapsed().as_millis() as u64)
                 .with_next_steps(&["analyze_grounding", "okf_validate"])
-                .to_json()
+                .to_output()
             }
             None => {
                 let request =
@@ -434,7 +434,7 @@ impl AnalysisProvider {
                 .with_count(total)
                 .with_duration(start.elapsed().as_millis() as u64)
                 .with_next_steps(&["analyze_grounding", "read_note"])
-                .to_json()
+                .to_output()
             }
         }
     }
@@ -444,7 +444,7 @@ impl AnalysisProvider {
     #[tool(
         description = "Check the vault against the Open Knowledge Format (OKF 0.3), where each note with a `type` in its frontmatter is a concept. Returns the counts (concepts, reserved index.md and log.md files, documents that aren't concepts), the vocabulary of types in use, the non-conformant documents (a frontmatter block that doesn't parse), and per-document detail: type, title, description, resource, when it last changed and how many sources it cites. `success` is false when any document doesn't conform, so it works as a gate in CI. Every document is detailed unless `limit` or `offset` asks for a page; on a large vault, ask for one. validate_vault is the tool for what needs fixing.",
         title = "Validate OKF Bundle",
-        tags = ["read", "okf", "frontmatter"],
+        tags("read", "okf", "frontmatter"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -465,7 +465,7 @@ impl AnalysisProvider {
             "With paging, how many documents to skip; use `meta.pagination.next_offset` from the previous call. Giving it alone pages at 50."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = OkfTools::new(manager);
@@ -507,15 +507,15 @@ impl AnalysisProvider {
         .with_duration(start.elapsed().as_millis() as u64)
         .with_next_steps(&["validate_vault", "read_note"]);
         match page {
-            Some(page) => response.with_page(page).to_json(),
-            None => response.to_json(),
+            Some(page) => response.with_page(page).to_output(),
+            None => response.to_output(),
         }
     }
 
     #[tool(
         description = "Write or refresh index.md files: each indexed folder gets an index.md listing its notes, each as a link with its frontmatter `description`, and its subfolders, so a reader can navigate one level at a time. It replaces an index it wrote before and leaves alone one that someone wrote by hand (reported as `hand_written`) unless `replace` is true, and then asks the user to confirm first when the client supports it. Folders the vault keeps immutable are not indexed, and the root index keeps its frontmatter. On a Git-backed vault a refresh is one commit.",
         title = "Generate OKF Index",
-        tags = ["write", "okf"],
+        tags("write", "okf"),
         read_only = false,
         destructive = true,
         idempotent = true,
@@ -541,8 +541,8 @@ impl AnalysisProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the indexes written."
         )]
         commit_message: Option<String>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let dry_run = dry_run.unwrap_or(false);
         let (vault_name, manager) = self.get_vault_pair().await?;
@@ -609,13 +609,13 @@ impl AnalysisProvider {
             .with_count(count)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["okf_validate", "explain_vault"])
-            .to_json()
+            .to_output()
     }
 
     #[tool(
         description = "Add an entry to a folder's OKF log.md history (OKF spec section 7), under a `## YYYY-MM-DD` heading with the newest date first: a new date becomes the top section, an existing date gains another bullet. Creates log.md if there isn't one.",
         title = "Append OKF Log Entry",
-        tags = ["write", "okf"],
+        tags("write", "okf"),
         read_only = false,
         destructive = false,
         idempotent = false,
@@ -639,7 +639,7 @@ impl AnalysisProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the log path."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let message = self
@@ -665,13 +665,13 @@ impl AnalysisProvider {
         StandardResponse::new(&vault_name, "append_log_entry", &result)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["okf_validate", "generate_index"])
-            .to_json()
+            .to_output()
     }
 
     #[tool(
         description = "Write the vault's link graph as one self-contained HTML page: an interactive graph of every note, a panel showing each note's rendered text and backlinks, and filtering and search. It opens in any browser with no server; the graph and markdown libraries load from a CDN. By default the page goes under TurboVault's cache folder, outside the vault; give `output` to put it in the vault instead.",
         title = "Visualize Vault",
-        tags = ["write", "export", "okf"],
+        tags("write", "export", "okf"),
         read_only = false,
         destructive = true,
         idempotent = true,
@@ -691,7 +691,7 @@ impl AnalysisProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived from the output path."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let tools = ViewerTools::new(manager.clone());
@@ -767,13 +767,13 @@ impl AnalysisProvider {
         .with_count(summary.nodes)
         .with_duration(start.elapsed().as_millis() as u64)
         .with_next_step("explain_vault")
-        .to_json()
+        .to_output()
     }
 
     #[tool(
         description = "List notes not modified for a number of days, least recently modified first: each note's path, last modified time and age in days. Use it to find notes due for review; note_quality scores a note.",
         title = "Find Stale Notes",
-        tags = ["read", "health"],
+        tags("read", "health"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -795,7 +795,7 @@ impl AnalysisProvider {
             "Ignored, kept so 4.x calls still work: every note now carries only its path, last modified time and ages."
         )]
         compact: Option<bool>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let _ = compact;
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
@@ -810,7 +810,7 @@ impl AnalysisProvider {
             .with_page(page)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["note_quality", "read_note", "edit_note"])
-            .to_json()
+            .to_output()
     }
 
     // ─── SIMILARITY ──────────────────────────────────────────────────
@@ -818,7 +818,7 @@ impl AnalysisProvider {
     #[tool(
         description = "Find the notes that share the most distinctive words with a topic (`query`) or with a given note (`path`), ranked by TF-IDF cosine similarity, each with the words it shares. It compares words as written, so it finds the same vocabulary, not the same meaning: a synonym or another form of a word doesn't count. Give exactly one of `query` and `path`. Use search to find notes by keyword, phrase, tag or property, and find_duplicates to scan the vault for near copies.",
         title = "Find Similar",
-        tags = ["read", "search", "semantic"],
+        tags("read", "search", "semantic"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -840,7 +840,7 @@ impl AnalysisProvider {
             "How many top results to skip, for the next page. Default 0, at most 1000: a larger offset is refused, and the page that reaches 1000 offers no next_offset; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let request = PageRequest::ranked(offset, limit, 10, MAX_SEARCH_RESULTS)?;
         let vault_name = self.get_active_vault_name().await?;
@@ -861,13 +861,13 @@ impl AnalysisProvider {
             .with_page(page)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["read_note", "compare_notes", "search"])
-            .to_json()
+            .to_output()
     }
 
     #[tool(
         description = "Scan the whole vault for pairs of notes with nearly the same text: every pair whose TF-IDF cosine similarity is at least `threshold`, each with that score, most alike first. A note with no text of its own, such as one holding only properties, is in no pair. Slow on a large vault; compare_notes checks one pair.",
         title = "Find Duplicates",
-        tags = ["read", "search", "semantic"],
+        tags("read", "search", "semantic"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -884,8 +884,8 @@ impl AnalysisProvider {
             "Most pairs to return, the most alike first. Default 20, maximum 500. The list isn't paged; raise the limit, or the threshold, to see what a shorter list left out."
         )]
         limit: Option<usize>,
-        ctx: &RequestContext,
-    ) -> McpResult<serde_json::Value> {
+        ctx: &CallToolContext,
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let threshold = threshold.unwrap_or(0.8);
         if !(0.0..=1.0).contains(&threshold) {
@@ -909,13 +909,13 @@ impl AnalysisProvider {
             .with_count(count)
             .with_duration(start.elapsed().as_millis() as u64)
             .with_next_steps(&["compare_notes", "diff_notes", "read_note"])
-            .to_json()
+            .to_output()
     }
 
     #[tool(
         description = "Compare two notes: how alike their content is (a TF-IDF similarity score from 0.0, no word in common, to 1.0, the terms they share, a short diff summary and a recommendation such as merging them) and how strongly the link graph connects them (`link_strength`, 0.0 to 1.0, from links in each direction and notes linking to both). diff_notes gives the full line-by-line diff.",
         title = "Compare Notes",
-        tags = ["read", "semantic"],
+        tags("read", "semantic"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -930,7 +930,7 @@ impl AnalysisProvider {
         left: String,
         #[description("Vault-relative path of the second note, including the extension.")]
         right: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let start = std::time::Instant::now();
         let (vault_name, manager) = self.get_vault_pair().await?;
         let engine = self.get_similarity_engine().await?;
@@ -954,7 +954,7 @@ impl AnalysisProvider {
         )
         .with_duration(start.elapsed().as_millis() as u64)
         .with_next_steps(&["diff_notes", "read_note", "find_duplicates"])
-        .to_json()
+        .to_output()
     }
 
     // ─── VALIDATION ──────────────────────────────────────────────────
@@ -962,7 +962,7 @@ impl AnalysisProvider {
     #[tool(
         description = "Find what in the vault is broken or needs upkeep, most serious first, in one call. It checks frontmatter (a block that can't be read, or `tags`, `aliases` and `cssclasses` written the way Obsidian 1.9 dropped), links (to notes, headings or blocks that don't exist; each missing page is listed once with the notes that want it), pages past their `stale_after` or older than a source they cite, sources that are missing or that no page cites yet, links to deprecated pages and pages changed since they were verified, notes missing from their folder's index.md, notes nothing links to, and notes named in plain text without a link. Each issue has its severity, note, line where there is one, a suggested fix and the other notes involved. With `path`, one note. A note that couldn't be indexed (not UTF-8, or one the Markdown parser fails on) is always listed.",
         title = "Validate Vault",
-        tags = ["read", "health"],
+        tags("read", "health"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -988,7 +988,7 @@ impl AnalysisProvider {
             "How many issues to skip, for the next page. Default 0; use `meta.pagination.next_offset` from the previous call."
         )]
         offset: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         use turbovault_core::Severity;
         use turbovault_tools::{LintCheck, LintTools};
 
@@ -1131,6 +1131,6 @@ impl AnalysisProvider {
         if total_issues > 0 {
             response = response.with_next_steps(&["read_note", "edit_note", "update_frontmatter"]);
         }
-        response.to_json()
+        response.to_output()
     }
 }

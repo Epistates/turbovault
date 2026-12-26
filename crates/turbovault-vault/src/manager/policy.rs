@@ -171,7 +171,7 @@ fn plain_relative(path: &str) -> std::result::Result<String, String> {
 fn folded_components(path: &str) -> Vec<String> {
     path.split(['/', '\\'])
         .filter(|segment| !segment.is_empty() && *segment != ".")
-        .map(|segment| super::paths::fold_name(segment.trim_end_matches(['.', ' '])))
+        .map(|segment| turbovault_core::fold_file_name(segment.trim_end_matches(['.', ' '])))
         .collect()
 }
 
@@ -182,13 +182,39 @@ fn covers(entry: &str, relative: &str) -> bool {
     !entry.is_empty() && path.len() >= entry.len() && path[..entry.len()] == entry[..]
 }
 
+/// Metadata fingerprint for policy reload detection.
+#[cfg(unix)]
+type PolicyFingerprint = (u64, SystemTime, i64, u64);
+#[cfg(not(unix))]
+type PolicyFingerprint = (u64, SystemTime);
+
+fn policy_fingerprint(metadata: &std::fs::Metadata) -> PolicyFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (
+            metadata.len(),
+            metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            metadata.ctime(),
+            metadata.ino(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        (
+            metadata.len(),
+            metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        )
+    }
+}
+
 /// The policy as last read, with what the file looked like then.
 pub(super) struct PolicyState {
     /// Whether anything has been read yet.
     loaded: bool,
-    /// Size and modified time of the file the policy was read from, or
-    /// `None` when there was no file.
-    fingerprint: Option<(u64, SystemTime)>,
+    /// Size, mtime (and ctime/ino on Unix) of the file the policy was read from,
+    /// or `None` when there was no file.
+    fingerprint: Option<PolicyFingerprint>,
     /// The policy, or why the file couldn't be used.
     policy: std::result::Result<Arc<VaultPolicy>, String>,
 }
@@ -217,10 +243,9 @@ impl VaultManager {
         // text. Anything there that isn't a plain file is an error, not "no
         // rules", since the owner meant something by it.
         let found = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() => Ok(Some((
-                metadata.len(),
-                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            ))),
+            Ok(metadata) if metadata.file_type().is_file() => {
+                Ok(Some(policy_fingerprint(&metadata)))
+            }
             Ok(_) => Err(
                 "it isn't a regular file (a symlink or a folder can't hold a vault's rules)"
                     .to_string(),
@@ -243,7 +268,7 @@ impl VaultManager {
         if !state.loaded || state.fingerprint != fingerprint {
             state.policy = match fingerprint {
                 None => Ok(Arc::new(VaultPolicy::default())),
-                Some((size, _)) if size > MAX_POLICY_BYTES => Err(format!(
+                Some((size, ..)) if size > MAX_POLICY_BYTES => Err(format!(
                     "it is {size} bytes, over the {MAX_POLICY_BYTES}-byte limit"
                 )),
                 Some(_) => read_plain_file(&path)
@@ -401,14 +426,9 @@ impl VaultManager {
 /// the time it is opened, and read no further than the size limit. The
 /// caller has already checked, without following symlinks, that it is one.
 fn read_plain_file(path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    let mut text = String::new();
-    file.take(MAX_POLICY_BYTES + 1).read_to_string(&mut text)?;
-    Ok(text)
+    let bytes = turbovault_core::safe_fs::read_regular_file(path, MAX_POLICY_BYTES)?;
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
 #[cfg(test)]

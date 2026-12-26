@@ -20,11 +20,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
-use turbomcp_types::ToolInputSchema;
 use turbovault_plugin_api::{
-    HookBus, HookRecvError, NoteListing, Plugin, PluginContext, PluginDescriptor, PluginError,
-    PluginProvider, PluginRequestContext, PluginResult, PluginStorage, ShutdownSignal, Tool,
-    ToolResult, VaultApi, VaultDescriptor,
+    CallToolResult, HookBus, HookRecvError, NoteListing, Plugin, PluginContext, PluginDescriptor,
+    PluginError, PluginProvider, PluginRequestContext, PluginResult, PluginStorage, ShutdownSignal,
+    Tool, VaultApi, VaultDescriptor, json_result,
 };
 use turbovault_vector::{
     EmbeddingEngine, IndexEngine, Model2VecEmbedder, NoteRecord, VectorConfig, VectorError,
@@ -38,7 +37,7 @@ const CONFIG_KEY: &str = "config.json";
 const MANIFEST_KEY: &str = "manifest.json";
 /// Bump when the reader-visible text used for embedding changes.
 const PROJECTION_KEY: &str = "projection.version";
-const PROJECTION_VERSION: &[u8] = b"2";
+const PROJECTION_VERSION: &[u8] = b"3";
 /// Key holding the chunk-id allocator's high-water mark.
 const META_KEY: &str = "meta.json";
 /// Directory under which each note's [`NoteRecord`] is stored, one key per
@@ -52,7 +51,10 @@ const META_KEY: &str = "meta.json";
 const NOTES_DIR: &str = "notes";
 
 fn note_key(path: &str) -> String {
-    format!("{NOTES_DIR}/{path}.json")
+    format!(
+        "{NOTES_DIR}/{}.json",
+        turbovault_vector::note_path_digest(path)
+    )
 }
 
 fn verr(error: VectorError) -> PluginError {
@@ -132,6 +134,7 @@ impl Plugin for VectorSearchPlugin {
             embedder_factory: Arc::clone(&self.embedder_factory),
             engine: OnceCell::new(),
             seen: Mutex::new(HashMap::new()),
+            reconcile_lock: Mutex::new(()),
         });
         Ok(Arc::new(VectorSearchProvider {
             handle,
@@ -158,6 +161,7 @@ struct EngineHandle {
     /// Reconcile cursor: what this plugin last saw for each note, so
     /// [`Self::reconcile`] only re-reads notes whose listing moved.
     seen: Mutex<HashMap<String, NoteListing>>,
+    reconcile_lock: Mutex<()>,
 }
 
 impl EngineHandle {
@@ -220,7 +224,7 @@ impl EngineHandle {
             return Ok(());
         }
         let mut notes = Vec::with_capacity(keys.len());
-        for key in &keys {
+        for key in keys.iter().filter(|k| k.starts_with("notes/")) {
             let Some(bytes) = self.storage.get(vault, key).await? else {
                 continue;
             };
@@ -232,10 +236,25 @@ impl EngineHandle {
             }
         }
 
+        let current_model = index_engine.stats().await.model;
         let next_chunk_id = match self.storage.get(vault, META_KEY).await? {
-            Some(bytes) => serde_json::from_slice::<turbovault_vector::IndexMeta>(&bytes)
-                .map(|meta| meta.next_chunk_id)
-                .unwrap_or(1),
+            Some(bytes) => match serde_json::from_slice::<turbovault_vector::IndexMeta>(&bytes) {
+                Ok(meta) if meta.model != current_model => {
+                    tracing::warn!(
+                        "vector_search: model changed ({:?} -> {:?}); discarding stale snapshot",
+                        meta.model,
+                        current_model
+                    );
+                    for key in keys.iter().filter(|k| k.starts_with("notes/")) {
+                        self.storage.delete(vault, key).await?;
+                    }
+                    self.storage.delete(vault, MANIFEST_KEY).await?;
+                    self.storage.delete(vault, META_KEY).await?;
+                    return Ok(());
+                }
+                Ok(meta) => meta.next_chunk_id,
+                Err(_) => 1,
+            },
             None => 1,
         };
         index_engine
@@ -371,16 +390,27 @@ impl EngineHandle {
     /// from a snapshot a caller no longer trusts.
     async fn hard_reset(&self) -> PluginResult<usize> {
         let active = self.vault.active_vault().await?;
-        let index_engine = self.engine_for(&active).await?;
-        index_engine.clear().await.map_err(verr)?;
-
+        let _guard = self.reconcile_lock.lock().await;
+        // Clear persisted state BEFORE initializing the engine so a dimension
+        // or model mismatch on disk can never deadlock hard_reset.
         let stale_keys = self.storage.list(&active.name, NOTES_DIR).await?;
-        for key in &stale_keys {
+        for key in stale_keys.iter().filter(|k| k.starts_with("notes/")) {
             self.storage.delete(&active.name, key).await?;
         }
         self.storage.delete(&active.name, META_KEY).await?;
+        self.storage.delete(&active.name, MANIFEST_KEY).await?;
         self.seen.lock().await.clear();
+
+        if let Some((name, engine)) = self.engine.get()
+            && name == &active.name
+        {
+            engine.clear().await.map_err(verr)?;
+        } else {
+            let index_engine = self.engine_for(&active).await?;
+            index_engine.clear().await.map_err(verr)?;
+        }
         self.persist_manifest(&active.name).await?;
+        drop(_guard);
 
         self.reconcile().await
     }
@@ -394,7 +424,7 @@ pub struct VectorSearchProvider {
 }
 
 impl VectorSearchProvider {
-    async fn search(&self, arguments: &Value) -> PluginResult<ToolResult> {
+    async fn search(&self, arguments: &Value) -> PluginResult<CallToolResult> {
         let query = arguments
             .get("query")
             .and_then(Value::as_str)
@@ -429,12 +459,12 @@ impl VectorSearchProvider {
         }))
     }
 
-    async fn reindex(&self) -> PluginResult<ToolResult> {
+    async fn reindex(&self) -> PluginResult<CallToolResult> {
         let reindexed = self.handle.hard_reset().await?;
         ok_json(json!({ "reindexed_notes": reindexed }))
     }
 
-    async fn status(&self) -> PluginResult<ToolResult> {
+    async fn status(&self) -> PluginResult<CallToolResult> {
         if let Some((_, index_engine)) = self.handle.engine.get() {
             let stats = index_engine.stats().await;
             let config = index_engine.config();
@@ -510,7 +540,7 @@ impl PluginProvider for VectorSearchProvider {
         name: &str,
         arguments: Value,
         _context: PluginRequestContext,
-    ) -> PluginResult<ToolResult> {
+    ) -> PluginResult<CallToolResult> {
         match name {
             "search" => self.search(&arguments).await,
             "reindex" => self.reindex().await,
@@ -571,11 +601,11 @@ impl PluginProvider for VectorSearchProvider {
 }
 
 fn tool(name: &str, description: &str, schema: Value) -> Tool {
-    Tool::new(name, description).with_schema(ToolInputSchema::from_value(schema))
+    Tool::new(name, schema).with_description(description)
 }
 
-fn ok_json(value: Value) -> PluginResult<ToolResult> {
-    ToolResult::json(&value).map_err(|error| PluginError::internal(error.to_string()))
+fn ok_json(value: Value) -> PluginResult<CallToolResult> {
+    json_result(&value).map_err(|error| PluginError::internal(error.to_string()))
 }
 
 #[cfg(test)]
@@ -740,6 +770,7 @@ mod tests {
             }),
             engine: OnceCell::new(),
             seen: Mutex::new(HashMap::new()),
+            reconcile_lock: Mutex::new(()),
         }
     }
 
@@ -756,7 +787,9 @@ mod tests {
         assert_eq!(changed, 2);
 
         let keys = store.list(VAULT, NOTES_DIR).await.expect("list");
-        assert_eq!(keys, vec![note_key("alpha.md"), note_key("beta.md")]);
+        let mut expected = vec![note_key("alpha.md"), note_key("beta.md")];
+        expected.sort();
+        assert_eq!(keys, expected);
         assert!(store.get(VAULT, MANIFEST_KEY).await.expect("get").is_some());
         assert!(store.get(VAULT, META_KEY).await.expect("get").is_some());
 

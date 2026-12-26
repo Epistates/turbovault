@@ -1,0 +1,1 @@
+"a".repeat(10).replace("a", "bc")

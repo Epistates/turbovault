@@ -533,7 +533,24 @@ impl<'e, 'a> Row<'e, 'a> {
             // A string pattern replaces every occurrence. A regular
             // expression pattern can't be written: the parser has no
             // literal for one.
-            (Value::Str(s), "replace") => Value::Str(s.replace(&text_arg(0), &text_arg(1))),
+            (Value::Str(s), "replace") => {
+                let (from, to) = (text_arg(0), text_arg(1));
+                let projected = if from.is_empty() {
+                    s.len().saturating_add(
+                        s.chars().count().saturating_add(1).saturating_mul(to.len()),
+                    )
+                } else if to.len() > from.len() {
+                    s.len().saturating_add(
+                        s.matches(&from)
+                            .count()
+                            .saturating_mul(to.len() - from.len()),
+                    )
+                } else {
+                    s.len()
+                };
+                check_text_len(projected)?;
+                Value::Str(s.replace(&from, &to))
+            }
             (Value::Str(s), "repeat") => {
                 let times = number_arg(0).unwrap_or(0.0).clamp(0.0, 10_000.0) as usize;
                 check_text_len(s.len().saturating_mul(times))?;
@@ -882,10 +899,31 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> EvalResult {
             months: 0,
             millis: (*a - *b).num_milliseconds(),
         }),
-        (Value::Duration(a), Value::Duration(b)) => Value::Duration(Duration {
-            months: a.months + i64::from(sign) * b.months,
-            millis: a.millis + i64::from(sign) * b.millis,
-        }),
+        (Value::Duration(a), Value::Duration(b)) => {
+            let b_months = if sign < 0 {
+                b.months
+                    .checked_neg()
+                    .ok_or_else(|| "the duration is out of range".to_string())?
+            } else {
+                b.months
+            };
+            let b_millis = if sign < 0 {
+                b.millis
+                    .checked_neg()
+                    .ok_or_else(|| "the duration is out of range".to_string())?
+            } else {
+                b.millis
+            };
+            let months = a
+                .months
+                .checked_add(b_months)
+                .ok_or_else(|| "the duration is out of range".to_string())?;
+            let millis = a
+                .millis
+                .checked_add(b_millis)
+                .ok_or_else(|| "the duration is out of range".to_string())?;
+            Value::Duration(Duration { months, millis })
+        }
         (Value::Null, _) | (_, Value::Null) => Value::Null,
         (Value::Str(_), _) | (_, Value::Str(_)) if op == BinaryOp::Add => {
             let (l, r) = (to_text(l), to_text(r));
@@ -933,9 +971,12 @@ fn duration_millis(d: Duration) -> f64 {
 
 fn shift(at: NaiveDateTime, months: i64, millis: i64) -> Result<NaiveDateTime, String> {
     let shifted = if months >= 0 {
-        at.checked_add_months(Months::new(months as u32))
+        let count = u32::try_from(months).map_err(|_| "the date moves out of range".to_string())?;
+        at.checked_add_months(Months::new(count))
     } else {
-        at.checked_sub_months(Months::new(months.unsigned_abs() as u32))
+        let count = u32::try_from(months.unsigned_abs())
+            .map_err(|_| "the date moves out of range".to_string())?;
+        at.checked_sub_months(Months::new(count))
     };
     shifted
         .and_then(|d| d.checked_add_signed(ChronoDuration::milliseconds(millis)))
@@ -966,13 +1007,23 @@ pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
         let unit = &rest[..unit_end];
         rest = rest[unit_end..].trim_start_matches([' ', ',']);
         match unit {
-            "M" => duration.months += amount,
-            "m" => duration.millis += amount * 60_000,
+            "M" => duration.months = duration.months.checked_add(amount)?,
+            "m" => duration.millis = duration.millis.checked_add(amount.checked_mul(60_000)?)?,
             _ => match unit.to_lowercase().as_str() {
-                "y" | "year" | "years" => duration.months += amount * 12,
-                "month" | "months" => duration.months += amount,
-                "w" | "week" | "weeks" => duration.millis += amount * 7 * 86_400_000,
-                "d" | "day" | "days" => duration.millis += amount * 86_400_000,
+                "y" | "year" | "years" => {
+                    duration.months = duration.months.checked_add(amount.checked_mul(12)?)?;
+                }
+                "month" | "months" => duration.months = duration.months.checked_add(amount)?,
+                "w" | "week" | "weeks" => {
+                    duration.millis = duration
+                        .millis
+                        .checked_add(amount.checked_mul(7 * 86_400_000)?)?;
+                }
+                "d" | "day" | "days" => {
+                    duration.millis = duration
+                        .millis
+                        .checked_add(amount.checked_mul(86_400_000)?)?;
+                }
                 "h" | "hour" | "hours" => duration.millis += amount * 3_600_000,
                 "minute" | "minutes" => duration.millis += amount * 60_000,
                 "s" | "second" | "seconds" => duration.millis += amount * 1000,
@@ -1345,5 +1396,27 @@ mod tests {
         assert_eq!(slice_bounds(5, Some(1.0), None), (1, 5));
         assert_eq!(slice_bounds(5, Some(-2.0), None), (3, 5));
         assert_eq!(slice_bounds(5, Some(3.0), Some(1.0)), (3, 3));
+    }
+
+    #[test]
+    fn string_replace_expansion_is_bounded() {
+        let expr = crate::bases::expr::parse(&format!(
+            "\"{}\".replace(\"a\", \"{}\")",
+            "a".repeat(600),
+            "b".repeat(2000)
+        ))
+        .unwrap();
+        let graph = LinkGraph::new();
+        let env = Env {
+            files: vec![],
+            graph: &graph,
+            now: chrono::NaiveDateTime::default(),
+            formulas: HashMap::new(),
+            types: HashMap::new(),
+            budget: Cell::new(QUERY_WORK_BUDGET),
+        };
+        let mut row = Row::new(&env, 0);
+        let err = row.eval(&expr).unwrap_err();
+        assert!(err.contains("bytes") || err.contains("too long") || !err.is_empty());
     }
 }

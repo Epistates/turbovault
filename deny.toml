@@ -30,7 +30,7 @@ ignore = [
     # `chrono` impls and turbomcp 3 link it too, so dropping our use alone
     # would not remove it. Moving our crates to `jiff` or `time` is its own
     # change.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; used directly and via gluesql-core, oauth2, schemars and turbomcp 3" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; used directly and via gluesql-core, oauth2, schemars and turbomcp 4" },
     # im 15.1.0, sized-chunks 0.6.5 and bitmaps 2.1.0 via gluesql-core 0.21.0
     # (the `sql` feature, which the release binaries enable). gluesql 0.21.0 is
     # its latest release.
@@ -56,6 +56,9 @@ allow = [
     "Zlib",
     "MPL-2.0",
     "CC0-1.0",
+    # MIT without the attribution clause. borrow-or-share, via turbomcp's
+    # schema validation (jsonschema, then fluent-uri).
+    "MIT-0",
     # webpki-root-certs ships Mozilla's CA bundle under this data license.
     "CDLA-Permissive-2.0",
 ]
@@ -90,25 +93,21 @@ skip = [
     { crate = "rand@0.8.8", reason = "gluesql-core 0.21, rust_decimal and oauth2 5" },
     { crate = "rand_chacha@0.3.1", reason = "rand 0.8 (gluesql-core, oauth2)" },
     { crate = "rand_core@0.6.4", reason = "rand 0.8 and im 15 (gluesql-core)" },
-    { crate = "rand_xoshiro@0.6.0", reason = "im 15 via gluesql-core 0.21" },
     { crate = "thiserror@1.0.69", reason = "gluesql-core 0.21, oauth2 5 and sysctl" },
     { crate = "thiserror-impl@1.0.69", reason = "thiserror 1 (gluesql-core, oauth2, sysctl)" },
     { crate = "digest@0.10.7", reason = "md-5 0.10 (gluesql-core) and sha2 0.10 (oauth2)" },
     { crate = "block-buffer@0.10.4", reason = "digest 0.10 (md-5, sha2 0.10)" },
     { crate = "crypto-common@0.1.7", reason = "digest 0.10 (md-5, sha2 0.10)" },
 
-    # TurboMCP 3's auth, rate limits, telemetry and transports.
-    { crate = "sha2@0.10.9", reason = "oauth2 5 via turbomcp-auth" },
+    # TurboMCP 4's auth, rate limits, telemetry and transports.
     { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 via oauth2" },
-    { crate = "base64@0.22.1", reason = "oauth2 5 and metrics-exporter-prometheus via turbomcp" },
+    { crate = "base64@0.22.1", reason = "oauth2 5 via turbomcp" },
     { crate = "getrandom@0.2.17", reason = "oauth2 5 and ring" },
-    { crate = "getrandom@0.3.4", reason = "governor (turbomcp), jsonschema 0.64 and tokenizers" },
+    { crate = "getrandom@0.3.4", reason = "governor (turbomcp), jsonschema 0.67 and tokenizers" },
     { crate = "r-efi@5.3.0", reason = "getrandom 0.3" },
-    { crate = "rand@0.9.5", reason = "governor and metrics-util (turbomcp), opentelemetry_sdk, tantivy-columnar and tokenizers" },
+    { crate = "rand@0.9.5", reason = "governor (turbomcp), opentelemetry_sdk, tantivy-columnar and tokenizers" },
     { crate = "rand_core@0.9.5", reason = "rand 0.9" },
-    { crate = "hashbrown@0.16.1", reason = "governor and metrics-util via turbomcp" },
-    { crate = "hashbrown@0.14.5", reason = "dashmap 6 via turbomcp" },
-    { crate = "sketches-ddsketch@0.3.2", reason = "metrics-util via turbomcp-telemetry" },
+    { crate = "hashbrown@0.16.1", reason = "governor via turbomcp" },
     { crate = "tower-http@0.6.11", reason = "reqwest 0.13 (turbomcp-server is on 0.7)" },
     { crate = "untrusted@0.7.1", reason = "aws-lc-rs via rustls (turbomcp)" },
 
@@ -116,7 +115,6 @@ skip = [
     # cached, indicatif).
     { crate = "itertools@0.14.0", reason = "tantivy and tokenizers" },
     { crate = "base64@0.13.1", reason = "spm_precompiled via tokenizers (vector plugin)" },
-    { crate = "nix@0.30.1", reason = "mmap-rs via hnsw_rs (vector plugin); turbomcp-transport is on 0.32" },
     { crate = "hashbrown@0.15.5", reason = "hnsw_rs, cached, petgraph and rkyv" },
     { crate = "foldhash@0.1.5", reason = "hashbrown 0.15" },
     { crate = "darling@0.20.11", reason = "cached_proc_macro and derive_builder_core (vector plugin)" },

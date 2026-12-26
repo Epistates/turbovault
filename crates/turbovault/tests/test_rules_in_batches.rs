@@ -5,9 +5,11 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, WriteBackend};
+
+mod mcp_session;
+use mcp_session::Direct;
 
 const SOURCE: &str = "---\ntags: [paper]\n---\n# The source\n\nAs captured. See [[page]].\n";
 
@@ -20,7 +22,7 @@ async fn vault(backend: WriteBackend) -> (TempDir, ObsidianMcpServer) {
     std::fs::write(dir.path().join(".turbovault.yaml"), "immutable: raw\n").unwrap();
     if backend == WriteBackend::Git {
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         let repo = git2::Repository::init_opts(dir.path(), &opts).unwrap();
         let mut index = repo.index().unwrap();
         index
@@ -53,11 +55,7 @@ async fn vault(backend: WriteBackend) -> (TempDir, ObsidianMcpServer) {
 
 async fn batch(server: &ObsidianMcpServer, operation: Value) -> Value {
     let result = server
-        .call_tool(
-            "batch_execute",
-            json!({"operations": [operation]}),
-            &RequestContext::new(),
-        )
+        .call("batch_execute", json!({"operations": [operation]}))
         .await
         .unwrap();
     result.structured_content.unwrap_or(Value::Null)

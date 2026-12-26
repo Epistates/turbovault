@@ -73,8 +73,27 @@ pub fn create_dir_all_under(root: &Path, dir: &Path) -> io::Result<()> {
             format!("{} is not under {}", dir.display(), root.display()),
         )
     })?;
+    // Reject any `..` component so a caller cannot escape `root` lexically.
+    if below
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} escapes {}", dir.display(), root.display()),
+        ));
+    }
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("root directory {} does not exist", root.display()),
+        ));
+    }
     let mut current = root.to_path_buf();
     for component in below.components() {
+        if matches!(component, std::path::Component::CurDir) {
+            continue;
+        }
         current.push(component);
         match fs::create_dir(&current) {
             Ok(()) => {}
@@ -110,8 +129,17 @@ fn replace_file(
         .open(&temp)?;
     let written = (|| {
         file.write_all(contents)?;
-        if let Ok(existing) = fs::metadata(path) {
+        if let Ok(existing) = fs::symlink_metadata(path)
+            && !existing.file_type().is_symlink()
+        {
+            #[cfg(not(windows))]
             file.set_permissions(existing.permissions())?;
+            #[cfg(windows)]
+            {
+                let mut perms = existing.permissions();
+                perms.set_readonly(false);
+                file.set_permissions(perms)?;
+            }
         }
         file.sync_all()?;
         drop(file);

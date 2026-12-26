@@ -94,6 +94,25 @@ fn check_layout(repo: &Repository, vault_root: &Path) -> Result<()> {
 }
 
 impl VaultRepo {
+    /// Initialize a new git repository at `vault_root` with the given initial
+    /// branch name (defaults to `"main"` so branch naming does not depend on
+    /// host git config).
+    pub fn init(vault_root: &Path, initial_branch: Option<&str>) -> Result<Self> {
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.initial_head(initial_branch.unwrap_or("main"))
+            .map_err(Error::Git)?;
+        let repo = Repository::init_opts(vault_root, &opts).map_err(Error::Git)?;
+        check_layout(&repo, vault_root)?;
+        Ok(Self {
+            repo,
+            commit_locks: Arc::new(CommitLocks::new()),
+            commit_hook: None,
+            author: None,
+            branch: None,
+            commit_outside_edits: true,
+        })
+    }
+
     /// Open the git repository whose working tree root is `vault_root`, with a
     /// **private** commit-lock registry. Use [`Self::open_with_locks`] when
     /// multiple handles (e.g. a server managing several worktrees) must share
@@ -201,17 +220,21 @@ impl VaultRepo {
         let mutex = self.commit_locks.mutex_for(&key);
         let _guard = lock_recover(&mutex);
         let lock_path = self.repo.path().join("turbovault-write.lock");
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
+        let lock_file = turbovault_core::safe_fs::owner_only(turbovault_core::safe_fs::no_follow(
+            OpenOptions::new().read(true).write(true).create(true),
+        ))
+        .truncate(false)
+        .open(lock_path)?;
         // `flock(2)` on Unix, `LockFileEx` on Windows — the same advisory lock
         // the `fs4` crate provided before Rust 1.89 stabilized it in `std`.
         lock_file.lock()?;
         let result = f();
-        lock_file.unlock()?;
+        let unlock_res = lock_file.unlock();
+        if result.is_ok()
+            && let Err(e) = unlock_res
+        {
+            return Err(e.into());
+        }
         result
     }
 
@@ -343,7 +366,7 @@ mod tests {
     /// host git config) and no commits yet.
     fn init_unborn(dir: &Path) -> Repository {
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         Repository::init_opts(dir, &opts).unwrap()
     }
 

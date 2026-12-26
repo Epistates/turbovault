@@ -416,7 +416,10 @@ impl VaultManager {
         let Some(queue) = self.reindex_queue.clone() else {
             return; // Direct backend — nothing to drain.
         };
-        let mut tasks = self.reindex_tasks.lock().unwrap();
+        let mut tasks = self
+            .reindex_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !tasks.is_empty() {
             return; // already started
         }
@@ -433,7 +436,10 @@ impl VaultManager {
         let Some(queue) = self.reindex_queue.clone() else {
             return;
         };
-        let mut tasks = self.reindex_tasks.lock().unwrap();
+        let mut tasks = self
+            .reindex_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !tasks.is_empty() {
             return;
         }
@@ -505,7 +511,10 @@ impl VaultManager {
     /// holds. Capturing only the state the listener actually maintains rules
     /// both out by construction.
     pub fn set_change_listener(&self, listener: ChangeListener) {
-        *self.change_listener.lock().unwrap() = Some(listener);
+        *self
+            .change_listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
     }
 
     /// Invoke the change-listener (if registered) with `changed` and wait for
@@ -518,7 +527,11 @@ impl VaultManager {
         if changed.is_empty() {
             return;
         }
-        let listener = self.change_listener.lock().unwrap().clone();
+        let listener = self
+            .change_listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(listener) = listener {
             listener(changed).await;
         }
@@ -562,8 +575,12 @@ impl VaultManager {
         let resolved = self.real_root().unwrap_or(&self.vault_path);
         for root in [&self.vault_path, resolved] {
             let root = path_to_slash(root);
+            let root = root.trim_end_matches('/');
+            if rendered == root {
+                return String::new();
+            }
             if let Some(relative) = rendered
-                .strip_prefix(root.trim_end_matches('/'))
+                .strip_prefix(root)
                 .and_then(|rest| rest.strip_prefix('/'))
             {
                 return relative.to_string();

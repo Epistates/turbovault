@@ -1216,6 +1216,11 @@ fn prose_only(note: &VaultFile) -> String {
         }
     };
 
+    // Paired Obsidian comments (`%% ... %%`) are never visible prose.
+    for span in turbovault_parser::comment_ranges(body) {
+        blank(span);
+    }
+
     // Link positions index the whole file; the body is its tail.
     let prefix = (note.metadata.size as usize).checked_sub(body.len());
     if let Some(prefix) = prefix {
@@ -1233,49 +1238,109 @@ fn prose_only(note: &VaultFile) -> String {
         }
     }
 
-    // Fenced code, inline code and bare URLs.
+    // Fenced code, indented code, math blocks, inline code/math and bare URLs.
     let mut offset = 0;
     let mut fence: Option<&str> = None;
+    let mut in_display_math = false;
+    let mut in_indented_code = false;
+    let mut prev_blank = true;
     for line in body.split_inclusive('\n') {
         let trimmed = line.trim_start();
+        let is_blank = trimmed.is_empty();
+        let is_indented = line.starts_with("    ") || line.starts_with('\t');
         let opens = ["```", "~~~"]
             .into_iter()
             .find(|marker| trimmed.starts_with(marker));
-        match (fence, opens) {
-            (None, Some(marker)) => {
+        match (fence, in_display_math, opens) {
+            (None, false, Some(marker)) => {
+                in_indented_code = false;
                 fence = Some(marker);
                 blank(offset..offset + line.len());
             }
-            (Some(open), _) => {
+            (Some(open), _, _) => {
                 if trimmed.starts_with(open) {
                     fence = None;
                 }
                 blank(offset..offset + line.len());
             }
-            (None, None) => {
-                let mut code_start: Option<usize> = None;
-                for (at, byte) in line.bytes().enumerate() {
-                    if byte == b'`' {
-                        match code_start.take() {
-                            Some(start) => blank(offset + start..offset + at + 1),
-                            None => code_start = Some(at),
+            (None, true, _) => {
+                if trimmed.contains("$$") {
+                    in_display_math = false;
+                }
+                blank(offset..offset + line.len());
+            }
+            (None, false, None) => {
+                if let Some(after_open) = trimmed.strip_prefix("$$") {
+                    in_indented_code = false;
+                    if !after_open.contains("$$") {
+                        in_display_math = true;
+                    }
+                    blank(offset..offset + line.len());
+                } else if !is_blank && is_indented && (prev_blank || in_indented_code) {
+                    in_indented_code = true;
+                    blank(offset..offset + line.len());
+                } else {
+                    if !is_blank {
+                        in_indented_code = false;
+                    }
+                    let line_bytes = line.as_bytes();
+                    let mut code_start: Option<usize> = None;
+                    let mut math_start: Option<usize> = None;
+                    for (at, &byte) in line_bytes.iter().enumerate() {
+                        if byte == b'`' && math_start.is_none() {
+                            match code_start.take() {
+                                Some(start) => blank(offset + start..offset + at + 1),
+                                None => code_start = Some(at),
+                            }
+                        } else if byte == b'$' && code_start.is_none() {
+                            let prev = at.checked_sub(1).map(|i| line_bytes[i]);
+                            let next = line_bytes.get(at + 1).copied();
+                            let escaped = prev == Some(b'\\');
+                            if escaped {
+                                continue;
+                            }
+                            match math_start {
+                                Some(start) => {
+                                    // Closing `$`: not preceded by ASCII whitespace,
+                                    // not empty (`$$`), and not immediately followed by an ASCII digit.
+                                    let valid_close = at > start + 1
+                                        && !prev.is_some_and(|b| b.is_ascii_whitespace())
+                                        && !next.is_some_and(|b| b.is_ascii_digit());
+                                    if valid_close {
+                                        blank(offset + start..offset + at + 1);
+                                        math_start = None;
+                                    } else if !next.is_some_and(|b| b.is_ascii_whitespace()) {
+                                        // Treat this `$` as a potential new opening delimiter instead.
+                                        math_start = Some(at);
+                                    } else {
+                                        math_start = None;
+                                    }
+                                }
+                                None => {
+                                    // Opening `$`: must not be followed by ASCII whitespace.
+                                    if !next.is_some_and(|b| b.is_ascii_whitespace()) {
+                                        math_start = Some(at);
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-                let mut search = 0;
-                while let Some(found) = line[search..].find("://") {
-                    let at = search + found;
-                    let start = line[..at]
-                        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '<' | '['))
-                        .map_or(0, |before| before + 1);
-                    let end = line[at..]
-                        .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']'))
-                        .map_or(line.len(), |after| at + after);
-                    blank(offset + start..offset + end);
-                    search = end.max(at + 3).min(line.len());
+                    let mut search = 0;
+                    while let Some(found) = line[search..].find("://") {
+                        let at = search + found;
+                        let start = line[..at]
+                            .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '<' | '['))
+                            .map_or(0, |before| before + 1);
+                        let end = line[at..]
+                            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']'))
+                            .map_or(line.len(), |after| at + after);
+                        blank(offset + start..offset + end);
+                        search = end.max(at + 3).min(line.len());
+                    }
                 }
             }
         }
+        prev_blank = is_blank;
         offset += line.len();
     }
     // Only ASCII bytes were replaced, each by a space, and only whole spans

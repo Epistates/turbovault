@@ -159,9 +159,7 @@ impl FrontmatterSqlEngine {
         worker::check_length(sql)?;
         tokio::time::timeout(QUERY_TIMEOUT, worker::query(self, sql))
             .await
-            .map_err(|_| {
-                Error::other("SQL query exceeded 10s. Narrow it with WHERE or LIMIT".to_string())
-            })?
+            .map_err(|_| Error::timeout("SQL query exceeded 10s. Narrow it with WHERE or LIMIT"))?
     }
 
     /// Inspect the frontmatter schema across all vault files.
@@ -488,7 +486,8 @@ fn cap_rows(query: &mut Query) -> Result<()> {
 /// This reads the query's tokens, not its tree. The depth it measures is an
 /// upper bound: within each pair of brackets, the operators in each
 /// comma-separated part, plus the deepest brackets inside it.
-fn check_query_shape(sql: &str) -> Result<()> {
+#[doc(hidden)]
+pub fn check_query_shape(sql: &str) -> Result<()> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize()
         .map_err(|e| Error::validation_error(format!("SQL error: {e}")))?;
@@ -540,12 +539,23 @@ fn check_query_shape(sql: &str) -> Result<()> {
             Token::Word(word) => {
                 let name = word.value.to_ascii_uppercase();
                 match name.as_str() {
+                    // `CASE ... END` nests like parentheses.
+                    "CASE" => groups.push(Group::default()),
+                    "END" => {
+                        if groups.len() > 1 {
+                            let mut closed = groups.pop().expect("more than one group is open");
+                            closed.end_part();
+                            let parent = groups.last_mut().expect("the query's own group remains");
+                            parent.inner = parent.inner.max(closed.deepest + 1);
+                        }
+                    }
                     // Operators that are words.
-                    "AND" | "OR" | "NOT" | "XOR" | "IS" | "IN" | "LIKE" | "ILIKE" | "BETWEEN"
-                    | "CASE" => group.operators += 1,
+                    "AND" | "OR" | "NOT" | "XOR" | "IS" | "IN" | "LIKE" | "ILIKE" | "BETWEEN" => {
+                        group.operators += 1;
+                    }
                     // Clauses: what follows is another expression.
                     "SELECT" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT"
-                    | "OFFSET" | "ON" | "JOIN" | "UNION" | "WHEN" | "THEN" | "ELSE" | "END" => {
+                    | "OFFSET" | "ON" | "JOIN" | "UNION" | "WHEN" | "THEN" | "ELSE" => {
                         group.end_part();
                     }
                     _ => {}
@@ -809,5 +819,15 @@ mod tests {
             payload_to_json(tags.into_iter().next().unwrap())["rows"],
             json!([{ "path": path, "tag": tag }])
         );
+    }
+
+    #[test]
+    fn test_deeply_nested_case_rejected() {
+        let mut expr = "1".to_string();
+        for _ in 0..(MAX_SQL_EXPRESSION_DEPTH + 10) {
+            expr = format!("CASE WHEN 1=1 THEN {expr} ELSE 0 END");
+        }
+        let sql = format!("SELECT {expr} FROM files");
+        assert!(check_query_shape(&sql).is_err());
     }
 }

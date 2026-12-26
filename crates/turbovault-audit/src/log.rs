@@ -390,7 +390,8 @@ impl Anchor {
 /// when there's no cache root (no home directory).
 pub fn default_anchor_path(vault: &Path) -> Option<PathBuf> {
     let root = turbovault_core::cache::VaultCache::cache_root().ok()?;
-    let key = turbovault_core::compute_hash(&vault.to_string_lossy());
+    let canonical = std::fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+    let key = turbovault_core::compute_hash(&canonical.to_string_lossy());
     Some(root.join("audit").join(format!("{}.json", &key[..16])))
 }
 
@@ -438,13 +439,14 @@ fn advance_anchor(
             file.seek(SeekFrom::Start(0)).map_err(Error::io)?;
             let mut grew = anchor.as_ref().is_none_or(|a| a.entries == 0);
             let mut count = 0;
-            for line in BufReader::new(file).lines() {
-                let line = line.map_err(Error::io)?;
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            while read_bounded_line(&mut reader, &mut line, MAX_AUDIT_LINE)? {
                 count += 1;
                 if let Some(a) = &anchor
                     && count == a.entries
                 {
-                    grew = line_hash(line.as_bytes()) == a.last_hash;
+                    grew = line_hash(&line) == a.last_hash;
                 }
             }
             grew.then_some(count)
@@ -498,31 +500,42 @@ fn append_chained(
     }
     file.lock().map_err(Error::io)?;
 
-    // The last line: read back from the end until the newline before it.
+    // The last line: read back from the end in O(L) without quadratic prepends.
     let len = file.metadata().map_err(Error::io)?.len();
-    let mut tail = Vec::new();
+    let mut rev_tail = Vec::new();
     let mut start = len;
-    let ends_cleanly = loop {
-        if start == 0 {
-            break true;
-        }
+    let mut saw_trailing_byte = false;
+    let mut ends_cleanly = len == 0;
+    let mut found_prev_nl = false;
+    while start > 0 && rev_tail.len() < MAX_AUDIT_LINE {
         let step = start.min(8192);
         start -= step;
         let mut chunk = vec![0; step as usize];
         file.seek(SeekFrom::Start(start)).map_err(Error::io)?;
         file.read_exact(&mut chunk).map_err(Error::io)?;
-        chunk.extend_from_slice(&tail);
-        tail = chunk;
-        let body = tail.strip_suffix(b"\n").unwrap_or(&tail);
-        if body.contains(&b'\n') || start == 0 {
-            break tail.last() == Some(&b'\n') || tail.is_empty();
+        for &byte in chunk.iter().rev() {
+            if !saw_trailing_byte {
+                saw_trailing_byte = true;
+                ends_cleanly = byte == b'\n';
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            if byte == b'\n' {
+                found_prev_nl = true;
+                break;
+            }
+            rev_tail.push(byte);
+            if rev_tail.len() >= MAX_AUDIT_LINE {
+                break;
+            }
         }
-    };
-    let body = tail.strip_suffix(b"\n").unwrap_or(&tail);
-    let last = match body.iter().rposition(|&b| b == b'\n') {
-        Some(newline) => &body[newline + 1..],
-        None => body,
-    };
+        if found_prev_nl {
+            break;
+        }
+    }
+    rev_tail.reverse();
+    let last = rev_tail.strip_suffix(b"\r").unwrap_or(&rev_tail);
     entry.prev_hash = Some(line_hash(last));
 
     let mut json = serde_json::to_string(&entry)
@@ -591,19 +604,20 @@ fn check_log(log_file: &Path, anchor: Option<&Path>, vault: &Path) -> Result<Cha
     let mut mismatch = None;
     let mut count = 0;
     if let Some(file) = file.as_ref() {
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(Error::io)?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while read_bounded_line(&mut reader, &mut line, MAX_AUDIT_LINE)? {
             count += 1;
+            chain.entries += 1;
             if chain.broken_at.is_none() {
-                chain.entries += 1;
-                let value = serde_json::from_str::<serde_json::Value>(&line).ok();
+                let value = serde_json::from_slice::<serde_json::Value>(&line).ok();
                 match value.as_ref().and_then(|v| v.get("prev_hash")?.as_str()) {
                     Some(hash) if hash == last_hash => (),
                     None if count == chain.unchained + 1 => chain.unchained += 1,
                     _ => chain.broken_at = Some(count),
                 }
             }
-            last_hash = line_hash(line.as_bytes());
+            last_hash = line_hash(&line);
             if let Some(a) = &recorded
                 && a.entries == count
                 && a.last_hash != last_hash
@@ -675,6 +689,46 @@ fn newest_first(path: &Path, mut visit: impl FnMut(AuditEntry) -> bool) -> Resul
         finish(&mut line);
     }
     Ok(())
+}
+
+/// Read one newline-terminated line into `out` (stripping trailing `\n` / `\r\n`),
+/// refusing lines longer than `max_bytes` so a damaged log cannot OOM the verifier.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<bool> {
+    out.clear();
+    loop {
+        let buf = reader.fill_buf().map_err(Error::io)?;
+        if buf.is_empty() {
+            if out.ends_with(b"\r") {
+                out.pop();
+            }
+            return Ok(!out.is_empty());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if out.len().saturating_add(pos) > max_bytes {
+                return Err(Error::Other(format!(
+                    "Audit log line exceeds {max_bytes} bytes"
+                )));
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            if out.ends_with(b"\r") {
+                out.pop();
+            }
+            return Ok(true);
+        }
+        let len = buf.len();
+        if out.len().saturating_add(len) > max_bytes {
+            return Err(Error::Other(format!(
+                "Audit log line exceeds {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(len);
+    }
 }
 
 /// The longest line [`newest_first`] reads. Entries hold hashes, paths and
@@ -848,18 +902,22 @@ impl AuditLog {
                 return false;
             }
 
-            if let Some(ref since) = filter.since
-                && let Ok(entry_time) = chrono::DateTime::parse_from_rfc3339(&entry.timestamp)
-                && entry_time < *since
-            {
-                return false;
+            if let Some(ref since) = filter.since {
+                let Ok(entry_time) = chrono::DateTime::parse_from_rfc3339(&entry.timestamp) else {
+                    return false;
+                };
+                if entry_time < *since {
+                    return false;
+                }
             }
 
-            if let Some(ref until) = filter.until
-                && let Ok(entry_time) = chrono::DateTime::parse_from_rfc3339(&entry.timestamp)
-                && entry_time > *until
-            {
-                return false;
+            if let Some(ref until) = filter.until {
+                let Ok(entry_time) = chrono::DateTime::parse_from_rfc3339(&entry.timestamp) else {
+                    return false;
+                };
+                if entry_time > *until {
+                    return false;
+                }
             }
 
             true
@@ -925,7 +983,9 @@ async fn compute_dir_size(dir: &Path) -> u64 {
     let mut size = 0u64;
     if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
-            if let Ok(meta) = entry.metadata().await {
+            if let Ok(meta) = tokio::fs::symlink_metadata(entry.path()).await
+                && meta.file_type().is_file()
+            {
                 size += meta.len();
             }
         }

@@ -144,9 +144,12 @@ impl TemplateDefinition {
                 Ok(())
             }
             TemplateFieldType::Number => {
-                value
+                let parsed = value
                     .parse::<f64>()
                     .map_err(|_| format!("Invalid number: {}", value))?;
+                if !parsed.is_finite() {
+                    return Err(format!("Invalid number (must be finite): {}", value));
+                }
                 Ok(())
             }
             TemplateFieldType::Boolean => match value.to_lowercase().as_str() {

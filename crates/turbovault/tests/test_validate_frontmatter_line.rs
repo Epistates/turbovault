@@ -4,9 +4,11 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::VaultConfig;
+
+mod mcp_session;
+use mcp_session::Direct;
 
 #[tokio::test]
 async fn an_unreadable_frontmatter_names_the_note_and_the_line() {
@@ -38,11 +40,7 @@ async fn an_unreadable_frontmatter_names_the_note_and_the_line() {
         .unwrap();
 
     let result = server
-        .call_tool(
-            "validate_vault",
-            json!({"checks": ["frontmatter"]}),
-            &RequestContext::new(),
-        )
+        .call("validate_vault", json!({"checks": ["frontmatter"]}))
         .await
         .unwrap();
     let report: Value = result.structured_content.unwrap();

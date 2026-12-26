@@ -113,6 +113,20 @@ pub enum Error {
         reason: String,
     },
 
+    /// A temporary capacity or availability failure (not a server bug).
+    #[error("{reason}")]
+    Unavailable {
+        /// Why the server cannot handle the request right now.
+        reason: String,
+    },
+
+    /// A request exceeded its execution deadline.
+    #[error("{reason}")]
+    Timeout {
+        /// What timed out and how to narrow the request.
+        reason: String,
+    },
+
     /// A failure inside the server that fits no other variant.
     #[error("Error: {0}")]
     Other(String),
@@ -163,7 +177,9 @@ impl Error {
             | Error::ParseError { .. }
             | Error::ValidationError { .. } => ErrorCategory::InvalidInput,
             Error::ConcurrencyError { .. } => ErrorCategory::Conflict,
-            Error::ConfigError { .. } => ErrorCategory::Unavailable,
+            Error::ConfigError { .. } | Error::Unavailable { .. } | Error::Timeout { .. } => {
+                ErrorCategory::Unavailable
+            }
             Error::Io(_) | Error::IoAt { .. } | Error::Other(_) => ErrorCategory::Internal,
         }
     }
@@ -255,6 +271,20 @@ impl Error {
     /// [`Error::other`].
     pub fn config_error(reason: impl Into<String>) -> Self {
         Error::ConfigError {
+            reason: reason.into(),
+        }
+    }
+
+    /// Create a temporary availability or capacity error.
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Error::Unavailable {
+            reason: reason.into(),
+        }
+    }
+
+    /// Create a deadline-exceeded error.
+    pub fn timeout(reason: impl Into<String>) -> Self {
+        Error::Timeout {
             reason: reason.into(),
         }
     }

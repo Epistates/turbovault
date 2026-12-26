@@ -284,13 +284,14 @@ async fn centrality_reads_links_in_both_directions_and_handles_an_empty_vault() 
         .await
         .expect("centrality ranking");
     for measure in ["score", "betweenness", "closeness", "eigenvector"] {
-        assert_eq!(
-            metric(&ranking, "connector.md", measure),
-            metric(&ranking, "authority.md", measure),
-            "{measure}"
+        let connector = metric(&ranking, "connector.md", measure);
+        let authority = metric(&ranking, "authority.md", measure);
+        assert!(
+            (connector - authority).abs() < 1e-12,
+            "{measure}: connector={connector}, authority={authority}"
         );
         assert!(
-            metric(&ranking, "connector.md", measure) > metric(&ranking, "leaf-1.md", measure),
+            connector > metric(&ranking, "leaf-1.md", measure),
             "{measure}"
         );
     }

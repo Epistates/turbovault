@@ -426,6 +426,11 @@ pub(crate) fn normalize_config_path(path: &str) -> PluginResult<String> {
     if unified.is_empty() {
         return Err(PluginError::invalid_input("config path must not be empty"));
     }
+    if unified.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(PluginError::invalid_input(format!(
+            "config path {path:?} contains invalid control characters"
+        )));
+    }
     if unified.starts_with('/') {
         return Err(PluginError::invalid_input(format!(
             "config path {path:?} must be vault-relative"

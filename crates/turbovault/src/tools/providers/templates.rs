@@ -31,7 +31,7 @@ impl TemplateProvider {
     #[tool(
         description = "List the note templates create_from_template can use, each with its id, name, fields (which are required, their types and defaults) and the note it produces. Give template_id to get just that one.",
         title = "List Templates",
-        tags = ["read", "template"],
+        tags("read", "template"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -42,13 +42,13 @@ impl TemplateProvider {
         &self,
         #[description("One template's id, to get only that template. Omit to list them all.")]
         template_id: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let engine = TemplateEngine::new(manager);
         let templates = match template_id {
             Some(template_id) => vec![engine.get_template(&template_id).ok_or_else(|| {
-                McpError::new(
-                    turbomcp_core::error::ErrorKind::ResourceNotFound,
+                not_found(
+                    template_id.clone(),
                     format!(
                         "Template {template_id} not found. Call list_templates without an id to see them"
                     ),
@@ -61,14 +61,14 @@ impl TemplateProvider {
         StandardResponse::new(vault_name, "list_templates", templates)
             .with_count(count)
             .with_next_step("create_from_template")
-            .to_json()
+            .to_output()
     }
 
     /// Create note from template
     #[tool(
         description = "Create a note from a template, filling in its fields and recording the template in the note's frontmatter. A field left out takes its default, and a field the body has no place for is written as a property. Refuses to replace an existing note unless expected_hash says so.",
         title = "Create Note from Template",
-        tags = ["write", "template"],
+        tags("write", "template"),
         read_only = false,
         destructive = true,
         idempotent = false,
@@ -94,7 +94,7 @@ impl TemplateProvider {
             "Commit message on a Git-backed vault. Required there when the vault sets git.require_commit_message; otherwise derived."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let engine = TemplateEngine::new(manager);
 
@@ -135,14 +135,14 @@ impl TemplateProvider {
             .with_next_step("read_note")
             .with_next_step("find_notes_from_template");
 
-        response.to_json()
+        response.to_output()
     }
 
     /// Find notes created from template
     #[tool(
         description = "List the notes created from a template, found by the template id create_from_template records in their frontmatter, as sorted vault-relative paths.",
         title = "Find Notes from Template",
-        tags = ["read", "template"],
+        tags("read", "template"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -152,7 +152,7 @@ impl TemplateProvider {
     async fn find_notes_from_template(
         &self,
         #[description("The template's id, as list_templates shows it.")] template_id: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (vault_name, manager) = self.get_vault_pair().await?;
         let engine = TemplateEngine::new(manager);
         let notes = engine
@@ -164,6 +164,6 @@ impl TemplateProvider {
         let response =
             StandardResponse::new(vault_name, "find_notes_from_template", notes).with_count(count);
 
-        response.to_json()
+        response.to_output()
     }
 }

@@ -13,7 +13,7 @@ use turbovault_vault::VaultManager;
 /// it. Returns the seed commit.
 fn repo_on(dir: &Path, checked_out: &str) -> git2::Oid {
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(dir, &opts).unwrap();
     std::fs::write(dir.join("seed.md"), "seed").unwrap();
     let mut index = repo.index().unwrap();

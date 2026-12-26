@@ -1,14 +1,18 @@
-//! The full note parse a vault runs on every file: frontmatter, headings,
-//! wikilinks, embeds, Markdown and reference links, tags, tasks, callouts.
-//! Every reported position must be a span of the text, on character
-//! boundaries, because the link rewriter splices at exactly those offsets.
+//! The full note parse a vault runs on every file across every Markdown
+//! dialect: frontmatter, headings, wikilinks, embeds, Markdown and reference
+//! links, tags, tasks, callouts, math, footnotes, highlights, definition
+//! lists, and HTML images. Every reported position must be a span of the
+//! text on character boundaries.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use std::path::{Path, PathBuf};
+use turbovault_parser::{
+    DestinationMap, MarkdownDialect, ParseOptions, ParseReport, ParsedContent, Parser,
+};
 
 fuzz_target!(|text: &str| {
-    let parser = turbovault_parser::Parser::new(PathBuf::from("/vault"));
+    let parser = Parser::new(PathBuf::from("/vault"));
     let Ok(file) = parser.parse_file(Path::new("/vault/note.md"), text) else {
         return;
     };
@@ -21,15 +25,39 @@ fuzz_target!(|text: &str| {
             text.len()
         );
     }
-    use turbovault_parser::{DestinationMap, ParseOptions, ParseReport, ParsedContent};
+
+    for dialect in [
+        MarkdownDialect::CommonMark,
+        MarkdownDialect::Gfm,
+        MarkdownDialect::Obsidian,
+        MarkdownDialect::Pandoc,
+        MarkdownDialect::Extended,
+    ] {
+        let report = ParseReport::parse_with_dialect(text, dialect);
+        for field in &report.fields {
+            assert!(text.get(field.range.clone()).is_some());
+        }
+        for section in &report.sections {
+            assert!(text.get(section.range.clone()).is_some());
+        }
+        for comment in &report.comments {
+            let raw = &text[comment.clone()];
+            assert!(raw.starts_with("%%") && raw.ends_with("%%"));
+        }
+        let mut map = DestinationMap::new(text);
+        for link in report.links() {
+            if let Some(dest) = map.locate(link) {
+                assert!(text.get(dest.path).is_some());
+            }
+        }
+    }
+
     let report = ParseReport::parse(text);
     let selective = ParsedContent::parse_with_options(text, ParseOptions::links_only());
     assert_eq!(selective.wikilinks, report.parsed.wikilinks);
     assert_eq!(selective.embeds, report.parsed.embeds);
     assert_eq!(selective.markdown_links, report.parsed.markdown_links);
-    for field in &report.fields {
-        assert!(text.get(field.range.clone()).is_some());
-    }
+
     if let Some(scalars) = turbovault_parser::yaml_scalars(text) {
         for scalar in scalars {
             assert!(text.get(scalar.range).is_some());
@@ -53,19 +81,6 @@ fuzz_target!(|text: &str| {
                 updated.byte_offset(row, column)
             );
         }
-    }
-    let mut map = DestinationMap::new(text);
-    for link in report.links() {
-        if let Some(dest) = map.locate(link) {
-            assert!(text.get(dest.path).is_some());
-        }
-    }
-    for section in &report.sections {
-        assert!(text.get(section.range.clone()).is_some());
-    }
-    for comment in &report.comments {
-        let raw = &text[comment.clone()];
-        assert!(raw.starts_with("%%") && raw.ends_with("%%"));
     }
     let _ = turbovault_parser::parse_citations(text);
     if let Ok(board) = turbovault_parser::parse_canvas(text) {

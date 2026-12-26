@@ -1,0 +1,1 @@
+file.name.contains("Plan") && note.priority >= 3

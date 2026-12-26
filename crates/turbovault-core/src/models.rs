@@ -59,14 +59,18 @@ impl SourcePosition {
     /// is accepted, as it is by `from_offset_indexed`: one inside a
     /// multi-byte character counts the bytes before it.
     pub fn from_offset(content: &str, offset: usize, length: usize) -> Self {
+        let bytes = content.as_bytes();
         // Bytes, not a `str` slice, which panics off a character boundary.
-        let before = &content.as_bytes()[..offset.min(content.len())];
-        let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
-        let column = before
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map(|pos| offset - pos)
-            .unwrap_or(offset + 1);
+        let before = &bytes[..offset.min(bytes.len())];
+        let mut line = 1usize;
+        let mut line_start = 0usize;
+        for i in 0..before.len() {
+            if is_line_end(bytes, i) {
+                line = line.saturating_add(1);
+                line_start = i + 1;
+            }
+        }
+        let column = offset.saturating_sub(line_start).saturating_add(1);
 
         Self {
             line,
@@ -113,12 +117,19 @@ pub struct LineIndex {
     line_starts: Vec<usize>,
 }
 
+/// True at `\n`, or at a lone `\r` that is not followed by `\n`.
+#[inline]
+fn is_line_end(bytes: &[u8], i: usize) -> bool {
+    bytes[i] == b'\n' || (bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
 impl LineIndex {
     /// Build line index in O(n) - do once per document.
     pub fn new(content: &str) -> Self {
+        let bytes = content.as_bytes();
         let mut line_starts = vec![0];
-        for (i, ch) in content.char_indices() {
-            if ch == '\n' {
+        for i in 0..bytes.len() {
+            if is_line_end(bytes, i) {
                 line_starts.push(i + 1);
             }
         }
@@ -137,7 +148,7 @@ impl LineIndex {
             .get(line_idx.saturating_sub(1))
             .copied()
             .unwrap_or(0);
-        let column = offset - line_start + 1; // Column numbers are 1-indexed
+        let column = offset.saturating_sub(line_start).saturating_add(1); // Column numbers are 1-indexed
         (line, column)
     }
 
@@ -558,6 +569,7 @@ pub struct Block {
 /// similar to an AST but optimized for consumption by tools like treemd.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ContentBlock {
     /// A heading (# H1, ## H2, etc.)
     Heading {
@@ -592,6 +604,9 @@ pub enum ContentBlock {
     List {
         /// Whether it's numbered.
         ordered: bool,
+        /// Starting ordinal for an ordered list, when specified.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<u64>,
         /// Its items, in order.
         items: Vec<ListItem>,
     },
@@ -619,6 +634,12 @@ pub enum ContentBlock {
         src: String,
         /// Its title, if it has one.
         title: Option<String>,
+        /// Explicit width in pixels, when present (e.g. HTML `<img>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        /// Explicit height in pixels, when present (e.g. HTML `<img>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
     },
     /// A horizontal rule (---, ***, ___)
     HorizontalRule,
@@ -631,6 +652,100 @@ pub enum ContentBlock {
         /// The blocks inside it, parsed.
         blocks: Vec<ContentBlock>,
     },
+    /// Display or block-level math (`$$...$$`).
+    Math {
+        /// Raw LaTeX/TeX expression without the enclosing delimiters.
+        content: String,
+        /// True for display math blocks (`$$...$$`).
+        display: bool,
+    },
+    /// A footnote definition (`[^label]: ...`).
+    FootnoteDefinition {
+        /// Footnote label without the leading `[^` and trailing `]`.
+        label: String,
+        /// Parsed blocks inside the footnote body.
+        blocks: Vec<ContentBlock>,
+    },
+    /// A definition list (`term\n: definition`).
+    DefinitionList {
+        /// Term and definition groups in document order.
+        items: Vec<DefinitionListItem>,
+    },
+    /// A callout or admonition block (Obsidian `> [!TYPE]`, MkDocs `!!!`,
+    /// Docusaurus/MyST/Quarto `:::`).
+    Callout {
+        /// Canonical callout kind.
+        callout_type: CalloutType,
+        /// Original identifier as written.
+        identifier: String,
+        /// Optional callout title.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Whether the callout has a fold/collapse marker.
+        #[serde(default)]
+        foldable: bool,
+        /// Initial expanded state (`Some(true)` = `+`, `Some(false)` = `-`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initially_expanded: Option<bool>,
+        /// Optional metadata after `|` in Obsidian syntax.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<String>,
+        /// Raw body text of the callout.
+        content: String,
+        /// Parsed blocks inside the callout body.
+        blocks: Vec<ContentBlock>,
+    },
+}
+
+/// An entry in a [`ContentBlock::DefinitionList`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct DefinitionListItem {
+    /// Raw term text.
+    pub term: String,
+    /// Parsed inline elements of the term.
+    pub inline: Vec<InlineElement>,
+    /// One or more definitions, each containing parsed blocks.
+    pub definitions: Vec<Vec<ContentBlock>>,
+}
+
+impl DefinitionListItem {
+    /// Create a new definition list item.
+    #[must_use]
+    pub fn new(
+        term: String,
+        inline: Vec<InlineElement>,
+        definitions: Vec<Vec<ContentBlock>>,
+    ) -> Self {
+        Self {
+            term,
+            inline,
+            definitions,
+        }
+    }
+
+    /// Extract plain text from the term and its definitions.
+    #[must_use]
+    pub fn to_plain_text(&self) -> String {
+        let mut out: String = self
+            .inline
+            .iter()
+            .map(InlineElement::to_plain_text)
+            .collect();
+        for def in &self.definitions {
+            for block in def {
+                let text = block.to_plain_text();
+                if text.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&text);
+            }
+        }
+        out
+    }
 }
 
 impl ContentBlock {
@@ -709,6 +824,32 @@ impl ContentBlock {
                     format!("{}\n{}", summary, blocks_text)
                 }
             }
+            Self::Math { content, .. } => content.clone(),
+            Self::FootnoteDefinition { blocks, .. } => blocks
+                .iter()
+                .map(Self::to_plain_text)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::DefinitionList { items } => items
+                .iter()
+                .map(DefinitionListItem::to_plain_text)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Callout { title, blocks, .. } => {
+                let blocks_text: String = blocks
+                    .iter()
+                    .map(Self::to_plain_text)
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                match title.as_deref().filter(|t| !t.is_empty()) {
+                    Some(t) if blocks_text.is_empty() => t.to_string(),
+                    Some(t) => format!("{t}\n{blocks_text}"),
+                    None => blocks_text,
+                }
+            }
         }
     }
 }
@@ -718,6 +859,7 @@ impl ContentBlock {
 /// These represent inline formatting and links within text content.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum InlineElement {
     /// Plain text
     Text {
@@ -762,12 +904,55 @@ pub enum InlineElement {
         /// Relative line offset within parent block (for nested list items)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         line_offset: Option<usize>,
+        /// Explicit width in pixels, when present (e.g. HTML `<img>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        /// Explicit height in pixels, when present (e.g. HTML `<img>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
     },
     /// Strikethrough text (~~text~~)
     Strikethrough {
         /// The text inside the markers.
         value: String,
     },
+    /// Highlighted text (`==text==`)
+    Highlight {
+        /// The text inside the markers.
+        value: String,
+    },
+    /// Inline or display math (`$...$` or `$$...$$`).
+    Math {
+        /// Raw LaTeX/TeX expression without the enclosing delimiters.
+        value: String,
+        /// True for display math (`$$...$$`).
+        #[serde(default)]
+        display: bool,
+    },
+    /// A footnote reference (`[^label]`).
+    FootnoteReference {
+        /// Footnote label without `[^` and `]`.
+        label: String,
+    },
+    /// An inline footnote (`^[content]`).
+    InlineFootnote {
+        /// Raw text of the footnote.
+        content: String,
+        /// Parsed inline elements inside the footnote.
+        inline: Vec<InlineElement>,
+    },
+    /// Superscript text (`^text^`).
+    Superscript {
+        /// The text inside the markers.
+        value: String,
+    },
+    /// Subscript text (`~text~`).
+    Subscript {
+        /// The text inside the markers.
+        value: String,
+    },
+    /// An explicit hard line break.
+    HardBreak,
 }
 
 impl InlineElement {
@@ -796,18 +981,28 @@ impl InlineElement {
             | Self::Strong { value }
             | Self::Emphasis { value }
             | Self::Code { value }
-            | Self::Strikethrough { value } => value,
+            | Self::Strikethrough { value }
+            | Self::Highlight { value }
+            | Self::Math { value, .. }
+            | Self::Superscript { value }
+            | Self::Subscript { value } => value,
             Self::Link { text, .. } => text,
             Self::Image { alt, .. } => alt,
+            Self::FootnoteReference { .. } | Self::InlineFootnote { .. } => "",
+            Self::HardBreak => "\n",
         }
     }
 }
 
 /// A list item with optional checkbox and nested content.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct ListItem {
     /// For task lists: Some(true) = checked, Some(false) = unchecked, None = not a task
     pub checked: Option<bool>,
+    /// Raw checkbox status character for tasks (`' '`, `'x'`, `'/'`, `'-'`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<char>,
     /// Raw text content of the item
     pub content: String,
     /// Parsed inline elements
@@ -818,6 +1013,30 @@ pub struct ListItem {
 }
 
 impl ListItem {
+    /// Create a new list item.
+    #[must_use]
+    pub fn new(
+        checked: Option<bool>,
+        content: String,
+        inline: Vec<InlineElement>,
+        blocks: Vec<ContentBlock>,
+    ) -> Self {
+        Self {
+            checked,
+            task_status: checked.map(|c| if c { 'x' } else { ' ' }),
+            content,
+            inline,
+            blocks,
+        }
+    }
+
+    /// Set the raw checkbox status character on this task list item.
+    #[must_use]
+    pub fn with_task_status(mut self, status: Option<char>) -> Self {
+        self.task_status = status;
+        self
+    }
+
     /// Extract plain text from this list item.
     ///
     /// Returns the item's own text, then the text of each block nested in
@@ -827,12 +1046,12 @@ impl ListItem {
     /// ```
     /// use turbovault_core::{ListItem, InlineElement};
     ///
-    /// let item = ListItem {
-    ///     checked: Some(false),
-    ///     content: "Todo item".to_string(),
-    ///     inline: vec![InlineElement::Text { value: "Todo item".to_string() }],
-    ///     blocks: vec![],
-    /// };
+    /// let item = ListItem::new(
+    ///     Some(false),
+    ///     "Todo item".to_string(),
+    ///     vec![InlineElement::Text { value: "Todo item".to_string() }],
+    ///     vec![],
+    /// );
     /// assert_eq!(item.to_plain_text(), "Todo item");
     /// ```
     #[must_use]
@@ -884,12 +1103,25 @@ impl ListItem {
 fn nested_inline<'a>(blocks: &'a [ContentBlock], found: &mut Vec<&'a InlineElement>) {
     for block in blocks {
         match block {
-            ContentBlock::Paragraph { inline, .. } => found.extend(inline),
+            ContentBlock::Paragraph { inline, .. } | ContentBlock::Heading { inline, .. } => {
+                found.extend(inline);
+            }
             ContentBlock::List { items, .. } => {
                 found.extend(items.iter().flat_map(|item| &item.inline));
             }
-            ContentBlock::Blockquote { blocks, .. } | ContentBlock::Details { blocks, .. } => {
+            ContentBlock::Blockquote { blocks, .. }
+            | ContentBlock::Details { blocks, .. }
+            | ContentBlock::Callout { blocks, .. }
+            | ContentBlock::FootnoteDefinition { blocks, .. } => {
                 nested_inline(blocks, found);
+            }
+            ContentBlock::DefinitionList { items } => {
+                for item in items {
+                    found.extend(&item.inline);
+                    for def in &item.definitions {
+                        nested_inline(def, found);
+                    }
+                }
             }
             _ => {}
         }
@@ -1061,15 +1293,25 @@ impl VaultFile {
             .collect()
     }
 
-    /// Check if file contains a tag
+    /// Check if file contains a tag (case-insensitive, with or without leading `#`).
     pub fn has_tag(&self, tag: &str) -> bool {
+        let needle = tag.strip_prefix('#').unwrap_or(tag);
         if let Some(fm) = &self.frontmatter
-            && fm.tags().contains(&tag.to_string())
+            && let Some(serde_json::Value::Array(items)) = fm.data.get("tags")
+            && items.iter().any(|item| {
+                item.as_str().is_some_and(|raw| {
+                    let t = raw.trim();
+                    let t = t.strip_prefix('#').unwrap_or(t);
+                    unicase::eq(t, needle)
+                })
+            })
         {
             return true;
         }
 
-        self.tags.iter().any(|t| t.name == tag)
+        self.tags
+            .iter()
+            .any(|t| unicase::eq(t.name.as_str(), needle))
     }
 }
 
@@ -1136,36 +1378,37 @@ mod tests {
     /// elements are appended to the parent's `inline`.
     #[test]
     fn a_list_item_renders_its_nested_blocks_once() {
-        let child = ListItem {
-            checked: None,
-            content: "from the store".to_string(),
-            inline: vec![text("from the store")],
-            blocks: vec![],
-        };
-        let parent = ListItem {
-            checked: None,
-            content: "Buy milk".to_string(),
-            inline: vec![text("Buy milk"), text("from the store")],
-            blocks: vec![ContentBlock::List {
+        let child = ListItem::new(
+            None,
+            "from the store".to_string(),
+            vec![text("from the store")],
+            vec![],
+        );
+        let parent = ListItem::new(
+            None,
+            "Buy milk".to_string(),
+            vec![text("Buy milk"), text("from the store")],
+            vec![ContentBlock::List {
                 ordered: false,
+                start: None,
                 items: vec![child],
             }],
-        };
+        );
         assert_eq!(parent.to_plain_text(), "Buy milk\nfrom the store");
     }
 
     /// An item built by hand with only its own elements keeps all of them.
     #[test]
     fn a_list_item_without_copied_elements_keeps_its_own() {
-        let item = ListItem {
-            checked: None,
-            content: "Step".to_string(),
-            inline: vec![text("Step")],
-            blocks: vec![ContentBlock::Paragraph {
+        let item = ListItem::new(
+            None,
+            "Step".to_string(),
+            vec![text("Step")],
+            vec![ContentBlock::Paragraph {
                 content: "Detail".to_string(),
                 inline: vec![text("Detail")],
             }],
-        };
+        );
         assert_eq!(item.to_plain_text(), "Step\nDetail");
     }
 

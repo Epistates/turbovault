@@ -135,7 +135,10 @@ impl ReindexQueue {
     /// Enqueue a commit. Called from the substrate's [`turbovault_git::CommitHook`].
     /// Wakes any background drainer (GWS.14a) currently parked on `notify`.
     pub fn push(&self, commit: Oid) {
-        self.own.lock().unwrap().insert(commit);
+        self.own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(commit);
         self.push_with_origin(commit, CommitOrigin::Local);
     }
 
@@ -143,7 +146,12 @@ impl ReindexQueue {
     /// made it and [`Self::push`] already queued it. Returns whether it was
     /// queued.
     pub fn push_observed(&self, commit: Oid) -> bool {
-        if self.own.lock().unwrap().take(commit) {
+        if self
+            .own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(commit)
+        {
             return false;
         }
         self.push_external(commit);
@@ -183,23 +191,35 @@ impl ReindexQueue {
     /// Number of commits awaiting reindex. Snapshot; may change immediately
     /// after the read in concurrent contexts.
     pub fn pending_count(&self) -> usize {
-        self.pending.lock().unwrap().len()
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Most recent commit applied to the derived indexes. `None` until the
     /// drainer applies the first commit.
     pub fn cursor(&self) -> Option<Oid> {
-        *self.cursor.lock().unwrap()
+        *self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Pop the next pending commit. Returns `None` when the queue is empty.
     pub fn pop_front(&self) -> Option<PendingCommit> {
-        self.pending.lock().unwrap().pop_front()
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
     }
 
     /// Record that `commit` has been applied to the derived indexes.
     pub fn advance_cursor(&self, commit: Oid) {
-        *self.cursor.lock().unwrap() = Some(commit);
+        *self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(commit);
     }
 
     /// Drain ALL pending commits through the link graph, advancing the cursor
@@ -293,18 +313,13 @@ pub async fn watch_ref_changes(
     loop {
         tokio::time::sleep(interval).await;
         let current = read_head_oid(&vault_path).await;
-        if current != last_oid {
-            if let Some(new) = current {
-                // tlx.5: enqueue the whole first-parent range last_oid..new so a
-                // multi-commit jump (e.g. `git pull` of N commits) applies every
-                // intermediate diff, not just the tip. A non-ff move has no clean
-                // range — fall back to the tip alone (best-effort; the §8.4
-                // limitation, full coherence needs a restart).
-                for oid in first_parent_range_or_tip(&vault_path, last_oid, new).await {
-                    queue.push_observed(oid);
-                }
+        if current != last_oid
+            && let Some(new) = current
+        {
+            for oid in first_parent_range_or_tip(&vault_path, last_oid, new).await {
+                queue.push_observed(oid);
             }
-            last_oid = current;
+            last_oid = Some(new);
         }
     }
 }
@@ -374,6 +389,9 @@ pub async fn apply_commit_diff(
         let full_path = vault_root.join(rel_path);
 
         if *present_in_commit {
+            if !turbovault_core::is_note(&full_path) {
+                continue;
+            }
             // Re-parse from the working tree (which is HEAD post-materialize).
             // Then remove + add to clear stale edges from a prior version.
             match manager.parse_file(std::path::Path::new(rel_path)).await {
@@ -417,7 +435,7 @@ mod tests {
 
     fn init_repo(dir: &StdPath) {
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         git2::Repository::init_opts(dir, &opts).unwrap();
     }
 

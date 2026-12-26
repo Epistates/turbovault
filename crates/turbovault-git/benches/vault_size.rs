@@ -13,7 +13,7 @@ use turbovault_git::VaultRepo;
 fn vault_of(notes: usize) -> (TempDir, VaultRepo) {
     let tmp = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     git2::Repository::init_opts(tmp.path(), &opts).unwrap();
     let vr = VaultRepo::open(tmp.path()).unwrap();
     let body = "lorem ipsum dolor sit amet ".repeat(380);

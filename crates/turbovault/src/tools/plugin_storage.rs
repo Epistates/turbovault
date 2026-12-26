@@ -46,6 +46,27 @@ impl FilePluginStore {
                 "storage key {key:?} escapes the plugin namespace"
             )));
         }
+        if let Ok(meta) = tokio::fs::symlink_metadata(&resolved).await
+            && meta.file_type().is_symlink()
+        {
+            return Err(PluginError::invalid_input(format!(
+                "storage key {key:?} must not be a symlink"
+            )));
+        }
+        // Reject any symlink ancestor between `root` and `resolved`.
+        let mut cursor = root.clone();
+        if let Ok(rel) = resolved.strip_prefix(&root) {
+            for component in rel.components() {
+                cursor.push(component);
+                if let Ok(meta) = tokio::fs::symlink_metadata(&cursor).await
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(PluginError::invalid_input(format!(
+                        "storage key {key:?} traverses a symlink"
+                    )));
+                }
+            }
+        }
         Ok(resolved)
     }
 
@@ -67,10 +88,19 @@ fn io_error(error: std::io::Error) -> PluginError {
     PluginError::internal(error.to_string())
 }
 
+/// Maximum size of a single plugin storage value (64 MiB).
+const MAX_PLUGIN_VALUE_BYTES: u64 = 64 * 1024 * 1024;
+
 #[async_trait]
 impl PluginStore for FilePluginStore {
     async fn get(&self, vault: &str, key: &str) -> PluginResult<Option<Vec<u8>>> {
-        match tokio::fs::read(self.resolve(vault, key).await?).await {
+        let path = self.resolve(vault, key).await?;
+        let read = tokio::task::spawn_blocking(move || {
+            turbovault_core::safe_fs::read_regular_file(&path, MAX_PLUGIN_VALUE_BYTES)
+        })
+        .await
+        .map_err(|error| PluginError::internal(format!("storage read task failed: {error}")))?;
+        match read {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(io_error(error)),

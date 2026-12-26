@@ -186,17 +186,22 @@ impl SnapshotStore {
             let mut snapshots = Vec::new();
             for entry in std::fs::read_dir(&dir).map_err(Error::io)? {
                 let entry = entry.map_err(Error::io)?;
-                let metadata = entry.metadata().map_err(Error::io)?;
-                if metadata.is_file() {
+                let name = entry.file_name();
+                if turbovault_core::is_temp_file_name(&name.to_string_lossy()) {
+                    continue;
+                }
+                let metadata = std::fs::symlink_metadata(entry.path()).map_err(Error::io)?;
+                if metadata.file_type().is_file() {
                     let used = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                     snapshots.push((used, entry.path()));
                 }
             }
             // Most recently used first.
             snapshots.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
-            let cutoff = retention
-                .max_age_days
-                .map(|days| SystemTime::now() - Duration::from_secs(u64::from(days) * 86_400));
+            let cutoff = retention.max_age_days.and_then(|days| {
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(u64::from(days).saturating_mul(86_400)))
+            });
             let keep = retention.max_count.unwrap_or(usize::MAX);
 
             let mut deleted = 0;

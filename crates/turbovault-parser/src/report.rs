@@ -53,6 +53,20 @@ impl<'a> DestinationMap<'a> {
                 reference: false,
             });
         }
+        if span.starts_with('<')
+            && let Some(img) = crate::html_img::parse_img_tag(span, 0)
+        {
+            let raw = self
+                .source
+                .get(start + img.src_range.start..start + img.src_range.end)?;
+            let end = start + img.src_range.start + raw.find('#').unwrap_or(raw.len());
+            return Some(Destination {
+                path: start + img.src_range.start..end,
+                wiki: false,
+                angled: false,
+                reference: false,
+            });
+        }
         let (dest, reference) = if let Some((a, b)) = markdown_destination(span) {
             (start + a..start + b, false)
         } else {
@@ -162,6 +176,60 @@ pub struct EmbedView<'a> {
     pub page: Option<u32>,
 }
 
+/// A TeX math expression (`$...$` or `$$...$$`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MathExpression {
+    /// Raw expression text without enclosing delimiters.
+    pub value: String,
+    /// True for display math (`$$...$$`).
+    pub display: bool,
+    /// Position in the full document.
+    pub position: SourcePosition,
+}
+
+/// A highlighted span (`==text==`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Highlight {
+    /// Text inside the `==` markers.
+    pub value: String,
+    /// Position in the full document.
+    pub position: SourcePosition,
+}
+
+/// A footnote definition (`[^label]: ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Footnote {
+    /// Footnote label without `[^` and `]`.
+    pub label: String,
+    /// Position in the full document.
+    pub position: SourcePosition,
+}
+
+/// A footnote reference (`[^label]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FootnoteRef {
+    /// Footnote label without `[^` and `]`.
+    pub label: String,
+    /// Position in the full document.
+    pub position: SourcePosition,
+}
+
+/// A Pandoc citation group (`[@key]`, `[@a; @b]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PandocCitation {
+    /// Citation keys without leading `@`.
+    pub keys: Vec<String>,
+    /// Raw citation text as written.
+    pub raw: String,
+    /// Position in the full document.
+    pub position: SourcePosition,
+}
+
 /// An opt-in report bound to immutable source bytes. Legacy projections
 /// continue to avoid the hashing and indexing cost of this view.
 pub struct ParseReport<'a> {
@@ -182,15 +250,25 @@ pub struct ParseReport<'a> {
     pub sections: Vec<Section>,
     /// Paired comment ranges in the original source.
     pub comments: Vec<Range<usize>>,
-    /// Invalid properties and duplicate identifiers.
+    /// TeX math expressions in source order.
+    pub math: Vec<MathExpression>,
+    /// Highlighted spans (`==...==`) in source order.
+    pub highlights: Vec<Highlight>,
+    /// Footnote definitions (`[^label]: ...`) in source order.
+    pub footnotes: Vec<Footnote>,
+    /// Footnote references (`[^label]`) in source order.
+    pub footnote_refs: Vec<FootnoteRef>,
+    /// Pandoc citation groups (`[@key]`) in source order (when enabled by dialect).
+    pub citations: Vec<PandocCitation>,
+    /// Invalid properties, duplicate identifiers, footnote/comment issues.
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> ParseReport<'a> {
     /// Version of the report contract, independent of the source revision.
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
 
-    /// Parse and materialize editor indexes.
+    /// Parse and materialize editor indexes using the default Obsidian dialect.
     ///
     /// ```
     /// use turbovault_parser::{ParseReport, DestinationMap};
@@ -203,13 +281,22 @@ impl<'a> ParseReport<'a> {
     /// assert_eq!(report.utf16_position(link.position.offset), Some((1, 4)));
     /// ```
     pub fn parse(source: &'a str) -> Self {
-        let mut engine = crate::engine::ParseEngine::new(source);
+        Self::parse_with_dialect(source, crate::MarkdownDialect::Obsidian)
+    }
+
+    /// Parse and materialize editor indexes for a specific [`crate::MarkdownDialect`].
+    pub fn parse_with_dialect(source: &'a str, dialect: crate::MarkdownDialect) -> Self {
+        let mut engine = crate::engine::ParseEngine::with_dialect(source, dialect);
         engine.collect_fields = true;
+        engine.collect_extras = true;
         let result = engine.parse(&ParseOptions::all());
         let index = engine.index;
+        let features = dialect.features();
         let mut diagnostics = Vec::new();
         let mut body_start = result.body_start;
-        if let Some(block) = frontmatter_block(source) {
+        if (features.frontmatter_yaml || features.frontmatter_toml || features.frontmatter_json)
+            && let Some(block) = frontmatter_block(source)
+        {
             body_start = block.body_start;
             if result.property_error {
                 diagnostics.push(Diagnostic {
@@ -228,10 +315,45 @@ impl<'a> ParseReport<'a> {
                 position,
             });
         }
-        let comments = crate::comment_ranges(&source[body_start..])
-            .into_iter()
-            .map(|r| body_start + r.start..body_start + r.end)
-            .collect();
+        if let Some(position) = result.unclosed_comment {
+            diagnostics.push(Diagnostic {
+                code: "unclosed_comment",
+                position,
+            });
+        }
+        if features.footnotes {
+            let defined: std::collections::HashSet<&str> =
+                result.footnotes.iter().map(|f| f.label.as_str()).collect();
+            let referenced: std::collections::HashSet<&str> = result
+                .footnote_refs
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect();
+            for r in &result.footnote_refs {
+                if !defined.contains(r.label.as_str()) {
+                    diagnostics.push(Diagnostic {
+                        code: "unresolved_footnote_ref",
+                        position: r.position,
+                    });
+                }
+            }
+            for f in &result.footnotes {
+                if !referenced.contains(f.label.as_str()) {
+                    diagnostics.push(Diagnostic {
+                        code: "unused_footnote_def",
+                        position: f.position,
+                    });
+                }
+            }
+        }
+        let comments = if features.comments {
+            crate::comment_ranges(&source[body_start..])
+                .into_iter()
+                .map(|r| body_start + r.start..body_start + r.end)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut sections = Vec::<Section>::new();
         let mut stack = Vec::<usize>::new();
         for (i, h) in result.headings.iter().enumerate() {
@@ -284,6 +406,11 @@ impl<'a> ParseReport<'a> {
             block_ids,
             sections,
             comments,
+            math: result.math,
+            highlights: result.highlights,
+            footnotes: result.footnotes,
+            footnote_refs: result.footnote_refs,
+            citations: result.citations,
             diagnostics,
             index,
         }

@@ -7,7 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = true
-description = "MCP tools implementation using turbomcp"
+description = "MCP tools implementation for Obsidian vault operations"
 readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
@@ -31,7 +31,7 @@ yaml_serde = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 shellexpand = { workspace = true }
-urlencoding = "2"
+percent-encoding = { workspace = true }
 uuid = { workspace = true }
 rayon = { workspace = true }
 aho-corasick = { workspace = true }

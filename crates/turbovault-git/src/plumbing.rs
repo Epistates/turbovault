@@ -82,9 +82,11 @@ impl VaultRepo {
                         path: path.as_bytes().to_vec(),
                     })?;
                 }
-                TreeChange::Remove { path } => {
-                    index.remove_path(Path::new(path))?;
-                }
+                TreeChange::Remove { path } => match index.remove_path(Path::new(path)) {
+                    Ok(()) => {}
+                    Err(e) if e.code() == git2::ErrorCode::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                },
             }
         }
         Ok(index.write_tree_to(repo)?)
@@ -244,7 +246,7 @@ mod tests {
     fn open_unborn() -> (TempDir, VaultRepo) {
         let tmp = TempDir::new().unwrap();
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         Repository::init_opts(tmp.path(), &opts).unwrap();
         let vr = VaultRepo::open(tmp.path()).unwrap();
         (tmp, vr)

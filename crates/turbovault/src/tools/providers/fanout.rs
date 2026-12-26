@@ -146,7 +146,7 @@ impl FanoutProvider {
     #[tool(
         description = "Work in a private Git worktree of the vault, then merge it back or throw it away. `begin`: open the worktree, registered as its own vault, so a long piece of work can be written there without touching the vault; switch to it with set_active_vault or name it in `vault`. `commit`: merge the fanout's work back into its base vault, then remove the worktree and unregister it; if the merge can't land (a conflict, a base vault with uncommitted changes in the way, or `fast-forward` after the base moved), the fanout stays open with its work, to retry or abandon. `abandon`: remove the worktree and everything written there, leaving the base vault unchanged; does nothing if no fanout is active. `commit` and `abandon` work from the base vault or the fanout itself. Git-backed vaults only; for a few files at once, batch_execute is simpler.",
         title = "Fanout",
-        tags = ["write", "git"],
+        tags("write", "git"),
         read_only = false,
         destructive = true,
         idempotent = false,
@@ -164,7 +164,7 @@ impl FanoutProvider {
             "With `commit`: message for the merge commit. A message naming the fanout is used when omitted."
         )]
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         match action {
             FanoutAction::Begin => self.fanout_begin(merge_strategy).await,
             FanoutAction::Commit => self.fanout_commit(merge_strategy, commit_message).await,
@@ -175,7 +175,7 @@ impl FanoutProvider {
     #[tool(
         description = "List fanout worktrees left behind by a server session that ended before committing or abandoning them. Their work is kept on the `wip/<id>` branch each one names; a person can merge it with `git merge`, or remove it with `git worktree remove` and `git branch -D`.",
         title = "List Orphan Fanouts",
-        tags = ["read", "git"],
+        tags("read", "git"),
         read_only = true,
         destructive = false,
         idempotent = true,
@@ -186,7 +186,7 @@ impl FanoutProvider {
         &self,
         #[description("Only this vault's orphans, by name. Omit to check every Git-backed vault.")]
         vault: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let orphans = self
             .scan_orphan_fanouts(vault.as_deref())
             .await
@@ -199,16 +199,16 @@ impl FanoutProvider {
                 orphans,
             },
         )
-        .to_json()
+        .to_output()
     }
 }
 
 impl FanoutProvider {
-    async fn fanout_begin(&self, merge_strategy: Option<String>) -> McpResult<serde_json::Value> {
+    async fn fanout_begin(&self, merge_strategy: Option<String>) -> McpResult<ToolOutput> {
         let base_vault = self.get_active_vault_name().await?;
         let base_config = self.call_vault_config().await?;
         if base_config.write_backend != WriteBackend::Git {
-            return Err(McpError::unavailable(
+            return Err(unavailable(
                 "fanouts require write_backend=git; this vault writes files directly".to_string(),
             ));
         }
@@ -289,7 +289,7 @@ impl FanoutProvider {
             },
         )
         .with_next_steps(&["set_active_vault", "fanout", "fanout"])
-        .to_json()
+        .to_output()
     }
 
     /// Refuse to merge a fanout whose changes the base vault's own rules
@@ -329,7 +329,7 @@ impl FanoutProvider {
         &self,
         merge_strategy: Option<String>,
         commit_message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> McpResult<ToolOutput> {
         let (base_vault, record) = self.active_record().await.ok_or_else(|| {
             McpError::invalid_params(
                 "no active fanout; call fanout with action `begin` first".to_string(),
@@ -386,10 +386,10 @@ impl FanoutProvider {
             },
         )
         .with_next_step("vault_health")
-        .to_json()
+        .to_output()
     }
 
-    async fn fanout_abandon(&self) -> McpResult<serde_json::Value> {
+    async fn fanout_abandon(&self) -> McpResult<ToolOutput> {
         let Some((base_vault, record)) = self.active_record().await else {
             return StandardResponse::new(
                 self.get_active_vault_name().await.unwrap_or_default(),
@@ -399,7 +399,7 @@ impl FanoutProvider {
                     fanout_id: None,
                 },
             )
-            .to_json();
+            .to_output();
         };
         let config = self
             .multi_vault_mgr
@@ -432,7 +432,7 @@ impl FanoutProvider {
                 fanout_id: Some(record.fanout_id),
             },
         )
-        .to_json()
+        .to_output()
     }
 }
 

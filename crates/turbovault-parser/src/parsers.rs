@@ -14,12 +14,28 @@ pub mod link_utils;
 /// Uses the unified ParseEngine internally for efficient, single-source parsing.
 pub struct Parser {
     vault_root: PathBuf,
+    dialect: crate::MarkdownDialect,
 }
 
 impl Parser {
-    /// Create a new parser for the given vault root.
+    /// Create a new parser for the given vault root using [`crate::MarkdownDialect::Obsidian`].
     pub fn new(vault_root: PathBuf) -> Self {
-        Self { vault_root }
+        Self {
+            vault_root,
+            dialect: crate::MarkdownDialect::Obsidian,
+        }
+    }
+
+    /// Configure the [`crate::MarkdownDialect`] used by this parser.
+    #[must_use]
+    pub fn with_dialect(mut self, dialect: crate::MarkdownDialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// Get the configured dialect.
+    pub fn dialect(&self) -> crate::MarkdownDialect {
+        self.dialect
     }
 
     /// Get the vault root path.
@@ -70,7 +86,8 @@ impl Parser {
         let content = &vault_file.content;
 
         // Use ParseEngine with source file for vault-aware parsing
-        let engine = ParseEngine::with_source_file(content, &vault_file.path);
+        let engine =
+            ParseEngine::with_source_file_and_dialect(content, &vault_file.path, self.dialect);
         let result = engine.parse(&ParseOptions::all());
 
         // Transfer results to VaultFile

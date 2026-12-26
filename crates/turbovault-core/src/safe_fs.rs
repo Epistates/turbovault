@@ -273,15 +273,24 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
 }
 
 /// Make the file or folder at `path` accessible to its owner only: 0600 for
-/// a file and 0700 for a folder on Unix. Elsewhere it does nothing.
+/// a file and 0700 for a folder on Unix. Refuses symlinks so a link placed at
+/// `path` cannot redirect the permission change. Elsewhere it does nothing.
 pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path)?;
-        let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
-        if metadata.permissions().mode() & 0o777 != mode {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(not_a_regular_file("refusing to chmod a symlink"));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let opened = file.metadata()?;
+        let mode = if opened.is_dir() { 0o700 } else { 0o600 };
+        if opened.permissions().mode() & 0o777 != mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
     }
     #[cfg(not(unix))]

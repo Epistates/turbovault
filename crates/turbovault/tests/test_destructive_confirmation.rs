@@ -10,20 +10,26 @@
 //! showed a path as typed, so a symlink read as the folder holding it.
 
 mod mcp_session;
+use mcp_session::Direct;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 
 use mcp_session::RecordingSession;
 
-fn context(session: &Arc<RecordingSession>) -> RequestContext {
-    RequestContext::new()
-        .with_session(session.clone() as Arc<dyn turbomcp_core::session::McpSession>)
+/// Who makes a call: a client that can't be asked anything, or one whose
+/// user answers as `session` says.
+enum Caller {
+    Plain,
+    Session(Arc<RecordingSession>),
+}
+
+fn context(session: &Arc<RecordingSession>) -> Caller {
+    Caller::Session(Arc::clone(session))
 }
 
 fn declining() -> Arc<RecordingSession> {
@@ -39,12 +45,25 @@ async fn call(
     server: &ObsidianMcpServer,
     name: &str,
     arguments: Value,
-    ctx: &RequestContext,
+    ctx: &Caller,
 ) -> Result<Value, String> {
-    match server.call_tool(name, arguments, ctx).await {
-        Ok(result) if result.is_error() => Err(result.first_text().unwrap_or_default().to_string()),
+    let result = match ctx {
+        Caller::Plain => server
+            .call(name, arguments)
+            .await
+            .map_err(|e| e.to_string()),
+        Caller::Session(session) => session
+            .connect(server)
+            .await
+            .call_tool(name)
+            .arguments(arguments)
+            .await
+            .map_err(|e| e.to_string()),
+    };
+    match result {
+        Ok(result) if result.is_error => Err(result.text_content().unwrap_or_default()),
         Ok(result) => Ok(result.structured_content.unwrap_or(Value::Null)),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error),
     }
 }
 
@@ -76,7 +95,7 @@ async fn server_with(vault: &Path) -> ObsidianMcpServer {
         &server,
         "add_vault",
         json!({"name": "main", "path": vault.to_string_lossy()}),
-        &RequestContext::new(),
+        &Caller::Plain,
     )
     .await
     .expect("register the vault");
@@ -118,7 +137,7 @@ async fn a_blind_write_over_a_note_asks_and_a_no_stops_it() {
         &server,
         "read_note",
         json!({"path": "Thesis.md"}),
-        &RequestContext::new(),
+        &Caller::Plain,
     )
     .await
     .unwrap()["data"]["hash"]
@@ -227,7 +246,7 @@ async fn a_batch_too_large_to_name_is_refused_rather_than_summarized() {
         &server,
         "batch_execute",
         json!({"operations": operations}),
-        &RequestContext::new(),
+        &Caller::Plain,
     )
     .await
     .expect("no prompt, no refusal");
@@ -355,7 +374,7 @@ async fn rolling_back_a_create_asks_because_it_deletes_the_note() {
     let vault = TempDir::new().unwrap();
     write(vault.path(), "A.md", "# A\n");
     let server = server_with(vault.path()).await;
-    let plain = RequestContext::new();
+    let plain = Caller::Plain;
     call(
         &server,
         "write_note",

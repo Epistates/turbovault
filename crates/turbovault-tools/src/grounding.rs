@@ -279,7 +279,21 @@ fn collect_prose(block: &ContentBlock, out: &mut String) {
                 out.push('\n');
             }
         }
-        // Headings, code, tables, images, rules, details: not prose claims.
+        ContentBlock::Callout { blocks, .. } => {
+            for inner in blocks {
+                collect_prose(inner, out);
+            }
+        }
+        ContentBlock::DefinitionList { items } => {
+            for item in items {
+                for def in &item.definitions {
+                    for inner in def {
+                        collect_prose(inner, out);
+                    }
+                }
+            }
+        }
+        // Headings, code, tables, images, rules, details, math, footnotes: not prose claims.
         _ => {}
     }
 }

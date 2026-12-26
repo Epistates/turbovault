@@ -25,21 +25,37 @@ use crate::lexical::LexicalIndex;
 use crate::router::{FusedResult, reciprocal_rank_fusion};
 use crate::store::{ChunkRecord, NoteRecord};
 
+/// Compute a fixed-length hex digest for a vault-relative note path so
+/// persistent storage keys never exceed `MAX_KEY_LEN` regardless of path length.
+pub fn note_path_digest(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Characters of chunk text kept in a [`SearchHit::preview`].
 const PREVIEW_CHARS: usize = 200;
 
-/// Render visible text for embedding. A failed render falls back to
-/// Markdown with paired comments removed. Skip the text if even the
-/// visibility pass fails.
+/// Render visible body text (frontmatter stripped) for embedding. A failed
+/// render falls back to Markdown with paired comments removed.
 fn plain_text(path: &str, content: &str) -> String {
+    let body = match turbovault_parser::frontmatter_block(content) {
+        Some(block) => &content[block.body_start..],
+        None => content,
+    };
     std::panic::catch_unwind(|| {
         #[cfg(test)]
-        tests::panic_on_marker(content);
-        turbovault_parser::to_plain_text(content)
+        tests::panic_on_marker(body);
+        turbovault_parser::to_plain_text(body)
     })
     .unwrap_or_else(|_| {
         tracing::warn!("Plain text rendering failed for {path}, using filtered Markdown");
-        std::panic::catch_unwind(|| turbovault_parser::visible_body(content).into_owned())
+        std::panic::catch_unwind(|| turbovault_parser::visible_body(body).into_owned())
             .unwrap_or_default()
     })
 }
@@ -184,6 +200,11 @@ impl IndexEngine {
         }
         let lexical = LexicalIndex::from_chunks(lexical_chunks);
 
+        let max_restored = notes
+            .iter()
+            .flat_map(|n| n.chunks.iter().map(|c| c.id))
+            .max()
+            .unwrap_or(0);
         let mut state = self.state.lock().await;
         state.notes = notes
             .into_iter()
@@ -193,8 +214,10 @@ impl IndexEngine {
         state.dense = dense;
         state.lexical = lexical;
         drop(state);
-        self.next_chunk_id
-            .store(next_chunk_id.max(1), Ordering::SeqCst);
+        self.next_chunk_id.store(
+            next_chunk_id.max(max_restored.saturating_add(1)).max(1),
+            Ordering::SeqCst,
+        );
         Ok(())
     }
 
@@ -208,7 +231,7 @@ impl IndexEngine {
         let plain = plain_text(path, content);
         let file_hash = content_hash(plain.as_bytes());
 
-        let mut state = self.state.lock().await;
+        let state = self.state.lock().await;
         if state
             .notes
             .get(path)
@@ -255,6 +278,8 @@ impl IndexEngine {
             .iter()
             .map(|&index| chunk_texts[index].to_string())
             .collect();
+        drop(state);
+
         let new_vectors = if texts_to_embed.is_empty() {
             Vec::new()
         } else {
@@ -267,20 +292,30 @@ impl IndexEngine {
                 texts_to_embed.len()
             )));
         }
+
+        let mut state = self.state.lock().await;
+        if state
+            .notes
+            .get(path)
+            .is_some_and(|existing| existing.content_hash == file_hash)
+        {
+            return Ok(false);
+        }
         let mut new_vectors = embed_positions.into_iter().zip(new_vectors);
         let mut next_new = new_vectors.next();
 
         let total_chunks = ranges.len() as u32;
         let mut new_chunks = Vec::with_capacity(ranges.len());
+        let mut is_reused = Vec::with_capacity(ranges.len());
         for (index, (&(start, end), hash)) in ranges.iter().zip(new_hashes.iter()).enumerate() {
-            let (id, vector) = match reuse[index] {
+            let (id, vector, reused) = match reuse[index] {
                 Some(existing_id) => {
                     let vector = old_vectors.get(&existing_id).cloned().ok_or_else(|| {
                         VectorError::Index(format!(
                             "chunk {existing_id} was marked reusable but had no stored vector"
                         ))
                     })?;
-                    (existing_id, vector)
+                    (existing_id, vector, true)
                 }
                 None => {
                     let (position, vector) = next_new.take().ok_or_else(|| {
@@ -290,9 +325,14 @@ impl IndexEngine {
                     })?;
                     debug_assert_eq!(position, index);
                     next_new = new_vectors.next();
-                    (self.next_chunk_id.fetch_add(1, Ordering::SeqCst), vector)
+                    (
+                        self.next_chunk_id.fetch_add(1, Ordering::SeqCst),
+                        vector,
+                        false,
+                    )
                 }
             };
+            is_reused.push(reused);
             new_chunks.push(ChunkRecord {
                 id,
                 chunk_index: index as u32,
@@ -310,10 +350,14 @@ impl IndexEngine {
             state.lexical.remove(*id);
             state.chunk_owner.remove(id);
         }
-        for chunk in &new_chunks {
-            state.dense.upsert(chunk.id, chunk.vector.clone())?;
-            state.lexical.upsert(chunk.id, &chunk.text);
-            state.chunk_owner.insert(chunk.id, path.to_string());
+        for (chunk, reused) in new_chunks.iter().zip(is_reused) {
+            // Reused chunks are already indexed in HNSW; only upsert newly
+            // embedded chunks so unchanged chunks don't trigger full rebuilds.
+            if !reused {
+                state.dense.upsert(chunk.id, chunk.vector.clone())?;
+                state.lexical.upsert(chunk.id, &chunk.text);
+                state.chunk_owner.insert(chunk.id, path.to_string());
+            }
         }
         state.notes.insert(
             path.to_string(),

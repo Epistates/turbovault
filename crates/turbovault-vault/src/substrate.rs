@@ -175,14 +175,42 @@ fn changes_to_outcome(changes: &[Change]) -> Vec<(String, bool)> {
 /// remove the source" deleted the note when both were the same file. Both
 /// ends of a rename count, so a rename onto itself is refused too.
 fn ensure_one_change_per_path(plan: &ChangePlan) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    for path in plan.touched_paths() {
-        if seen.contains(&path) {
-            return Err(Error::validation_error(format!(
-                "duplicate change for path {path} in one plan"
-            )));
+    let mut exact = std::collections::HashSet::new();
+    let mut folded_writes = std::collections::HashSet::new();
+    let mut folded_removes = std::collections::HashSet::new();
+    for change in &plan.changes {
+        match change {
+            Change::Upsert { path, .. } => {
+                let key = turbovault_core::fold_file_name(path);
+                if !exact.insert(path.as_str()) || !folded_writes.insert(key) {
+                    return Err(Error::validation_error(format!(
+                        "duplicate change for path {path} in one plan"
+                    )));
+                }
+            }
+            Change::Remove { path } => {
+                let key = turbovault_core::fold_file_name(path);
+                if !exact.insert(path.as_str()) || !folded_removes.insert(key) {
+                    return Err(Error::validation_error(format!(
+                        "duplicate change for path {path} in one plan"
+                    )));
+                }
+            }
+            Change::Rename { from, to } => {
+                let from_key = turbovault_core::fold_file_name(from);
+                let to_key = turbovault_core::fold_file_name(to);
+                if !exact.insert(from.as_str())
+                    || !exact.insert(to.as_str())
+                    || !folded_removes.insert(from_key)
+                    || !folded_writes.insert(to_key)
+                {
+                    let path = if from == to { to } else { from };
+                    return Err(Error::validation_error(format!(
+                        "duplicate change for path {path} in one plan"
+                    )));
+                }
+            }
         }
-        seen.insert(path);
     }
     Ok(())
 }
@@ -309,10 +337,11 @@ impl DirectSubstrate {
                 Err(e) => return Err(e),
             }
             safe_fs::require_real_dir(&state_dir)?;
-            let file = safe_fs::no_follow(std::fs::OpenOptions::new().create(true))
-                .truncate(false)
-                .write(true)
-                .open(state_dir.join("write.lock"))?;
+            let file =
+                safe_fs::owner_only(safe_fs::no_follow(std::fs::OpenOptions::new().create(true)))
+                    .truncate(false)
+                    .write(true)
+                    .open(state_dir.join("write.lock"))?;
             file.lock()?;
             Ok(file)
         })
@@ -605,7 +634,13 @@ impl DirectSubstrate {
                 return write_guarded_under(&root, &source, &bytes, create, recheck);
             }
             if let Some((target, replaced)) = destination {
-                create_dir_all_under(&root, target.parent().expect("vault path"))?;
+                let target_parent = target.parent().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "destination has no parent directory",
+                    )
+                })?;
+                create_dir_all_under(&root, target_parent)?;
                 recheck()?;
                 if replaced.is_none() && std::fs::symlink_metadata(&target).is_err() {
                     rename_new(&source, &target)
@@ -763,16 +798,21 @@ fn mark_replaced_by_move(metadata: Option<&serde_json::Value>) -> Option<serde_j
 }
 
 /// Whether `a` and `b` name one file: a rename that only changes the case of
-/// a name, on a filesystem that ignores case.
+/// a name, on a filesystem that ignores case. Uses `symlink_metadata` so a
+/// symlink pointing to the target is never treated as the target itself.
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
         #[cfg(unix)]
         (Ok(a), Ok(b)) => {
             use std::os::unix::fs::MetadataExt;
             (a.dev(), a.ino()) == (b.dev(), b.ino())
         }
         #[cfg(not(unix))]
-        (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
+        (Ok(ma), Ok(mb)) => {
+            !ma.file_type().is_symlink()
+                && !mb.file_type().is_symlink()
+                && std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+        }
         _ => false,
     }
 }
@@ -1647,7 +1687,7 @@ mod tests {
 
     fn init_repo(dir: &std::path::Path) {
         let mut opts = git2::RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").unwrap();
         git2::Repository::init_opts(dir, &opts).unwrap();
     }
 

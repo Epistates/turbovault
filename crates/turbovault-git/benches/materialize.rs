@@ -12,7 +12,7 @@ use turbovault_git::VaultRepo;
 fn setup_repo_with_n_files(n: usize) -> (TempDir, VaultRepo, git2::Oid, Vec<String>) {
     let tmp = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     git2::Repository::init_opts(tmp.path(), &opts).unwrap();
     let vr = VaultRepo::open(tmp.path()).unwrap();
     let mut txn = ChangePlan::new("seed");

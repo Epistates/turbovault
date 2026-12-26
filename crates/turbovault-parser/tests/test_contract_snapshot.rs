@@ -133,7 +133,9 @@ fn every_code_block_points_at_a_real_fence() {
                     end_line,
                     ..
                 } => out.push((*start_line, *end_line)),
-                ContentBlock::Blockquote { blocks, .. } => collect(blocks, out),
+                ContentBlock::Blockquote { blocks, .. } | ContentBlock::Callout { blocks, .. } => {
+                    collect(blocks, out)
+                }
                 ContentBlock::List { items, .. } => {
                     for item in items {
                         collect(&item.blocks, out);

@@ -203,14 +203,21 @@ impl LinkGraph {
     /// The folded names of the folders and the file in `path`, inside the
     /// vault: `Projects/2024/Plan.md` as `[projects, 2024, plan]`.
     fn name_parts(&self, path: &Path) -> Vec<String> {
-        self.relative(path)
+        let mut parts: Vec<String> = self
+            .relative(path)
             .components()
             .filter_map(|component| match component {
                 Component::Normal(name) => name.to_str(),
                 _ => None,
             })
-            .map(name_key)
-            .collect()
+            .map(turbovault_core::fold_link_name)
+            .collect();
+        if let Some(last) = parts.last_mut()
+            && let Some(stripped) = last.strip_suffix(".md")
+        {
+            *last = stripped.to_string();
+        }
+        parts
     }
 
     /// The folders `path` is in, as [`Self::name_parts`] gives them: where a
@@ -388,6 +395,10 @@ impl LinkGraph {
     /// it belongs: an edge, the quiet links or the broken links.
     fn put(&mut self, source: NodeIndex, standing: Standing, mut link: Link) {
         link.is_valid = standing != Standing::Broken;
+        link.resolved_target = match standing {
+            Standing::Edge(note) => Some(self.graph[note].clone()),
+            Standing::Quiet | Standing::Broken => None,
+        };
         match standing {
             Standing::Edge(note) => {
                 self.graph.add_edge(source, note, link);
@@ -1094,35 +1105,31 @@ impl Target {
         }
         let last = names.last()?;
         let rooted = path.starts_with(['/', '\\']);
+        let mut key_parts: Vec<String> = names
+            .iter()
+            .map(|name| turbovault_core::fold_link_name(name))
+            .collect();
+        if let Some(last_key) = key_parts.last_mut()
+            && let Some(stripped) = last_key.strip_suffix(".md")
+        {
+            *last_key = stripped.to_string();
+        }
         Some(Self {
             rooted,
             ups: if rooted { 0 } else { ups },
             parts: names.len(),
             attachment_extension: has_attachment_extension(last),
-            key: names
-                .iter()
-                .map(|name| name_key(name))
-                .collect::<Vec<_>>()
-                .join("/"),
+            key: key_parts.join("/"),
         })
     }
 }
 
-/// A file or folder name as the indexes key it: folded
-/// ([`turbovault_core::fold_link_name`]) and without a trailing `.md`.
-fn name_key(name: &str) -> String {
-    let mut key = turbovault_core::fold_link_name(name);
-    if key.ends_with(".md") {
-        key.truncate(key.len() - ".md".len());
-    }
-    key
-}
-
-/// A file's stem as `LinkGraph::file_index` keys it.
+/// A file's stem as `LinkGraph::file_index` keys it (stripping `.md` only,
+/// matching `name_parts` on non-`.md` attachments).
 fn stem_key(path: &Path) -> Option<String> {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .map(turbovault_core::fold_link_name)
+    let name = path.file_name()?.to_str()?;
+    let folded = turbovault_core::fold_link_name(name);
+    Some(folded.strip_suffix(".md").unwrap_or(&folded).to_string())
 }
 
 /// The most trailing parts of a path a link can name a note by, besides

@@ -1,23 +1,55 @@
 //! Integration tests for tool visibility filtering applied to ObsidianMcpServer.
 //!
-//! These tests exercise ToolVisibilitySettings -> VisibilityLayer end-to-end
-//! without starting a network server.
+//! These tests exercise ToolVisibilitySettings end to end, through a client
+//! connected in memory, without starting a network server.
 
-use turbomcp::{McpHandler, RequestContext, VisibilityLayer};
-use turbomcp_core::ErrorKind;
+use turbomcp::McpServerCore;
+use turbomcp::client::Client;
 use turbovault::ObsidianMcpServer;
 use turbovault::tool_visibility::ToolVisibilitySettings;
+
+mod mcp_session;
+use mcp_session::{Direct, RecordingSession};
 
 fn make_server() -> ObsidianMcpServer {
     ObsidianMcpServer::new().expect("server creation must not fail without a vault")
 }
 
-fn ctx() -> RequestContext {
-    RequestContext::new()
+/// A client of a server built with `settings`.
+async fn client_with(settings: ToolVisibilitySettings) -> Client {
+    let server = make_server();
+    let builder = settings.apply_to_server(&server);
+    RecordingSession::plain().connect_to(&server, builder).await
 }
 
-fn tool_names(layer: &impl McpHandler) -> Vec<String> {
-    layer.list_tools().into_iter().map(|t| t.name).collect()
+async fn tool_names(client: &Client) -> Vec<String> {
+    client
+        .list_all_tools()
+        .await
+        .expect("tools/list")
+        .into_iter()
+        .map(|t| t.name)
+        .collect()
+}
+
+/// The JSON-RPC error a call to `name` gets, with the name taken out, or
+/// `None` when the call is answered with a result.
+async fn refusal(
+    client: &Client,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Option<(i32, String)> {
+    let error = client.call_tool(name).arguments(arguments).await.err()?;
+    let rpc = error.as_rpc().unwrap_or_else(|| panic!("{name}: {error}"));
+    Some((rpc.code, rpc.message.replace(name, "<tool>")))
+}
+
+/// Whether a call to `name` is refused exactly as one to a tool that does
+/// not exist.
+async fn refused_as_unknown(client: &Client, name: &str, arguments: serde_json::Value) -> bool {
+    let unknown = refusal(client, "no_such_tool", serde_json::json!({})).await;
+    assert!(unknown.is_some(), "an unknown tool must be refused");
+    refusal(client, name, arguments).await == unknown
 }
 
 #[test]
@@ -38,7 +70,7 @@ fn server_advertises_its_website() {
 #[test]
 fn mutating_tool_descriptions_match_current_safety_contract() {
     let server = make_server();
-    let tools = server.list_tools();
+    let tools = server.catalog();
 
     let batch = tools
         .iter()
@@ -79,17 +111,13 @@ async fn batch_response_reports_partial_failure_contract() {
         .expect("register vault");
 
     let result = server
-        .call_tool(
-            "batch_execute",
-            serde_json::json!({
+        .call("batch_execute", serde_json::json!({
                 "operations": [
                     {"type": "CreateNote", "path": "created.md", "content": "# Created"},
                     {"type": "WriteNote", "path": "blocker.md", "content": "# Never lands", "expected_hash": "blind"},
                     {"type": "CreateNote", "path": "later.md", "content": "# Later"}
                 ]
-            }),
-            &ctx(),
-        )
+            }))
         .await
         .expect("batch tool returns a structured failed batch");
 
@@ -155,7 +183,7 @@ async fn a_batch_refused_before_it_writes_names_the_operation_and_warns_of_nothi
         .expect("register vault");
 
     let result = server
-        .call_tool(
+        .call(
             "batch_execute",
             serde_json::json!({
                 "operations": [
@@ -163,7 +191,6 @@ async fn a_batch_refused_before_it_writes_names_the_operation_and_warns_of_nothi
                     {"type": "CreateNote", "path": "taken.md", "content": "# Again"}
                 ]
             }),
-            &ctx(),
         )
         .await
         .expect("a structured failed batch");
@@ -213,7 +240,7 @@ async fn batch_records_are_compact_and_carry_the_new_hash() {
     let body = "x".repeat(4096);
 
     let result = server
-        .call_tool(
+        .call(
             "batch_execute",
             serde_json::json!({
                 "operations": [
@@ -221,7 +248,6 @@ async fn batch_records_are_compact_and_carry_the_new_hash() {
                     {"type": "MoveNote", "from": "old.md", "to": "archive/new.md"}
                 ]
             }),
-            &ctx(),
         )
         .await
         .expect("batch runs");
@@ -267,11 +293,7 @@ async fn batch_records_are_compact_and_carry_the_new_hash() {
 
     // The hash is the one read_note gives, so a later write can pass it.
     let read = server
-        .call_tool(
-            "read_note",
-            serde_json::json!({"path": "archive/new.md"}),
-            &ctx(),
-        )
+        .call("read_note", serde_json::json!({"path": "archive/new.md"}))
         .await
         .expect("read");
     let read = read.structured_content.expect("structured content");
@@ -280,9 +302,8 @@ async fn batch_records_are_compact_and_carry_the_new_hash() {
 
 #[tokio::test]
 async fn default_settings_list_the_core_tools_and_keep_advanced_ones_callable() {
-    let layer =
-        ToolVisibilitySettings::default().apply_to_layer(VisibilityLayer::new(make_server()));
-    let names = tool_names(&layer);
+    let client = client_with(ToolVisibilitySettings::default()).await;
+    let names = tool_names(&client).await;
     for expected in [
         "read_note",
         "write_note",
@@ -302,12 +323,7 @@ async fn default_settings_list_the_core_tools_and_keep_advanced_ones_callable() 
         );
     }
     // Hidden, not disabled: an advanced tool is still callable by name.
-    let result = layer
-        .call_tool("audit_log", serde_json::json!({}), &ctx())
-        .await;
-    if let Err(error) = result {
-        assert_ne!(error.kind, ErrorKind::ToolNotFound, "got: {error}");
-    }
+    assert!(!refused_as_unknown(&client, "audit_log", serde_json::json!({})).await);
 }
 
 #[tokio::test]
@@ -316,8 +332,11 @@ async fn show_advanced_tools_lists_every_tool() {
         show_advanced_tools: true,
         ..Default::default()
     };
-    let layer = settings.apply_to_layer(VisibilityLayer::new(make_server()));
-    assert_eq!(tool_names(&layer).len(), make_server().list_tools().len());
+    let client = client_with(settings).await;
+    assert_eq!(
+        tool_names(&client).await.len(),
+        make_server().catalog().len()
+    );
 }
 
 #[tokio::test]
@@ -326,8 +345,8 @@ async fn an_allowed_list_lists_the_advanced_tools_it_names() {
         allowed: vec!["read_note".to_string(), "audit_log".to_string()],
         ..Default::default()
     };
-    let layer = settings.apply_to_layer(VisibilityLayer::new(make_server()));
-    let mut names = tool_names(&layer);
+    let client = client_with(settings).await;
+    let mut names = tool_names(&client).await;
     names.sort();
     assert_eq!(names, ["audit_log", "read_note"]);
 }
@@ -338,19 +357,20 @@ async fn visibility_layer_disabled_name_blocks_tool() {
         disabled: vec!["delete_note".to_string()],
         ..Default::default()
     };
-    let layer = settings.apply_to_layer(VisibilityLayer::new(make_server()));
+    let client = client_with(settings).await;
 
     // Not in list.
-    assert!(!tool_names(&layer).contains(&"delete_note".to_string()));
+    assert!(
+        !tool_names(&client)
+            .await
+            .contains(&"delete_note".to_string())
+    );
 
-    // Direct call is rejected as an unknown tool. Checked by kind: since
-    // TurboMCP 3.5 that is `-32602` on the wire, a code it shares with invalid
-    // arguments.
-    let err = layer
-        .call_tool("delete_note", serde_json::json!({"path": "x.md"}), &ctx())
-        .await
-        .expect_err("disabled tool must not be callable");
-    assert_eq!(err.kind, ErrorKind::ToolNotFound, "got: {err}");
+    // A direct call is refused exactly as an unknown tool's is.
+    assert!(
+        refused_as_unknown(&client, "delete_note", serde_json::json!({"path": "x.md"})).await,
+        "disabled tool must not be callable"
+    );
 }
 
 #[tokio::test]
@@ -359,30 +379,41 @@ async fn visibility_layer_hidden_name_omits_from_list_but_allows_call() {
         hidden: vec!["graph_report".to_string()],
         ..Default::default()
     };
-    let layer = settings.apply_to_layer(VisibilityLayer::new(make_server()));
+    let client = client_with(settings).await;
 
     // Hidden from listing.
     assert!(
-        !tool_names(&layer).contains(&"graph_report".to_string()),
+        !tool_names(&client)
+            .await
+            .contains(&"graph_report".to_string()),
         "hidden tool must not appear in list_tools"
     );
 
-    // But still callable — it returns a vault-not-found error, not ToolNotFound.
-    let result = layer
-        .call_tool("graph_report", serde_json::json!({"kind": "hubs"}), &ctx())
-        .await;
-    match result {
-        Ok(_) => {}
-        Err(e) => {
-            // Any error except ToolNotFound is acceptable; ToolNotFound would
-            // mean the layer is incorrectly blocking a merely-hidden tool.
-            assert_ne!(
-                e.kind,
-                ErrorKind::ToolNotFound,
-                "hidden tool must not return ToolNotFound; got: {e}"
-            );
-        }
-    }
+    // But still callable: it answers that there is no vault, not that there
+    // is no such tool.
+    assert!(
+        !refused_as_unknown(&client, "graph_report", serde_json::json!({"kind": "hubs"})).await,
+        "hidden tool must stay callable"
+    );
+}
+
+#[tokio::test]
+async fn visibility_layer_hidden_tags_omit_from_list_but_allow_call() {
+    let settings = ToolVisibilitySettings {
+        hidden_tags: vec!["delete".to_string()],
+        ..Default::default()
+    };
+    let client = client_with(settings).await;
+
+    assert!(
+        !tool_names(&client)
+            .await
+            .contains(&"delete_note".to_string())
+    );
+    assert!(
+        !refused_as_unknown(&client, "delete_note", serde_json::json!({"path": "x.md"})).await,
+        "a tool hidden by tag must stay callable"
+    );
 }
 
 #[tokio::test]
@@ -391,10 +422,10 @@ async fn visibility_layer_disabled_tags_blocks_all_tagged_tools() {
         disabled_tags: vec!["delete".to_string()],
         ..Default::default()
     };
-    let layer = settings.apply_to_layer(VisibilityLayer::new(make_server()));
+    let client = client_with(settings).await;
 
     // delete_note carries the "delete" tag and must be absent.
-    let names = tool_names(&layer);
+    let names = tool_names(&client).await;
     assert!(
         !names.contains(&"delete_note".to_string()),
         "delete_note must be absent when tag 'delete' is disabled"
@@ -406,11 +437,10 @@ async fn visibility_layer_disabled_tags_blocks_all_tagged_tools() {
     );
 
     // Direct calls must be rejected.
-    let err = layer
-        .call_tool("delete_note", serde_json::json!({"path": "x.md"}), &ctx())
-        .await
-        .expect_err("tag-disabled tool must not be callable");
-    assert_eq!(err.kind, ErrorKind::ToolNotFound, "got: {err}");
+    assert!(
+        refused_as_unknown(&client, "delete_note", serde_json::json!({"path": "x.md"})).await,
+        "tag-disabled tool must not be callable"
+    );
 }
 
 #[tokio::test]
@@ -419,9 +449,9 @@ async fn visibility_layer_require_read_only_hides_write_tools() {
         require_read_only: true,
         ..Default::default()
     };
-    let layer = settings.apply_to_layer(VisibilityLayer::new(make_server()));
+    let client = client_with(settings).await;
 
-    let names = tool_names(&layer);
+    let names = tool_names(&client).await;
 
     // Read-only tools should still appear.
     assert!(
@@ -449,18 +479,15 @@ async fn visibility_layer_require_read_only_hides_write_tools() {
 /// refused arguments outside a tool's schema, `force` was silently ignored.
 #[tokio::test]
 async fn write_note_refuses_the_retired_force_argument() {
-    let server = make_server();
-    let result = server
-        .call_tool(
-            "write_note",
-            serde_json::json!({"path": "x.md", "content": "body", "force": true}),
-            &ctx(),
-        )
+    let client = client_with(ToolVisibilitySettings::default()).await;
+    let result = client
+        .call_tool("write_note")
+        .arguments(serde_json::json!({"path": "x.md", "content": "body", "force": true}))
         .await;
     let message = match result {
         Err(error) => error.to_string(),
         Ok(tool_result) => {
-            assert_eq!(tool_result.is_error, Some(true), "{tool_result:?}");
+            assert!(tool_result.is_error, "{tool_result:?}");
             format!("{tool_result:?}")
         }
     };

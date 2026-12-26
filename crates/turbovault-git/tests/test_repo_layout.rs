@@ -11,7 +11,7 @@ use turbovault_git::VaultRepo;
 
 fn init(path: &Path) -> Repository {
     let mut opts = RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     Repository::init_opts(path, &opts).unwrap()
 }
 

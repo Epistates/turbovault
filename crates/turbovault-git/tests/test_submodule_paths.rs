@@ -13,7 +13,7 @@ const GITLINK: i32 = 0o160000;
 fn vault_with_submodule() -> TempDir {
     let dir = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(dir.path(), &opts).unwrap();
     let sig = git2::Signature::now("Human", "human@example.com").unwrap();
 

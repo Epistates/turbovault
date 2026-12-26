@@ -26,7 +26,9 @@ fn collect_images(blocks: &[ContentBlock]) -> Vec<(String, String, Option<String
     fn walk(blocks: &[ContentBlock], out: &mut Vec<(String, String, Option<String>)>) {
         for block in blocks {
             match block {
-                ContentBlock::Image { alt, src, title } => {
+                ContentBlock::Image {
+                    alt, src, title, ..
+                } => {
                     out.push((alt.clone(), src.clone(), title.clone()));
                 }
                 ContentBlock::Paragraph { inline, .. } => walk_inline(inline, out),
@@ -52,7 +54,10 @@ fn first_blockquote(blocks: &[ContentBlock]) -> (&str, &[ContentBlock]) {
     blocks
         .iter()
         .find_map(|b| match b {
-            ContentBlock::Blockquote { content, blocks } => Some((content.as_str(), &blocks[..])),
+            ContentBlock::Blockquote { content, blocks }
+            | ContentBlock::Callout {
+                content, blocks, ..
+            } => Some((content.as_str(), &blocks[..])),
             _ => None,
         })
         .expect("expected a blockquote")
@@ -193,16 +198,15 @@ fn text_before_an_image_survives_the_image() {
 /// entire body into the title.
 #[test]
 fn blockquote_body_lines_stay_separable() {
-    let (content, _) = {
-        let blocks = parse_blocks("> [!NOTE] Heads up\n> Some text.\n> More text.\n");
-        let (c, b) = first_blockquote(&blocks);
-        (c.to_string(), b.to_vec())
+    let blocks = parse_blocks("> [!NOTE] Heads up\n> Some text.\n> More text.\n");
+    let ContentBlock::Callout { title, content, .. } = &blocks[0] else {
+        panic!("expected a callout, got {:?}", blocks[0]);
     };
 
-    assert_eq!(content, "[!NOTE] Heads up\nSome text.\nMore text.");
+    assert_eq!(title.as_deref(), Some("Heads up"));
+    assert_eq!(content, "Some text.\nMore text.");
 
     let mut lines = content.lines();
-    assert_eq!(lines.next(), Some("[!NOTE] Heads up"));
     assert_eq!(lines.next(), Some("Some text."));
     assert_eq!(lines.next(), Some("More text."));
     assert_eq!(lines.next(), None);

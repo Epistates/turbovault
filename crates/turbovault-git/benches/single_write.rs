@@ -13,7 +13,7 @@ use turbovault_git::VaultRepo;
 fn open_born_repo() -> (TempDir, VaultRepo) {
     let tmp = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     git2::Repository::init_opts(tmp.path(), &opts).unwrap();
     let vr = VaultRepo::open(tmp.path()).unwrap();
     // Seed so HEAD is born; subsequent benches don't pay the initial-commit cost.

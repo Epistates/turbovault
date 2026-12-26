@@ -3,9 +3,11 @@
 //! worktrees stay on disk for `list_orphan_fanouts` in the next session.
 
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
 use turbovault::ObsidianMcpServer;
 use turbovault_core::config::{VaultConfig, VaultGitConfig, WriteBackend};
+
+mod mcp_session;
+use mcp_session::Direct;
 
 async fn call(
     server: &ObsidianMcpServer,
@@ -13,13 +15,13 @@ async fn call(
     arguments: serde_json::Value,
 ) -> serde_json::Value {
     let result = server
-        .call_tool(name, arguments, &RequestContext::new())
+        .call(name, arguments)
         .await
         .unwrap_or_else(|error| panic!("tool {name:?} failed: {error}"));
     assert!(
-        !result.is_error(),
+        !result.is_error,
         "tool {name:?} returned an error: {:?}",
-        result.first_text()
+        result.text_content()
     );
     result.structured_content.unwrap_or_default()
 }
@@ -29,7 +31,7 @@ async fn call(
 async fn work_in_an_open_fanout_survives_the_client_disconnecting() {
     let tmp = TempDir::new().unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(tmp.path(), &opts).unwrap();
     {
         let tree = repo

@@ -5,4 +5,6 @@
 !Cargo.lock
 !crates/
 crates/**/target/
+**/.DS_Store
+**/.claude/
 **/*.cdx.json

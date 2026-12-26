@@ -26,7 +26,9 @@ fn code_spans(blocks: &[ContentBlock]) -> Vec<(Option<String>, String, usize, us
                     start_line,
                     end_line,
                 } => out.push((language.clone(), content.clone(), *start_line, *end_line)),
-                ContentBlock::Blockquote { blocks, .. } => walk(blocks, out),
+                ContentBlock::Blockquote { blocks, .. } | ContentBlock::Callout { blocks, .. } => {
+                    walk(blocks, out)
+                }
                 ContentBlock::List { items, .. } => {
                     for item in items {
                         walk(&item.blocks, out);

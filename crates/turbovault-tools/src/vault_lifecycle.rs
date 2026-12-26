@@ -142,9 +142,22 @@ impl VaultLifecycleTools {
 
         let layout = StarterLayout::for_template(template, &expanded_path)?;
         let root = expanded_path.clone();
-        tokio::task::spawn_blocking(move || layout.write_into(&root))
-            .await
-            .map_err(|e| Error::Other(format!("vault creation task failed: {e}")))??;
+        let needs_git = write_backend == WriteBackend::Git;
+        let initial_branch = config.git.as_ref().and_then(|g| g.branch.clone());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            layout.write_into(&root)?;
+            if needs_git && VaultRepo::open(&root).is_err() {
+                VaultRepo::init(&root, initial_branch.as_deref()).map_err(|e| {
+                    Error::config_error(format!(
+                        "Failed to initialize git repository at {}: {e}",
+                        root.display()
+                    ))
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::Other(format!("vault creation task failed: {e}")))??;
 
         // Register with multi-vault manager
         self.multi_manager.add_separate_vault(config).await?;

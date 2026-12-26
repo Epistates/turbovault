@@ -122,10 +122,7 @@
 //! use turbovault_export::{create_health_report, HealthReportExporter};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Get health from graph analysis
-//! // let health = graph.analyze_health().await?;
-//!
-//! // Create report from health data
+//! // Create report from vault health counts
 //! let report = create_health_report(
 //!     "vault",
 //!     80,
@@ -266,15 +263,14 @@ pub struct AnalysisReport {
 /// Escape a value for safe CSV output.
 ///
 /// Always wraps in double-quotes and escapes internal double-quotes by doubling
-/// them (RFC 4180). Prefixes formula-triggering characters (`=`, `+`, `-`, `@`)
-/// with a single-quote to prevent DDE/formula injection in spreadsheets.
+/// them (RFC 4180). Prefixes formula-triggering characters (`=`, `+`, `-`, `@`,
+/// `\t`, `\r`, including after leading whitespace) with a single-quote to
+/// prevent DDE/formula injection in spreadsheets.
 fn csv_escape(value: &str) -> String {
-    let safe_value = if value.starts_with('=')
-        || value.starts_with('+')
-        || value.starts_with('-')
-        || value.starts_with('@')
-    {
-        format!("'{}", value)
+    let trimmed = value.trim_start_matches([' ', '\t', '\r', '\n']);
+    let triggers = value.starts_with(['\t', '\r']) || trimmed.starts_with(['=', '+', '-', '@']);
+    let safe_value = if triggers {
+        format!("'{value}")
     } else {
         value.to_string()
     };
@@ -411,7 +407,7 @@ pub fn create_health_report(
     orphaned_notes: usize,
 ) -> HealthReport {
     let connectivity_rate = if total_notes > 0 {
-        (total_notes - orphaned_notes) as f64 / total_notes as f64
+        total_notes.saturating_sub(orphaned_notes) as f64 / total_notes as f64
     } else {
         0.0
     };
@@ -441,7 +437,7 @@ pub fn create_health_report(
         ));
     }
 
-    if orphaned_notes as f64 / total_notes as f64 > 0.1 {
+    if total_notes > 0 && orphaned_notes as f64 / total_notes as f64 > 0.1 {
         recommendations
             .push("Over 10% of notes are orphaned. Link them to improve connectivity.".to_string());
     }

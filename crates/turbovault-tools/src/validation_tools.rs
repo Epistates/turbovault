@@ -111,8 +111,12 @@ impl ValidationTools {
         }
 
         let report = validator.validate(&vault_file);
+        let mut combined = report;
+        if let Some(issue) = self.unreadable_frontmatter(&vault_file).await {
+            combined.add_issue(issue);
+        }
 
-        Ok(self.convert_report(report))
+        Ok(self.convert_report(combined))
     }
 
     /// Validate entire vault (batch validation)
@@ -149,7 +153,8 @@ impl ValidationTools {
         &self,
         vault_file: &turbovault_core::VaultFile,
     ) -> Option<ValidationIssue> {
-        let (reason, line) = unreadable_frontmatter_at(&self.manager, vault_file).await?;
+        let (reason, line, suggestion) =
+            unreadable_frontmatter_at(&self.manager, vault_file).await?;
         let mut issue = ValidationIssue::new(
             Severity::Error,
             "frontmatter",
@@ -158,7 +163,7 @@ impl ValidationTools {
             ),
         )
         .with_line(line)
-        .with_suggestion("Fix the YAML between the `---` lines; edit_note can change it in place");
+        .with_suggestion(suggestion);
         issue.path = Some(vault_file.path.clone());
         Some(issue)
     }
@@ -179,6 +184,12 @@ impl ValidationTools {
             // Stop if we've hit the max issues
             if combined_report.total_issues() >= max_issues {
                 break;
+            }
+            if let Some(issue) = self.unreadable_frontmatter(vault_file).await {
+                combined_report.add_issue(issue);
+                if combined_report.total_issues() >= max_issues {
+                    break;
+                }
             }
             let report = validator.validate(vault_file);
             let remaining = max_issues - combined_report.total_issues();
@@ -260,16 +271,15 @@ pub(crate) async fn unreadable_frontmatter_reason(
 ) -> Option<String> {
     unreadable_frontmatter_at(manager, vault_file)
         .await
-        .map(|(reason, _)| reason)
+        .map(|(reason, _, _)| reason)
 }
 
 /// [`unreadable_frontmatter_reason`], with the line of the note the parser
-/// stopped at: where in the file its error points, or the block's first
-/// line when it points nowhere.
+/// stopped at and a format-appropriate hint.
 async fn unreadable_frontmatter_at(
     manager: &VaultManager,
     vault_file: &turbovault_core::VaultFile,
-) -> Option<(String, usize)> {
+) -> Option<(String, usize, &'static str)> {
     use turbovault_parser::FrontmatterFormat;
 
     // The note's content is its body. Unless more than a byte order mark
@@ -289,10 +299,26 @@ async fn unreadable_frontmatter_at(
     if written.trim().is_empty() {
         return None;
     }
-    // The line of the file the block's text starts on, counting the fence.
-    let first = text[..block.content.start].matches('\n').count() + 1;
+    // Count `\n` and lone `\r` so classic Mac line endings report accurate lines.
+    let prefix = &text.as_bytes()[..block.content.start];
+    let first = (0..prefix.len())
+        .filter(|&i| {
+            prefix[i] == b'\n' || (prefix[i] == b'\r' && prefix.get(i + 1) != Some(&b'\n'))
+        })
+        .count()
+        + 1;
+    let suggestion = match block.format {
+        FrontmatterFormat::Toml => {
+            "Fix the TOML between the `+++` lines; edit_note can change it in place"
+        }
+        FrontmatterFormat::Json => {
+            "Fix the JSON object between the `;;;` lines; edit_note can change it in place"
+        }
+        _ => "Fix the YAML between the `---` lines; edit_note can change it in place",
+    };
     let reason = match block.format {
         FrontmatterFormat::Toml => turbovault_parser::parse_frontmatter_toml(written).err(),
+        FrontmatterFormat::Json => turbovault_parser::parse_frontmatter_json(written).err(),
         _ => match turbovault_parser::parse_frontmatter_yaml::<serde_json::Value>(written) {
             Ok(serde_json::Value::Object(_)) => None,
             Ok(_) => Some("it is not a list of `key: value` properties".to_string()),
@@ -305,5 +331,5 @@ async fn unreadable_frontmatter_at(
         .and_then(|(_, suffix)| suffix.split_whitespace().next())
         .and_then(|line| line.parse::<usize>().ok())
         .map(|line| first.saturating_add(line.saturating_sub(1)));
-    Some((reason, line.unwrap_or(first)))
+    Some((reason, line.unwrap_or(first), suggestion))
 }

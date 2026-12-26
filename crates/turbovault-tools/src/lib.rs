@@ -1,6 +1,6 @@
 //! # MCP Tools
 //!
-//! Tools implementation using turbomcp macros and vault manager integration.
+//! Tools implementation with vault manager integration.
 //! Designed for LLM vault management with holistic workflows.
 //!
 //! ## Overview

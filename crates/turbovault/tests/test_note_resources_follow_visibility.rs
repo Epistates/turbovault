@@ -5,15 +5,16 @@
 mod mcp_session;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use tempfile::TempDir;
-use turbomcp::{McpHandler, RequestContext};
+use turbomcp::client::Client;
 use turbovault::ObsidianMcpServer;
 use turbovault::tool_visibility::ToolVisibilitySettings;
 use turbovault_core::config::VaultConfig;
 
-use mcp_session::RecordingSession;
+use mcp_session::{Direct, RecordingSession};
 
 const NOTE: &str = "obsidian://note/main/Secret.md";
 
@@ -30,34 +31,76 @@ async fn server_with_vault() -> (TempDir, ObsidianMcpServer) {
     (vault, server)
 }
 
-/// Whether a client of `layer` can reach the note through resources.
-async fn notes_reachable(layer: &impl McpHandler) -> Vec<&'static str> {
-    let session = RecordingSession::eliciting(json!({"action": "decline"}));
-    let ctx = RequestContext::new()
-        .with_session(session.clone() as Arc<dyn turbomcp_core::session::McpSession>);
+/// A client of `server` built with `settings`, on 2025-11-25, where a
+/// client subscribes to a resource, and the session recording what it hears.
+async fn client_with(
+    server: &ObsidianMcpServer,
+    settings: &ToolVisibilitySettings,
+) -> (Arc<RecordingSession>, Client) {
+    let builder = settings.apply_to_server(server);
+    let session = RecordingSession::plain();
+    let client = session.connect_stateful_to(server, builder).await;
+    (session, client)
+}
+
+/// Whether the client of `session` can reach the note through resources.
+async fn notes_reachable(
+    server: &ObsidianMcpServer,
+    session: &RecordingSession,
+    client: &Client,
+) -> Vec<&'static str> {
     let mut reached = Vec::new();
     // A call that publishes the vault's notes, as any first tool call does.
-    let _ = layer
-        .call_tool("search", json!({"query": "zebranote"}), &ctx)
+    let _ = client
+        .call_tool("search")
+        .arguments(json!({"query": "zebranote"}))
         .await;
-    if layer
-        .list_resources_for(&ctx)
+    if client
+        .list_all_resources()
+        .await
+        .unwrap()
         .iter()
         .any(|resource| resource.uri == NOTE)
     {
         reached.push("listed");
     }
-    if layer
-        .list_resource_templates_for(&ctx)
+    if client
+        .list_all_resource_templates()
+        .await
+        .unwrap()
         .iter()
         .any(|template| template.uri_template.starts_with("obsidian://note/"))
     {
         reached.push("template");
     }
-    if layer.read_resource(NOTE, &ctx).await.is_ok() {
+    if client.read_resource(NOTE).await.is_ok() {
         reached.push("read");
     }
-    if layer.subscribe(NOTE, &ctx).await.is_ok() {
+    // A subscription to a URI the client cannot read is answered as one to
+    // a URI the server does not have (a plain success, so the answer gives
+    // nothing away), and the subscriber hears nothing about it.
+    client.subscribe_resource(NOTE).await.unwrap();
+    let read = server
+        .call("read_note", json!({"path": "Secret.md"}))
+        .await
+        .unwrap();
+    let hash = read.structured_content.unwrap()["data"]["hash"].clone();
+    let written = server
+        .call(
+            "write_note",
+            json!({"path": "Secret.md", "content": "# Secret\n\nchanged\n", "expected_hash": hash}),
+        )
+        .await
+        .unwrap();
+    assert!(!written.is_error, "{:?}", written.text_content());
+    if session
+        .wait_for(
+            "notifications/resources/updated",
+            Duration::from_secs(3),
+            |params| params["uri"] == NOTE,
+        )
+        .await
+    {
         reached.push("subscribed");
     }
     reached
@@ -81,19 +124,20 @@ async fn with_read_note_disabled_notes_are_not_resources() {
     ] {
         let (_vault, server) = server_with_vault().await;
         let shown = format!("{settings:?}");
-        let layer = settings.apply_to_server(server);
+        let (session, client) = client_with(&server, &settings).await;
         assert!(
-            layer
-                .call_tool(
-                    "read_note",
-                    json!({"path": "Secret.md"}),
-                    &RequestContext::new()
-                )
+            client
+                .call_tool("read_note")
+                .arguments(json!({"path": "Secret.md"}))
                 .await
                 .is_err(),
             "{shown}: read_note is callable"
         );
-        assert_eq!(notes_reachable(&layer).await, Vec::<&str>::new(), "{shown}");
+        assert_eq!(
+            notes_reachable(&server, &session, &client).await,
+            Vec::<&str>::new(),
+            "{shown}"
+        );
     }
 }
 
@@ -112,9 +156,9 @@ async fn with_read_note_callable_notes_are_resources() {
     ] {
         let (_vault, server) = server_with_vault().await;
         let shown = format!("{settings:?}");
-        let layer = settings.apply_to_server(server);
+        let (session, client) = client_with(&server, &settings).await;
         assert_eq!(
-            notes_reachable(&layer).await,
+            notes_reachable(&server, &session, &client).await,
             vec!["listed", "template", "read", "subscribed"],
             "{shown}"
         );

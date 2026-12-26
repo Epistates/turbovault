@@ -254,7 +254,7 @@ pub enum BatchOperation {
     /// `edits` uses the same block grammar as the tool; multiple blocks edit
     /// multiple locations in the one file. `expected_hash` (git blob OID hex)
     /// carries an `expect_blob` precondition — a stale pre-image aborts the
-    /// whole batch. **Git backend only**; the direct executor refuses it.
+    /// whole batch.
     #[serde(rename = "EditNote", alias = "EditFile")]
     #[schemars(
         description = "Change parts of a note with SEARCH/REPLACE blocks, as edit_note does."
@@ -282,7 +282,7 @@ pub enum BatchOperation {
     /// atomic batch commit (the batch equivalent of `update_frontmatter`).
     /// `merge` defaults to true (deep-merge into existing frontmatter); false
     /// replaces the frontmatter wholesale. `expected_hash` (git blob OID hex)
-    /// carries an `expect_blob` precondition. **Git backend only**.
+    /// carries an `expect_blob` precondition.
     #[serde(rename = "UpdateFrontmatter")]
     #[schemars(description = "Change a note's frontmatter, as update_frontmatter does.")]
     UpdateFrontmatter {
@@ -314,7 +314,7 @@ pub enum BatchOperation {
     /// the atomic batch commit (the batch equivalent of `manage_tags`
     /// add/remove). `operation` is `"add"` or `"remove"`; `"list"` is
     /// read-only and not a batch op (rejected). `expected_hash` carries an
-    /// `expect_blob` precondition. **Git backend only**.
+    /// `expect_blob` precondition.
     #[serde(rename = "ManageTags")]
     #[schemars(description = "Add or remove tags in a note's frontmatter `tags` list.")]
     ManageTags {
@@ -340,7 +340,7 @@ pub enum BatchOperation {
     /// turbovault-0g4.4: render a template and create a note as part of the
     /// atomic batch commit (the batch equivalent of `create_from_template`).
     /// `force` (default false) → strict create (`expect_absent`, aborts if the
-    /// path exists); true → blind upsert. **Git backend only**.
+    /// path exists); true → blind upsert.
     #[serde(rename = "CreateFromTemplate")]
     #[schemars(description = "Create a note from a template, as create_from_template does.")]
     CreateFromTemplate {
@@ -370,14 +370,7 @@ impl BatchOperation {
             Self::WriteNote { path, .. } => vec![path.clone()],
             Self::DeleteNote { path, .. } => vec![path.clone()],
             Self::MoveNote { from, to, .. } => vec![from.clone(), to.clone()],
-            Self::UpdateLinks {
-                file,
-                old_target,
-                new_target,
-                ..
-            } => {
-                vec![file.clone(), old_target.clone(), new_target.clone()]
-            }
+            Self::UpdateLinks { file, .. } => vec![file.clone()],
             Self::EditNote { path, .. } => vec![path.clone()],
             Self::UpdateFrontmatter { path, .. } => vec![path.clone()],
             Self::ManageTags { path, .. } => vec![path.clone()],
@@ -428,36 +421,57 @@ impl BatchOperation {
                 path,
                 expected_hash: Some(hash),
                 ..
+            }
+            | Self::EditNote {
+                path,
+                expected_hash: Some(hash),
+                ..
+            }
+            | Self::UpdateFrontmatter {
+                path,
+                expected_hash: Some(hash),
+                ..
+            }
+            | Self::ManageTags {
+                path,
+                expected_hash: Some(hash),
+                ..
             } => Some((path, hash)),
             Self::MoveNote {
                 from,
                 expected_hash: Some(hash),
                 ..
             } => Some((from, hash)),
+            Self::UpdateLinks {
+                file,
+                expected_hash: Some(hash),
+                ..
+            } => Some((file, hash)),
             _ => None,
         }
     }
 
-    /// Check for conflicts with another operation
+    /// Check for conflicts with another operation. Every operation in
+    /// `BatchOperation` mutates its affected file(s), so any overlap
+    /// (after normalizing separators and leading `./`) is a conflict.
     pub fn conflicts_with(&self, other: &BatchOperation) -> bool {
-        let self_files = self.affected_files();
-        let other_files = other.affected_files();
-
-        // Check if any files overlap
-        for file in &self_files {
-            if other_files.contains(file) {
-                // Allow if both are reads (UpdateLinks on same file), but not if either is a write
-                match (self, other) {
-                    (Self::UpdateLinks { .. }, Self::UpdateLinks { .. }) => {
-                        // Multiple reads are OK
-                        continue;
-                    }
-                    _ => return true, // Write conflict
-                }
-            }
+        fn norm(p: &str) -> String {
+            p.replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string()
         }
-
-        false
+        let self_files: Vec<String> = self
+            .affected_files()
+            .into_iter()
+            .map(|f| norm(&f))
+            .collect();
+        let other_files: Vec<String> = other
+            .affected_files()
+            .into_iter()
+            .map(|f| norm(&f))
+            .collect();
+        self_files.iter().any(|file| other_files.contains(file))
     }
 }
 

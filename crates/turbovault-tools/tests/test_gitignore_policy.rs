@@ -16,7 +16,7 @@ use turbovault_vault::VaultManager;
 
 fn init_repo_with_gitignore(dir: &Path, ignore_lines: &str) -> git2::Oid {
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = git2::Repository::init_opts(dir, &opts).unwrap();
     // Write .gitignore directly to the worktree so libgit2's matcher
     // picks it up. NOT committed yet — the matcher reads the worktree

@@ -23,7 +23,7 @@ async fn vault_on(backend: WriteBackend, files: &[(&str, &str)]) -> (TempDir, Ar
     }
     if backend == WriteBackend::Git {
         let mut options = git2::RepositoryInitOptions::new();
-        options.initial_head("main");
+        options.initial_head("main").unwrap();
         let repo = git2::Repository::init_opts(root, &options).unwrap();
         let mut index = repo.index().unwrap();
         index

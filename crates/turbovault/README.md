@@ -39,15 +39,14 @@ With no `--vault`, the agent registers vaults itself with `add_vault`; registere
 
 ## Transports and security
 
-stdio by default. With the matching features, `--transport http`, `websocket`, `tcp` or `unix`. HTTP takes bearer or JWT authentication (`--auth-mode`) with per-client rate limiting, and refuses to listen beyond loopback without it; WebSocket and TCP stay on loopback. Runtime vault registration is confined (`--allowed-vault-roots`), and `.obsidian`, `.git` and `.turbovault` are unreachable through the tools.
+stdio by default. With the matching features, `--transport http` or `websocket` (which adds a `/ws` route to the HTTP endpoint). Both take bearer or JWT authentication (`--auth-mode`) with per-client rate limiting, refuse to listen beyond loopback without it, and admit a browser page only from an origin in `--allowed-origins`. Runtime vault registration is confined (`--allowed-vault-roots`), and `.obsidian`, `.git` and `.turbovault` are unreachable through the tools.
 
 ## Features
 
 | Feature | Adds |
 |---|---|
-| `http`, `websocket`, `tcp`, `unix` | Those transports |
-| `full` | `http`, `websocket`, `tcp` |
-| `all-transports-unix` | `full` plus `unix` |
+| `http`, `websocket` | Those transports |
+| `full` | `http` and `websocket` |
 | `sql` | `inspect_frontmatter` and `query_frontmatter_sql` |
 | `vector-search` | The `vector_search` plugin (enable with `--plugins vector_search`) |
 | `plugin-api` | The compiled-in plugin host |
@@ -58,7 +57,7 @@ stdio by default. With the matching features, `--transport http`, `websocket`, `
 - [Configuration guide](https://github.com/epistates/turbovault/blob/main/docs/configuration/index.md): every flag, the config file, security, observability
 - [Tools](https://github.com/epistates/turbovault/blob/main/docs/api-reference/tools.md) and [API conventions](https://github.com/epistates/turbovault/blob/main/docs/api-reference/index.md)
 - [Deployment](https://github.com/epistates/turbovault/blob/main/docs/deployment/index.md)
-- [Migrating from 3.x](https://github.com/epistates/turbovault/blob/main/docs/migration/4.0.md)
+- [Migrating to 6.0](https://github.com/epistates/turbovault/blob/main/docs/migration/6.0.md)
 
 ## License
 

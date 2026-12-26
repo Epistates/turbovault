@@ -275,7 +275,7 @@ pub struct SearchEngine {
 /// Bumped whenever what goes into a document changes (fields, title rules,
 /// plain-text conversion, how words are split), so a persisted index from an
 /// older layout is rebuilt rather than trusted.
-const SEARCH_INDEX_VERSION: u32 = 4;
+const SEARCH_INDEX_VERSION: u32 = 5;
 
 /// The file in a persisted index directory saying what it indexes.
 const INDEX_MARKER: &str = "turbovault-index.json";
@@ -1010,11 +1010,25 @@ impl SearchEngine {
             // keeps only the body, so the note is read back; one that can't
             // be is quoted from the cache, without a place.
             let passage = match self.manager.read_file(Path::new(&path)).await {
-                Ok(source) => passage(&source, &vault_file.headings, words.as_ref()),
+                Ok(source) => {
+                    let visible = match turbovault_parser::frontmatter_block(&source) {
+                        Some(b) => format!(
+                            "{}{}",
+                            &source[..b.body_start],
+                            turbovault_parser::visible_body(&source[b.body_start..])
+                        ),
+                        None => turbovault_parser::visible_body(&source).into_owned(),
+                    };
+                    passage(&visible, &vault_file.headings, words.as_ref())
+                }
                 Err(_) => Passage {
                     line: None,
                     heading: None,
-                    ..passage(&vault_file.content, &[], words.as_ref())
+                    ..passage(
+                        &turbovault_parser::visible_body(&vault_file.content),
+                        &[],
+                        words.as_ref(),
+                    )
                 },
             };
 
